@@ -13,6 +13,8 @@
 //! - `KI_BENCH_RUNS` (default 3): runs per task, seeds `KI_BENCH_SEED`,
 //!   `KI_BENCH_SEED + 1`, … (default 1),
 //! - `KI_BENCH_TASKS`: comma-separated task names (default: all),
+//! - `KI_BENCH_TASKS_DIR`: folder with the task files (default
+//!   `scripts/ki-bench/tasks`, e.g. for a quick check with an own task),
 //! - `KI_BENCH_SOLUTIONS` (default 3, as in the catalog),
 //! - `KI_BENCH_TIMEOUT_S` (default 3600): limit per run.
 //!
@@ -64,7 +66,9 @@ fn repo_root() -> PathBuf {
 }
 
 fn load_tasks() -> Vec<Task> {
-    let dir = repo_root().join("scripts/ki-bench/tasks");
+    let dir = env("KI_BENCH_TASKS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("scripts/ki-bench/tasks"));
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.unwrap().path())
@@ -339,6 +343,7 @@ async fn ki_bench() {
                         .collect::<Vec<_>>());
                     line["compareMode"] = serde_json::to_value(res.compare_mode).unwrap();
                     line["referenceSolution"] = json!(res.reference_solution);
+                    line["referenceFiles"] = json!(res.reference_files);
                     line["phaseMs"] = serde_json::to_value(&s.phase_ms).unwrap();
                     line["promptTokens"] = json!(s.prompt_tokens);
                     line["cachedTokens"] = json!(s.cached_tokens);

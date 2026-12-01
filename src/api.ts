@@ -451,6 +451,8 @@ export interface GenerateStats {
 export interface GenerateResult {
   tests: GeneratedTest[];
   referenceSolution: string | null;
+  /** The reference solution as files, only if it has several (a task asking for several files). */
+  referenceFiles?: SourceFile[];
   confidence: { level: ConfidenceLevel; reasons: string[] };
   /** The model's suggestion; applied only when the user accepts it. */
   suggestedCompareMode: CompareMode | null;
@@ -557,6 +559,8 @@ export interface VariationRequest {
   studentFiles?: SourceFile[];
   /** Reference solution from the test generation (required, else skipped). */
   referenceSolution: string | null;
+  /** The reference solution as files; several files are not checked yet (skipped). */
+  referenceFiles?: SourceFile[];
   compareMode?: CompareMode;
   outputTemplates: OutputTemplate[];
   tests: { name: string; input: string; expected: string }[];

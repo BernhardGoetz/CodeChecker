@@ -75,6 +75,10 @@ pub struct VariationRequest {
     pub student_files: Vec<SourceFile>,
     #[serde(default)]
     pub reference_solution: Option<String>,
+    /// The reference solution as files (`GenerateResult.referenceFiles`):
+    /// several are not supported yet (skipped).
+    #[serde(default)]
+    pub reference_files: Vec<SourceFile>,
     #[serde(default)]
     pub compare_mode: Option<CompareMode>,
     #[serde(default)]
@@ -156,7 +160,7 @@ impl VariationResult {
 impl VariationRequest {
     /// Why the check cannot run at all (German), before anything starts.
     pub fn skip_reason(&self) -> Option<String> {
-        if self.student_files.len() > 1 {
+        if self.student_files.len() > 1 || self.reference_files.len() > 1 {
             return Some(MULTI_FILE_SKIP.into());
         }
         if !self.tests.is_empty() && self.tests.iter().all(|t| t.program.is_some()) {
@@ -1651,6 +1655,7 @@ mod tests {
             student_code: student.into(),
             student_files: Vec::new(),
             reference_solution: Some(REFERENCE.into()),
+            reference_files: Vec::new(),
             compare_mode: None,
             output_templates: Vec::new(),
             tests: vec![TestCase {
@@ -1836,6 +1841,14 @@ mod tests {
         assert!(model.calls.lock().unwrap().is_empty());
         // One file counts like `studentCode`.
         req.student_files.truncate(1);
+        assert_eq!(req.skip_reason(), None);
+        // A reference solution of several files (P4) is skipped as well.
+        req.reference_files = vec![
+            SourceFile::new("main.py", REFERENCE),
+            SourceFile::new("hilfe.py", "x = 1\n"),
+        ];
+        assert_eq!(req.skip_reason().as_deref(), Some(MULTI_FILE_SKIP));
+        req.reference_files.truncate(1);
         assert_eq!(req.skip_reason(), None);
         assert_eq!(req.student(), MODULO);
         let json: VariationRequest = serde_json::from_str(

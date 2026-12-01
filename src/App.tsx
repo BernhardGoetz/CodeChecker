@@ -43,6 +43,7 @@ import {
   type Progress,
   type RunReport,
   type SourcePickKind,
+  type SourceFile,
   type SourcesInfo,
   type TestCase,
   type UpdateInfo,
@@ -146,7 +147,7 @@ export default function App() {
   const [aiData, setAiData] = useState<{
     taskText: string;
     templates: OutputTemplate[];
-    reference: { code: string; language: string } | null;
+    reference: { code: string; language: string; files: SourceFile[] } | null;
     inputFormat: string;
     inputConstraints: string;
     /** Method task: the tests' input/output is an assumption (shown with failed checks). */
@@ -494,7 +495,9 @@ export default function App() {
     setAiData({
       taskText,
       templates: r.outputTemplates ?? [],
-      reference: r.referenceSolution ? { code: r.referenceSolution, language: languageId } : null,
+      reference: r.referenceSolution
+        ? { code: r.referenceSolution, language: languageId, files: r.referenceFiles ?? [] }
+        : null,
       inputFormat: r.inputFormat ?? "",
       inputConstraints: r.inputConstraints ?? "",
       ioAssumptionNote: r.ioAssumptionNote ?? null,
@@ -558,7 +561,7 @@ export default function App() {
   const startVariation = (r: RunReport, request: Parameters<typeof checkVariations>[0]) => {
     if (!variationEnabled || !r.compileOk || r.passed < 1) return;
     // Several files: not supported yet (the backend says the same).
-    if ((request.studentFiles?.length ?? 0) > 1) {
+    if ((request.studentFiles?.length ?? 0) > 1 || (request.referenceFiles?.length ?? 0) > 1) {
       setVariation(skippedVariation("Der Variationstest ist bei mehreren Dateien noch nicht möglich."));
       return;
     }
@@ -632,6 +635,7 @@ export default function App() {
         studentCode: payload.code,
         studentFiles: payload.files,
         referenceSolution: reference?.code ?? null,
+        referenceFiles: reference?.files ?? [],
         compareMode,
         outputTemplates,
         // Only stdin tests are varied (test programs bring their own values).

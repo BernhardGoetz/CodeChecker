@@ -381,10 +381,25 @@ export function AiPanel({
                 onClick={() => setShowSolution((v) => !v)}
               >
                 {showSolution ? "Musterlösung ausblenden" : "Musterlösung anzeigen"}
+                {(result.referenceFiles?.length ?? 0) > 1 && ` (${result.referenceFiles?.length} Dateien)`}
               </button>
-              <pre id={solutionId} className="output solution-code" hidden={!showSolution}>
-                {result.referenceSolution}
-              </pre>
+              {(result.referenceFiles?.length ?? 0) > 1 ? (
+                // Several files: one block per file, headed by its path.
+                <div id={solutionId} hidden={!showSolution}>
+                  {result.referenceFiles?.map((f) => (
+                    <div key={f.path}>
+                      <p className="small muted">
+                        <code>{f.path}</code>
+                      </p>
+                      <pre className="output solution-code">{f.content}</pre>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <pre id={solutionId} className="output solution-code" hidden={!showSolution}>
+                  {result.referenceSolution}
+                </pre>
+              )}
             </>
           )}
         </div>
