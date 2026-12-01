@@ -29,12 +29,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::eta;
 use super::llama::{ChatRequest, ChatResponse, Llm};
+use super::multi_file::{self, FileLayout};
 use super::no_input;
-use super::prompts::{self, SolutionContext, MAX_EXAMPLES, MAX_INPUTS};
+use super::prompts::{self, SolutionContext, SolutionFormat, MAX_EXAMPLES, MAX_INPUTS};
 use super::AiError;
 use crate::engine;
 use crate::runner::compare::{group_outputs, normalize_newlines, CompareMode};
 use crate::runner::prompt_tolerance::{matches_ignoring_prompts, prompt_budget};
+use crate::runner::sources::SourceFile;
 use crate::runner::template::{self, OutputTemplate};
 use crate::runner::{self, languages, StepOutput};
 
@@ -61,6 +63,24 @@ const STRUCTURE_MAX_TOKENS: u32 = 1024;
 /// forbids), the median 81. A cut-off answer is not compiled but repaired
 /// with [`prompts::TRUNCATED_REPAIR`].
 pub const SOLUTION_MAX_TOKENS: u32 = 640;
+/// Extra tokens per further file of a multi-file solution and the upper
+/// bound (the context is `llama::ctx_size`, 12 288 tokens for 3 solutions
+/// with `--kv-unified`: prompt plus 3 answers of the bound fit).
+pub const SOLUTION_TOKENS_PER_FILE: u32 = 384;
+pub const SOLUTION_MAX_TOKENS_FILES: u32 = 1600;
+
+/// Token limit of a solution answer: [`SOLUTION_MAX_TOKENS`] for one file,
+/// [`SOLUTION_TOKENS_PER_FILE`] more per further file the task asks for,
+/// at most [`SOLUTION_MAX_TOKENS_FILES`]. Pure.
+pub fn solution_max_tokens(layout: Option<&FileLayout>) -> u32 {
+    match layout {
+        None => SOLUTION_MAX_TOKENS,
+        Some(l) => {
+            let extra = l.file_count().saturating_sub(1).max(1) as u32;
+            (SOLUTION_MAX_TOKENS + SOLUTION_TOKENS_PER_FILE * extra).min(SOLUTION_MAX_TOKENS_FILES)
+        }
+    }
+}
 const INPUTS_MAX_TOKENS: u32 = 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -257,6 +277,9 @@ pub struct Stats {
     /// "length", first round and repairs). They are not compiled but
     /// repaired with [`prompts::TRUNCATED_REPAIR`].
     pub solutions_truncated: usize,
+    /// The task asks for several files (see [`super::multi_file`]): the
+    /// solutions were written and checked as files.
+    pub multi_file: bool,
     pub tokens_per_second: Option<f64>,
     pub duration_ms: u64,
     /// Duration per step (for measuring where the time goes).
@@ -289,8 +312,13 @@ fn ms(d: Duration) -> u64 {
 #[serde(rename_all = "camelCase")]
 pub struct GenerateResult {
     pub tests: Vec<GeneratedTest>,
-    /// The solution that agreed with the majority most often.
+    /// The solution that agreed with the majority most often (several
+    /// files: the start file, else the first file).
     pub reference_solution: Option<String>,
+    /// The same solution as files, if it has several (a task asking for
+    /// several files, see [`super::multi_file`]); absent for one file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_files: Option<Vec<SourceFile>>,
     pub confidence: Confidence,
     /// The model's suggestion; only applied when the user accepts it.
     pub suggested_compare_mode: Option<CompareMode>,
@@ -359,6 +387,7 @@ pub fn api_task_result(
     GenerateResult {
         tests: Vec::new(),
         reference_solution: None,
+        reference_files: None,
         confidence: Confidence {
             level: ConfidenceLevel::Red,
             reasons: vec![API_TASK_REASON.into()],
@@ -512,12 +541,30 @@ pub trait Session: Send + Sync {
     ) -> impl Future<Output = Result<Vec<runner::ProgramOutcome>, AiError>> + Send {
         async { Err(AiError::Other(NO_TEST_PROGRAMS.into())) }
     }
+    /// Like [`Session::compile`] (`api`: [`Session::compile_api`]) for a
+    /// program of several files (see [`super::multi_file`]); the start is
+    /// chosen automatically.
+    fn compile_files(
+        &self,
+        files: &[SourceFile],
+        api: bool,
+    ) -> impl Future<Output = Result<CompileOutcome, AiError>> + Send {
+        async move {
+            match files {
+                [only] if api => self.compile_api(&only.content).await,
+                [only] => self.compile(&only.content).await,
+                _ => Err(AiError::Other(NO_FILES.into())),
+            }
+        }
+    }
     /// Removes the sandbox.
     fn close(self) -> impl Future<Output = ()> + Send;
 }
 
 /// Error of a [`Session`] without test programs.
 const NO_TEST_PROGRAMS: &str = "Testprogramme werden hier nicht unterstützt.";
+/// Error of a [`Session`] without programs of several files.
+const NO_FILES: &str = "Programme aus mehreren Dateien werden hier nicht unterstützt.";
 
 /// Opens sandbox sessions.
 pub trait Executor: Sync {
@@ -694,9 +741,10 @@ impl ExecInner {
 /// Container of a [`SandboxSession`] and the connection it belongs to.
 struct SessionState {
     sandbox: Option<(runner::SandboxSession, u64)>,
-    /// The program, recompiled after a recovery (`true`: as class or
-    /// method code for test programs, see [`Session::compile_api`]).
-    code: Option<(String, bool)>,
+    /// The program (code or files), recompiled after a recovery (`true`:
+    /// as class or method code for test programs, see
+    /// [`Session::compile_api`]).
+    code: Option<(String, Vec<SourceFile>, bool)>,
 }
 
 /// [`Session`] of the [`SandboxExecutor`].
@@ -749,6 +797,7 @@ impl SandboxSession {
         &self,
         st: &mut SessionState,
         code: &str,
+        files: &[SourceFile],
         api: bool,
     ) -> Result<CompileOutcome, AiError> {
         loop {
@@ -756,7 +805,9 @@ impl SandboxSession {
             let sandbox = &st.sandbox.as_ref().expect("ensured").0;
             self.inner.compiles.fetch_add(1, AtomicOrdering::SeqCst);
             let r = cancellable(&self.inner.cancel, async {
-                Ok(sandbox.compile_detailed(code, &[], None, &mut |_| {}).await)
+                Ok(sandbox
+                    .compile_detailed(code, files, None, &mut |_| {})
+                    .await)
             })
             .await?;
             match r {
@@ -780,10 +831,10 @@ impl SandboxSession {
                 return Ok(generation);
             }
             // New container after a recovery: compile the program again.
-            let Some((code, api)) = st.code.clone() else {
+            let Some((code, files, api)) = st.code.clone() else {
                 return Err(AiError::Other("Kein Programm übersetzt.".into()));
             };
-            if !self.compile_locked(st, &code, api).await?.ok {
+            if !self.compile_locked(st, &code, &files, api).await?.ok {
                 return Err(AiError::Other(
                     "Das Programm ließ sich nach dem Neustart der Container-Engine nicht \
                      mehr übersetzen."
@@ -797,14 +848,24 @@ impl SandboxSession {
 impl Session for SandboxSession {
     async fn compile(&self, code: &str) -> Result<CompileOutcome, AiError> {
         let mut st = self.state.lock().await;
-        st.code = Some((code.to_string(), false));
-        self.compile_locked(&mut st, code, false).await
+        st.code = Some((code.to_string(), Vec::new(), false));
+        self.compile_locked(&mut st, code, &[], false).await
     }
 
     async fn compile_api(&self, code: &str) -> Result<CompileOutcome, AiError> {
         let mut st = self.state.lock().await;
-        st.code = Some((code.to_string(), true));
-        self.compile_locked(&mut st, code, true).await
+        st.code = Some((code.to_string(), Vec::new(), true));
+        self.compile_locked(&mut st, code, &[], true).await
+    }
+
+    async fn compile_files(
+        &self,
+        files: &[SourceFile],
+        api: bool,
+    ) -> Result<CompileOutcome, AiError> {
+        let mut st = self.state.lock().await;
+        st.code = Some((String::new(), files.to_vec(), api));
+        self.compile_locked(&mut st, "", files, api).await
     }
 
     async fn run(&self, inputs: &[String]) -> Result<Vec<StepOutput>, AiError> {
@@ -1654,6 +1715,9 @@ struct Plan {
     parallel_inputs: bool,
     /// The task reads no input: longer solution answers are expected.
     no_input: bool,
+    /// Expected solution length relative to one file (several files:
+    /// larger, like the token limit, see [`solution_max_tokens`]).
+    solution_scale: f64,
     /// Output tokens of the solution answers so far.
     solution_tokens: Vec<f64>,
     compiled: bool,
@@ -1687,11 +1751,12 @@ impl Plan {
     /// Realistic output of one solution: the mean of the answers so far.
     fn solution_gen(&self) -> f64 {
         if self.solution_tokens.is_empty() {
-            if self.no_input {
-                SOLUTION_EXPECTED_TOKENS_NO_INPUT
-            } else {
-                SOLUTION_EXPECTED_TOKENS
-            }
+            self.solution_scale
+                * if self.no_input {
+                    SOLUTION_EXPECTED_TOKENS_NO_INPUT
+                } else {
+                    SOLUTION_EXPECTED_TOKENS
+                }
         } else {
             self.solution_tokens.iter().sum::<f64>() / self.solution_tokens.len() as f64
         }
@@ -1828,9 +1893,21 @@ struct Run<'a, L, E, P> {
     llm: &'a L,
     exec: &'a E,
     lang: &'static languages::LanguageConfig,
+    /// The task asks for several files (see [`multi_file::expected_files`]):
+    /// solutions are written and checked as files. `None`: one file, as
+    /// before 1.2.0.
+    layout: Option<FileLayout>,
     /// Cancelled by the user or after a fatal error in one of the tasks.
     cancel: CancellationToken,
     shared: Mutex<Shared<P>>,
+}
+
+/// A program ready to compile (see [`Run::prepare`]).
+struct Prepared {
+    /// The code (several files: the start file's).
+    code: String,
+    /// Several files; empty for one code block.
+    files: Vec<SourceFile>,
 }
 
 /// One candidate solution while it is generated, checked and repaired.
@@ -1841,7 +1918,11 @@ struct Attempt<S> {
     /// Why the program did not compile (missing code block, no class with `main`,
     /// compiler message): reason for a repair round.
     failure: Option<String>,
+    /// The program (several files: the start file, see
+    /// [`multi_file::ExtractedFiles::main_content`]).
     code: Option<String>,
+    /// The program's files if the task asks for several (else empty).
+    files: Vec<SourceFile>,
     compiled: bool,
     passes: bool,
     example_outputs: Vec<StepOutput>,
@@ -1866,6 +1947,7 @@ impl<S> Attempt<S> {
             session: None,
             failure: None,
             code: None,
+            files: Vec::new(),
             compiled: false,
             passes: false,
             example_outputs: Vec::new(),
@@ -2064,15 +2146,80 @@ where
 
     /// A solution request: the answer starts inside the code block and
     /// ends at its closing fence (no explanations).
+    ///
+    /// Several files: the answer starts with the first file's path and runs
+    /// to its end (one block per file), with a larger token limit.
     fn solution_request(&self, messages: Vec<super::llama::ChatMessage>) -> ChatRequest {
+        let (prefill, stop) = match self.layout {
+            None => (
+                prompts::code_prefill(self.lang.id),
+                vec![prompts::CODE_STOP.to_string()],
+            ),
+            Some(_) => (prompts::files_prefill(self.lang.id), Vec::new()),
+        };
         ChatRequest {
             messages,
             temperature: SOLUTION_TEMPERATURE,
-            max_tokens: SOLUTION_MAX_TOKENS,
+            max_tokens: solution_max_tokens(self.layout.as_ref()),
             json_schema: None,
             seed: None,
-            prefill: Some(prompts::code_prefill(self.lang.id)),
-            stop: vec![prompts::CODE_STOP.to_string()],
+            prefill: Some(prefill),
+            stop,
+        }
+    }
+
+    /// Format of the solution answers.
+    fn format(&self) -> SolutionFormat {
+        if self.layout.is_some() {
+            SolutionFormat::Files
+        } else {
+            SolutionFormat::Single
+        }
+    }
+
+    /// The program in a solution answer, ready to compile: one code block
+    /// (`api`: no main needed), or the files of a multi-file answer (see
+    /// [`multi_file::extract_files`]). `Err`: English reason for a repair.
+    fn prepare(&self, answer: &str, api: bool) -> Result<Prepared, String> {
+        if self.layout.is_none() {
+            return match prompts::extract_code(answer, self.lang.id) {
+                None => Err("No code block found in the answer.".into()),
+                Some(c) if !api && languages::precheck(self.lang, &c).is_some() => {
+                    Err("The program needs exactly one top-level class with \
+                     `public static void main(String[] args)`."
+                        .into())
+                }
+                Some(c) => Ok(Prepared {
+                    code: c,
+                    files: Vec::new(),
+                }),
+            };
+        }
+        let x = multi_file::extract_files(answer, self.lang)?;
+        if let Some(hint) = x.start_hint.as_ref().filter(|_| !api) {
+            let rule = match self.lang.id {
+                "java" => "Exactly one class must have `public static void main(String[] args)`.",
+                _ => "The program must start with `main.py` in the top folder.",
+            };
+            return Err(format!("{} {rule} ({hint})", multi_file::NO_SINGLE_START));
+        }
+        Ok(Prepared {
+            code: x.main_content(),
+            files: x.files,
+        })
+    }
+
+    /// Compiles a prepared program in `session`.
+    async fn compile_prepared(
+        &self,
+        session: &E::Session,
+        p: &Prepared,
+        api: bool,
+    ) -> Result<CompileOutcome, AiError> {
+        match (p.files.is_empty(), api) {
+            (true, false) => session.compile(&p.code).await,
+            (true, true) => session.compile_api(&p.code).await,
+            (false, api) => session.compile_files(&p.files, api).await,
         }
     }
 
@@ -2096,32 +2243,25 @@ where
             a.failure = Some(prompts::TRUNCATED_REPAIR.into());
             return Ok(());
         }
-        let code = match prompts::extract_code(&answer, self.lang.id) {
-            None => {
-                a.failure = Some("No code block found in the answer.".into());
+        let program = match self.prepare(&answer, false) {
+            Ok(p) => p,
+            Err(reason) => {
+                a.failure = Some(reason);
                 return Ok(());
             }
-            Some(c) if languages::precheck(self.lang, &c).is_some() => {
-                a.failure = Some(
-                    "The program needs exactly one top-level class with \
-                     `public static void main(String[] args)`."
-                        .into(),
-                );
-                return Ok(());
-            }
-            Some(c) => c,
         };
         let Some(session) = a.session.as_ref() else {
             return Ok(());
         };
         self.check()?;
-        let compiled = session.compile(&code).await?;
+        let compiled = self.compile_prepared(session, &program, false).await?;
         if !compiled.ok {
             a.failure = Some(compiler_text(compiled.output.as_ref()));
             return Ok(());
         }
         a.compiled = true;
-        a.code = Some(code);
+        a.code = Some(program.code);
+        a.files = program.files;
         a.example_outputs = if example_inputs.is_empty() {
             Vec::new()
         } else {
@@ -2198,22 +2338,26 @@ where
             a.failure = Some(prompts::TRUNCATED_REPAIR.into());
             return Ok(());
         }
-        let Some(code) = prompts::extract_code(&answer, self.lang.id) else {
-            a.failure = Some("No code block found in the answer.".into());
-            return Ok(());
+        let program = match self.prepare(&answer, true) {
+            Ok(p) => p,
+            Err(reason) => {
+                a.failure = Some(reason);
+                return Ok(());
+            }
         };
         let Some(session) = a.session.as_ref() else {
             return Ok(());
         };
         self.check()?;
-        let compiled = session.compile_api(&code).await?;
+        let compiled = self.compile_prepared(session, &program, true).await?;
         if !compiled.ok {
             a.failure = Some(compiler_text(compiled.output.as_ref()));
             return Ok(());
         }
         a.compiled = true;
         a.passes = true;
-        a.code = Some(code);
+        a.code = Some(program.code);
+        a.files = program.files;
         Ok(())
     }
 
@@ -2306,7 +2450,10 @@ where
             class_name: class_name.as_deref(),
             signatures: &signatures,
         };
-        let base_messages = prompts::api_solution_messages(&req.task_text, lang.id, &ctx);
+        let base_messages = match &self.layout {
+            None => prompts::api_solution_messages(&req.task_text, lang.id, &ctx),
+            Some(l) => prompts::api_multi_solution_messages(&req.task_text, lang.id, &ctx, l),
+        };
         let program_messages = prompts::test_program_messages(&req.task_text, lang.id, &ctx);
         {
             let mut s = self.shared();
@@ -2416,17 +2563,19 @@ where
                         let failure = a.failure.clone().unwrap_or_default();
                         let answer = a.answer.clone().unwrap_or_default();
                         a.messages = if a.truncated {
-                            prompts::truncated_repair_messages(
+                            prompts::truncated_repair_messages_in(
                                 std::mem::take(&mut a.messages),
                                 &answer,
                                 lang.id,
+                                self.format(),
                             )
                         } else {
-                            prompts::repair_messages(
+                            prompts::repair_messages_in(
                                 std::mem::take(&mut a.messages),
                                 &answer,
                                 &failure,
                                 lang.id,
+                                self.format(),
                             )
                         };
                         match self.chat(self.solution_request(a.messages.clone())).await {
@@ -2496,11 +2645,11 @@ where
         )
         .await;
         let compiled = attempts.iter().filter(|a| a.passes).count();
-        let mut codes: Vec<String> = Vec::new();
+        let mut codes: Vec<(String, Vec<SourceFile>)> = Vec::new();
         let mut sessions: Vec<E::Session> = Vec::new();
         for a in attempts.into_iter().filter(|a| a.passes) {
             if let (Some(code), Some(session)) = (a.code, a.session) {
-                codes.push(code);
+                codes.push((code, a.files));
                 sessions.push(session);
             }
         }
@@ -2613,8 +2762,12 @@ where
                 .as_deref()
                 .filter(|_| kind == super::api_task::ApiKind::MethodDemo),
         );
-        let confidence = api_tests::decide_api_confidence(&evidence, &note);
+        let mut confidence = api_tests::decide_api_confidence(&evidence, &note);
         let red = confidence.level == ConfidenceLevel::Red;
+        let (reference, reference_files) = split_reference(reference);
+        if let Some(files) = reference_files.as_ref().filter(|_| !red) {
+            confidence.reasons.push(multi_file_reason(files));
+        }
 
         let mut shared = self.shared();
         let mut stats = std::mem::take(&mut shared.stats);
@@ -2631,6 +2784,7 @@ where
         Ok(GenerateResult {
             tests: if red { Vec::new() } else { evidence.vote.tests },
             reference_solution: if red { None } else { reference },
+            reference_files: if red { None } else { reference_files },
             confidence,
             suggested_compare_mode: None,
             compare_mode: mode,
@@ -2645,6 +2799,31 @@ where
             task_kind: TaskKind::Api,
         })
     }
+}
+
+/// The reference solution as single-file field and, if it has several
+/// files, as files.
+fn split_reference(
+    r: Option<(String, Vec<SourceFile>)>,
+) -> (Option<String>, Option<Vec<SourceFile>>) {
+    match r {
+        None => (None, None),
+        Some((code, files)) => (Some(code), (files.len() > 1).then_some(files)),
+    }
+}
+
+/// German note for a reference solution of several files.
+pub fn multi_file_reason(files: &[SourceFile]) -> String {
+    let paths = files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Mehrere Dateien: Die Musterlösung besteht aus {} Dateien ({paths}). Der \
+         Variationstest ist bei mehreren Dateien noch nicht möglich.",
+        files.len()
+    )
 }
 
 /// Indices of the empty input and the probe in the check inputs, for a
@@ -2901,14 +3080,22 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
     // Method tasks take the test program branch above, so this is `None`
     // on the stdin path since 1.2.0; the cap of 1.1.2 stays for safety.
     let method_demo = super::api_task::method_demo_task(&req.task_text);
+    // Several files (1.2.0): only if the text asks for them; every other
+    // task keeps the single-file prompts and checks.
+    let layout =
+        Some(multi_file::expected_files(&req.task_text, lang.id)).filter(FileLayout::is_multi);
+    let multi = layout.is_some();
+    let solution_scale = solution_max_tokens(layout.as_ref()) as f64 / SOLUTION_MAX_TOKENS as f64;
     let run = Run {
         llm,
         exec,
         lang,
+        layout,
         cancel: cancel.child_token(),
         shared: Mutex::new(Shared {
             stats: Stats {
                 solutions_requested: settings.solutions,
+                multi_file: multi,
                 ..Stats::default()
             },
             tps_sum: 0.0,
@@ -2928,6 +3115,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                     solutions: settings.solutions,
                     parallel_inputs: true,
                     no_input: false,
+                    solution_scale,
                     solution_tokens: Vec::new(),
                     compiled: lang.id == "java",
                     prior: settings.speeds.unwrap_or_else(eta::default_speeds),
@@ -3062,7 +3250,10 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             class_name: class_name.as_deref(),
             no_input,
         };
-        let base_messages = prompts::solution_messages(&req.task_text, lang.id, &ctx);
+        let base_messages = match &run.layout {
+            None => prompts::solution_messages(&req.task_text, lang.id, &ctx),
+            Some(l) => prompts::multi_solution_messages(&req.task_text, lang.id, &ctx, l),
+        };
         let n = settings.solutions;
         {
             let mut s = run.shared();
@@ -3205,24 +3396,28 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                             );
                             let failure = a.failure.clone().unwrap_or_default();
                             let answer = a.answer.clone().unwrap_or_default();
+                            let format = run.format();
                             a.messages = if a.truncated {
-                                prompts::truncated_repair_messages(
+                                prompts::truncated_repair_messages_in(
                                     std::mem::take(&mut a.messages),
                                     &answer,
                                     lang.id,
+                                    format,
                                 )
                             } else if a.reads_input {
-                                prompts::no_input_repair_messages(
+                                prompts::no_input_repair_messages_in(
                                     std::mem::take(&mut a.messages),
                                     &answer,
                                     lang.id,
+                                    format,
                                 )
                             } else {
-                                prompts::repair_messages(
+                                prompts::repair_messages_in(
                                     std::mem::take(&mut a.messages),
                                     &answer,
                                     &failure,
                                     lang.id,
+                                    format,
                                 )
                             };
                             match run.chat(run.solution_request(a.messages.clone())).await {
@@ -3311,12 +3506,17 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
         // Per survivor: code, outputs on the check inputs, sandbox and the
         // conversation (for a repair after the vote, see `ignoring_input`).
         #[allow(clippy::type_complexity)]
-        let survivors: Vec<(String, Vec<StepOutput>, E::Session, Conversation)> = attempts
+        let survivors: Vec<(
+            (String, Vec<SourceFile>),
+            Vec<StepOutput>,
+            E::Session,
+            Conversation,
+        )> = attempts
             .into_iter()
             .filter(|a| a.passes)
             .filter_map(|a| {
                 let conv = (a.messages, a.answer.unwrap_or_default());
-                Some((a.code?, a.example_outputs, a.session?, conv))
+                Some(((a.code?, a.files), a.example_outputs, a.session?, conv))
             })
             .collect();
         {
@@ -3330,7 +3530,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
 
         let finish = |run: &Run<'_, L, E, _>,
                       tests: Vec<GeneratedTest>,
-                      reference: Option<String>,
+                      reference: Option<(String, Vec<SourceFile>)>,
                       ev: Evidence| {
             let mut shared = run.shared();
             let mut stats = std::mem::take(&mut shared.stats);
@@ -3355,11 +3555,19 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                 note
             });
             let red = confidence.level == ConfidenceLevel::Red;
-            // Method tasks: the variation check would vary an assumed main.
-            let variation_suggested = (fixed_values || stats.no_input) && method_demo.is_none();
+            let (reference, reference_files) = split_reference(reference);
+            if let Some(files) = reference_files.as_ref().filter(|_| !red) {
+                confidence.reasons.push(multi_file_reason(files));
+            }
+            // Method tasks: the variation check would vary an assumed main;
+            // several files: not possible yet.
+            let variation_suggested = (fixed_values || stats.no_input)
+                && method_demo.is_none()
+                && reference_files.is_none();
             GenerateResult {
                 tests: if red { Vec::new() } else { tests },
                 reference_solution: if red { None } else { reference },
+                reference_files: if red { None } else { reference_files },
                 confidence,
                 suggested_compare_mode: suggested,
                 compare_mode: mode,
@@ -3563,11 +3771,12 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                 async move {
                     let (messages, answer) = &convs[i];
                     let samples = ignored_samples(results[i].as_deref(), all_inputs);
-                    let messages = prompts::input_ignored_repair_messages(
+                    let messages = prompts::input_ignored_repair_messages_in(
                         messages.clone(),
                         answer,
                         lang.id,
                         &samples,
+                        run.format(),
                     );
                     let r = match run.chat(run.solution_request(messages)).await {
                         Ok(r) => r,
@@ -3579,15 +3788,18 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                     if r.finish_reason.as_deref() == Some("length") {
                         return Ok(None);
                     }
-                    let Some(code) = prompts::extract_code(&r.content, lang.id)
-                        .filter(|c| languages::precheck(lang, c).is_none())
-                    else {
+                    let Ok(program) = run.prepare(&r.content, false) else {
                         return Ok(None);
                     };
                     run.check()?;
-                    if !sessions[i].compile(&code).await?.ok {
+                    if !run
+                        .compile_prepared(&sessions[i], &program, false)
+                        .await?
+                        .ok
+                    {
                         return Ok(None);
                     }
+                    let code = (program.code, program.files);
                     run.check()?;
                     let outs = sessions[i].run(all_inputs).await?;
                     let passes = outs.len() == all_inputs.len()
@@ -3886,6 +4098,8 @@ mod tests {
         closed: usize,
         compiles: usize,
         runs: usize,
+        /// Paths of every program of several files compiled (with `api`).
+        file_sets: Vec<(Vec<String>, bool)>,
     }
 
     struct MockExec {
@@ -4022,6 +4236,21 @@ mod tests {
 
         async fn compile_api(&self, code: &str) -> Result<CompileOutcome, AiError> {
             self.compile(code).await
+        }
+
+        /// The files' contents joined: the keywords work as for one file.
+        async fn compile_files(
+            &self,
+            files: &[SourceFile],
+            api: bool,
+        ) -> Result<CompileOutcome, AiError> {
+            self.counters
+                .lock()
+                .unwrap()
+                .file_sets
+                .push((files.iter().map(|f| f.path.clone()).collect(), api));
+            let joined: String = files.iter().map(|f| f.content.as_str()).collect();
+            self.compile(&joined).await
         }
 
         /// Test programs `call:<text>`: the solution's keyword decides the
@@ -5453,6 +5682,7 @@ mod tests {
             solutions: 3,
             parallel_inputs: true,
             no_input: false,
+            solution_scale: 1.0,
             solution_tokens: Vec::new(),
             compiled: true,
             prior: eta::default_speeds(),
@@ -7367,5 +7597,213 @@ mod tests {
             &["Ergebnis: -3000000".to_string()]
         ));
         assert!(overflow_suspect("", "Ergebnis: -2147483648.\n", &[]));
+    }
+
+    // --- Several files (1.2.0, P4) ---------------------------------------------
+
+    const MULTI_TASK: &str = "Lies eine ganze Zahl n und gib 2·n aus. Die Klassen Rechner und \
+        Main stehen jeweils in einer eigenen Datei.\n\nBeispiel:\nEingabe:\n  21\nAusgabe:\n  42\n";
+
+    /// A Java answer of two files; `main` goes into `Main.java`.
+    fn two_files(rechner: &str, main: &str) -> String {
+        format!(
+            "```java\n// File: {rechner}\npublic class Rechner {{ int f(int n) {{ return n; }} }}\n```\n\n\
+             ```java\n// File: Main.java\npublic class Main {{\n    // {main}\n    public static void \
+             main(String[] a) {{ }}\n}}\n```"
+        )
+    }
+
+    fn multi_model(
+        answers: Vec<String>,
+    ) -> impl Fn(&ChatRequest, usize) -> Result<String, AiError> + Sync {
+        let counter = Mutex::new(0usize);
+        move |r, _| {
+            if is_structure(r) {
+                Ok(structure_json(&[("21", "42")], "lines"))
+            } else if is_inputs(r) {
+                Ok(r#"{"inputs": ["1", "2", "3", "7"]}"#.into())
+            } else {
+                let mut c = counter.lock().unwrap();
+                let a = answers[*c % answers.len()].clone();
+                *c += 1;
+                Ok(a)
+            }
+        }
+    }
+
+    #[test]
+    fn multi_file_task_gets_tests_from_files() {
+        let llm = MockLlm::new(multi_model(vec![two_files("Rechner.java", "double")]));
+        let exec = MockExec::new();
+        let token = CancellationToken::new();
+        let r = block_on(generate(
+            &llm,
+            &exec,
+            &java_req(MULTI_TASK),
+            settings(3),
+            &token,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        assert!(!r.tests.is_empty());
+        assert!(r.stats.multi_file);
+        let files = r.reference_files.as_ref().expect("Mehrere Dateien");
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["Rechner.java", "Main.java"]);
+        // The single-file field holds the start file.
+        assert!(r
+            .reference_solution
+            .as_ref()
+            .unwrap()
+            .contains("class Main"));
+        assert!(r
+            .confidence
+            .reasons
+            .iter()
+            .any(|x| x.starts_with("Mehrere Dateien: Die Musterlösung besteht aus 2 Dateien")));
+        assert!(!r.variation_suggested);
+        // Compiled as files, not as one program.
+        let c = exec.get();
+        assert_eq!(c.file_sets.len(), 3);
+        assert!(c.file_sets.iter().all(|(p, api)| p.len() == 2 && !api));
+        drop(c);
+        // Solution requests: multi-file prefill, no stop, larger limit.
+        let solution = llm
+            .calls()
+            .into_iter()
+            .find(|c| prompts::is_step(&c.messages, "one ```java code block per file"))
+            .expect("Mehrdatei-Lösung");
+        assert_eq!(solution.prefill.as_deref(), Some("```java\n// File: "));
+        assert!(solution.stop.is_empty());
+        assert_eq!(solution.max_tokens, 1024);
+        assert!(solution.messages[1]
+            .content
+            .contains("Classes that go into files of their own: `Rechner`, `Main`"));
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["referenceFiles"][1]["path"], "Main.java");
+    }
+
+    #[test]
+    fn single_file_tasks_keep_their_requests_and_results() {
+        let llm = MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["double"],
+            r#"{"inputs": ["1", "2", "3"]}"#,
+        ));
+        let exec = MockExec::new();
+        let token = CancellationToken::new();
+        let r = block_on(generate(
+            &llm,
+            &exec,
+            &req(None),
+            settings(3),
+            &token,
+            |_| {},
+        ))
+        .unwrap();
+        assert!(!r.stats.multi_file);
+        assert!(r.reference_files.is_none());
+        assert!(exec.get().file_sets.is_empty());
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("referenceFiles").is_none());
+        for c in llm.calls().iter().filter(|c| c.prefill.is_some()) {
+            assert_eq!(c.prefill.as_deref(), Some("```python\n"));
+            assert_eq!(c.stop, vec![prompts::CODE_STOP.to_string()]);
+            assert_eq!(c.max_tokens, SOLUTION_MAX_TOKENS);
+        }
+    }
+
+    #[test]
+    fn invalid_paths_and_two_mains_are_repaired() {
+        // First round: an invalid path, two classes with main, a good one;
+        // the repairs bring good answers.
+        let two_mains = "```java\n// File: A.java\npublic class A { public static void main(String[] x) {} }\n```\n```java\n// File: B.java\npublic class B { public static void main(String[] x) {} }\n```".to_string();
+        let llm = MockLlm::new(multi_model(vec![
+            two_files("../Rechner.java", "double"),
+            two_mains,
+            two_files("Rechner.java", "double"),
+            two_files("Rechner.java", "double"),
+            two_files("Rechner.java", "double"),
+        ]));
+        let r = generate_with(&llm, java_req(MULTI_TASK), 3).unwrap();
+        assert_eq!(r.stats.solutions_passed, 3, "{:?}", r.confidence);
+        assert_eq!(r.stats.solutions_repaired, 2);
+        let repairs: Vec<String> = llm
+            .calls()
+            .into_iter()
+            .filter(|c| c.prefill.is_some() && c.messages.len() > 2)
+            .map(|c| c.messages[3].content.clone())
+            .collect();
+        assert_eq!(repairs.len(), 2);
+        assert!(repairs
+            .iter()
+            .any(|m| m.contains("Invalid file path `../Rechner.java`")));
+        assert!(repairs
+            .iter()
+            .any(|m| m.contains(multi_file::NO_SINGLE_START)
+                && m.contains("public static void main")));
+        assert!(repairs
+            .iter()
+            .all(|m| m.ends_with("each starting with its `// File:` line.")));
+    }
+
+    #[test]
+    fn multi_file_class_task_gets_test_programs() {
+        let text = "Erstellen Sie die Klassen Student und Kurs jeweils in einer eigenen Datei. \
+                    Die Klasse Kurs hat die Methode anzahl(), die die Zahl der Studenten \
+                    zurückgibt.";
+        let answer = "```java\n// File: Student.java\npublic class Student { }\n```\n```java\n// File: Kurs.java\n// rev\npublic class Kurs { }\n```".to_string();
+        let programs = blocks("java", &["call:Uni", "call:abc", "call:xy"]);
+        let counter = Mutex::new(0usize);
+        let llm = MockLlm::new(move |r: &ChatRequest, _| {
+            if is_programs(r) {
+                return Ok(programs.clone());
+            }
+            assert!(is_api_solution(r), "unexpected request");
+            *counter.lock().unwrap() += 1;
+            Ok(answer.clone())
+        });
+        let exec = MockExec::new();
+        let token = CancellationToken::new();
+        let r = block_on(generate(
+            &llm,
+            &exec,
+            &java_req(text),
+            settings(3),
+            &token,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(r.task_kind, TaskKind::Api);
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        assert_eq!(r.tests[0].expected, "inU\n");
+        assert_eq!(r.reference_files.as_ref().map(Vec::len), Some(2));
+        let c = exec.get();
+        assert_eq!(c.file_sets.len(), 3);
+        assert!(c.file_sets.iter().all(|(_, api)| *api));
+    }
+
+    #[test]
+    fn solution_token_limit_grows_with_the_files() {
+        let l = |n: usize| FileLayout {
+            units: (0..n).map(|i| format!("K{i}")).collect(),
+            own_files: true,
+            ..FileLayout::default()
+        };
+        assert_eq!(solution_max_tokens(None), SOLUTION_MAX_TOKENS);
+        assert_eq!(solution_max_tokens(Some(&l(2))), 1024);
+        assert_eq!(solution_max_tokens(Some(&l(3))), 1408);
+        assert_eq!(solution_max_tokens(Some(&l(8))), SOLUTION_MAX_TOKENS_FILES);
     }
 }
