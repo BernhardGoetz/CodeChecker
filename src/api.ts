@@ -100,6 +100,12 @@ export interface RunReport {
   tests: TestResult[];
   passed: number;
   total: number;
+  /** Started class (Java, qualified) or start file (Python), if any. */
+  entry?: string | null;
+  /** Paths of the source files in the container. */
+  files?: string[];
+  /** Warnings about the files (e.g. package and folder differ). */
+  warnings?: string[];
 }
 
 export type Progress =
@@ -125,9 +131,29 @@ export type CompareMode =
 /** Same limit as MAX_TOLERANCE in src-tauri/src/runner/compare.rs. */
 export const MAX_TOLERANCE = 1e6;
 
+/** One source file of a submission; `path` is relative with "/" (e.g. "bank/Konto.java"). */
+export interface SourceFile {
+  path: string;
+  content: string;
+}
+
+/** Result of inspect_sources: start candidates, hints and container paths (no engine needed). */
+export interface SourcesInfo {
+  entries: string[];
+  entry: string | null;
+  hint: string | null;
+  warnings: string[];
+  targets: string[];
+}
+
 export interface RunRequest {
   language: string;
+  /** Single-file submission; ignored when `files` is set. */
   code: string;
+  /** The submission as files (packages, modules); empty or missing = `code`. */
+  files?: SourceFile[];
+  /** Start class (Java, qualified) or start file (Python); missing = automatic. */
+  entry?: string | null;
   /** origin "ai": input prompts in the output are tolerated (AI tests only). */
   tests: { name: string; input: string; expected: string; origin?: "ai" }[];
   trimWhitespace: boolean;
@@ -141,6 +167,8 @@ export interface RunRequest {
 export const dockerStatus = () => invoke<DockerStatus>("docker_status");
 export const listLanguages = () => invoke<LanguageInfo[]>("list_languages");
 export const runTests = (request: RunRequest) => invoke<RunReport>("run_tests", { request });
+export const inspectSources = (language: string, files: SourceFile[], entry: string | null = null) =>
+  invoke<SourcesInfo>("inspect_sources", { language, files, entry });
 export const onProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("run-progress", (e) => cb(e.payload));
 
@@ -471,6 +499,8 @@ export interface VariationRequest {
   taskText: string;
   language: string;
   studentCode: string;
+  /** The submission as files; several files are not checked yet (skipped). */
+  studentFiles?: SourceFile[];
   /** Reference solution from the test generation (required, else skipped). */
   referenceSolution: string | null;
   compareMode?: CompareMode;

@@ -7,6 +7,26 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 
 ## [Unveröffentlicht]
 
+### Hinzugefügt
+
+- Grundlage für Abgaben aus mehreren Dateien (Etappe 1 von Version 1.2.0, in der
+  Oberfläche noch nicht sichtbar): Der Prüf-Teil im Hintergrund übersetzt und startet
+  jetzt auch Programme aus mehreren Dateien – Java mit mehreren Klassen und Packages in
+  Ordnern (`import`, Start über den voll qualifizierten Klassennamen, bei mehreren
+  `main`-Methoden mit wählbarer Startklasse), Python mit Modulen, Packages (mit und ohne
+  `__init__.py`) und einer Startdatei auch in einem Unterordner. Jeder Dateipfad wird
+  vorher geprüft: nur relative Pfade ohne `..`, ohne versteckte Namen, nur `.java`- bzw.
+  `.py`-Dateien, höchstens 50 Dateien und 1 MB pro Abgabe.
+
+### Geändert
+
+- Vor jedem Übersetzen wird der Arbeitsordner im Container geleert, damit keine Dateien
+  eines früheren Programms (z. B. übersetzte Klassen einer anderen KI-Musterlösung)
+  mitlaufen. Abgaben aus einer Datei verhalten sich sonst wie bisher (gleiche
+  Dateinamen, Befehle und Meldungen).
+- Eine Byte-Order-Mark (BOM) am Dateianfang wird bei Abgaben aus mehreren Dateien
+  entfernt; `javac` lehnt sie sonst ab.
+
 ## [1.1.2] - 2026-11-26
 
 ### Hinzugefügt
