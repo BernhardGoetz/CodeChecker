@@ -118,6 +118,10 @@ pub fn java_source(program: &str, packages: &[String]) -> Result<(String, String
             let stem = analysed.file_stem().to_string();
             Ok((stem, format!("{imports}{program}"), main.clone()))
         }
+        [] if program.contains("void main") => Err(format!(
+            "Das Testprogramm hat eine main-Methode, aber nicht in der Form `public static void \
+             main(String[] args)` in einer Klasse (z. B. `public class {JAVA_CLASS}`)."
+        )),
         [] => {
             // Statements only: leading import lines stay in front.
             let mut head = String::new();
@@ -361,6 +365,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("A, B"), "{e}");
+        let e = java_source(
+            "class CodePrueferTest { static void main(String[] a) {} }",
+            &[],
+        )
+        .unwrap_err();
+        assert!(e.contains("public static void main"), "{e}");
         let e = prepare(java(), &Context::default(), 0, "  \n").unwrap_err();
         assert!(e.contains("leer"), "{e}");
     }

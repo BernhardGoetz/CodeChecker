@@ -2513,7 +2513,9 @@ where
         let mut programs = prompts::extract_blocks(&programs_answer.content, lang.id);
         let mut vote = api_tests::ProgramVote::default();
         let mut results: Vec<Vec<runner::ProgramOutcome>> = vec![Vec::new(); sessions.len()];
-        let phase = Instant::now();
+        // Sandbox time of the matrix only (a follow-up request counts as
+        // writing programs, `phase_ms.inputs`).
+        let mut matrix_ms = 0u64;
         if !sessions.is_empty() {
             // Matrix, and once more programs if too few are usable.
             let mut conversation = (program_messages.clone(), programs_answer.content.clone());
@@ -2531,6 +2533,7 @@ where
                         ),
                         Some((0, sessions.len())),
                     );
+                    let matrix = Instant::now();
                     let new = match self.program_matrix(&sessions, &programs[ran..]).await {
                         Ok(r) => r,
                         Err(e) => {
@@ -2538,6 +2541,7 @@ where
                             return Err(e);
                         }
                     };
+                    matrix_ms += ms(matrix.elapsed());
                     for (all, more) in results.iter_mut().zip(new) {
                         all.extend(more);
                     }
@@ -2614,7 +2618,7 @@ where
 
         let mut shared = self.shared();
         let mut stats = std::mem::take(&mut shared.stats);
-        stats.phase_ms.majority = ms(phase.elapsed());
+        stats.phase_ms.majority = matrix_ms;
         stats.programs_generated = evidence.programs;
         stats.programs_discarded = evidence.programs - evidence.vote.tests.len();
         stats.tests_dropped = evidence.vote.dropped;
