@@ -53,6 +53,18 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   aus mehreren Dateien und Packages – wird zusammen mit dem Testprogramm übersetzt; eine
   eigene `main` der Abgabe stört nicht, bei Python läuft kein Demo-Code unter
   `if __name__ == "__main__"`.
+- KI-Musterlösungen aus mehreren Dateien (Etappe 4 von Version 1.2.0): Verlangt eine
+  Aufgabe mehrere Dateien – Klassen „jeweils in einer eigenen Datei“, Java-Pakete wie
+  `bank` mit `import`, Python-Module wie `geometrie` neben `main.py` oder ausdrücklich
+  genannte Dateien wie `bank/Konto.java` –, schreibt die KI ihre drei Musterlösungen
+  als mehrere Dateien. Erkannt wird das nur am Aufgabentext, ohne das KI-Modell;
+  Aufgaben ohne solche Hinweise bleiben Einzeldatei-Aufgaben mit unveränderten
+  Prompts. Jede Datei wird vor dem Übersetzen geprüft wie eine Abgabe (nur Buchstaben,
+  Ziffern, `_`, `-`, `.`, höchstens 50 Dateien und 1 MB); ungültige oder fehlende Pfade
+  und Programme ohne eindeutige Startklasse bzw. ohne `main.py` gehen mit einem Hinweis
+  zur Reparatur an die KI zurück. Testprogramme für Klassen-Aufgaben laufen auch gegen
+  Lösungen aus mehreren Dateien. Die Musterlösung zeigt jede Datei mit ihrem Pfad; der
+  Variationstest ist bei mehreren Dateien noch nicht möglich und wird übersprungen.
 - Neuer Prüfstatus „Testprogramm passt nicht zum Code“ mit verständlicher Meldung, z. B.
   „Methode deposit(int) fehlt in BankAccount oder hat eine andere Signatur.“, „Klasse
   Konto nicht gefunden“ oder „Konstruktor BankAccount(String) … hat andere Parameter“.
