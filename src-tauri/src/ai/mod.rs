@@ -12,6 +12,7 @@ pub mod gguf;
 pub mod limits;
 pub mod llama;
 pub mod models;
+pub mod multi_file;
 pub mod no_input;
 pub mod ocr_fix;
 pub mod pipeline;

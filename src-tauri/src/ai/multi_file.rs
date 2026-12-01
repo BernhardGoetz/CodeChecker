@@ -1,0 +1,817 @@
+//! Solutions made of several files (Java classes in files of their own,
+//! packages; Python modules and packages), version 1.2.0.
+//!
+//! [`expected_files`] decides deterministically, without the model, from
+//! the task text whether a task asks for several files: file names
+//! (`bank/Konto.java`, `geometrie/punkt.py`), packages („Paket `bank`“),
+//! Python modules („Modul `geometrie`“) and classes that go „in eine eigene
+//! Datei“. Everything else stays a single-file task with the prompts and
+//! results of 1.1.2.
+//!
+//! [`extract_files`] reads a model answer with one code block per file
+//! (first line `// File: bank/Konto.java` or `# File: geometrie/punkt.py`)
+//! and checks every path like a submission (`runner::sources`) and the
+//! files like a run (`runner::project`) – before any engine access, so an
+//! invalid answer leads to a repair, never to a sandbox error. Pure,
+//! unit-tested.
+
+use crate::runner::languages::LanguageConfig;
+use crate::runner::sources::{self, SourceFile};
+use crate::runner::{java, project, python};
+
+use super::prompts::{plausible_class, GERMAN_NOUNS, QUOTES};
+
+/// What a multi-file task names, in order of appearance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileLayout {
+    /// File paths named by the task (`bank/Konto.java`).
+    pub files: Vec<String>,
+    /// Java packages or Python packages named by the task (`bank`, `a.b`).
+    pub packages: Vec<String>,
+    /// Java: classes that go into files of their own (only with a phrase
+    /// like „in einer eigenen Datei“). Python: modules named by the task
+    /// (standard library modules left out).
+    pub units: Vec<String>,
+    /// The task asks for files of their own („jeweils in einer eigenen
+    /// Datei“, „in separaten Dateien“).
+    pub own_files: bool,
+}
+
+impl FileLayout {
+    /// How many files a solution needs at least (an estimate for the token
+    /// limit; at least 2 for a multi-file task).
+    pub fn file_count(&self) -> usize {
+        let mut known: Vec<String> = self.files.iter().map(|f| f.to_lowercase()).collect();
+        for u in &self.units {
+            let file = if u.contains('/') || u.ends_with(".java") || u.ends_with(".py") {
+                u.to_lowercase()
+            } else if u.starts_with(|c: char| c.is_ascii_uppercase()) {
+                format!("{}.java", u.to_lowercase())
+            } else {
+                format!("{}.py", u.replace('.', "/").to_lowercase())
+            };
+            if !known
+                .iter()
+                .any(|k| *k == file || k.ends_with(&format!("/{file}")))
+            {
+                known.push(file);
+            }
+        }
+        let mut n = known.len();
+        if !self.packages.is_empty() {
+            // A class in the package and one using it.
+            n = n.max(self.packages.len() + 1).max(2);
+        }
+        if self.own_files {
+            n = n.max(2);
+        }
+        n
+    }
+
+    /// The task asks for a solution in several files.
+    pub fn is_multi(&self) -> bool {
+        self.file_count() >= 2
+    }
+}
+
+/// Phrases that ask for files of their own (lower case).
+const OWN_FILE_PHRASES: &[&str] = &[
+    "eigene datei",
+    "eigenen datei",
+    "eigener datei",
+    "eigenen dateien",
+    "separate datei",
+    "separaten datei",
+    "separaten dateien",
+    "getrennte datei",
+    "getrennten datei",
+    "getrennten dateien",
+    "mehrere dateien",
+    "mehreren dateien",
+    "own file",
+    "separate file",
+    "separate files",
+    "several files",
+    "multiple files",
+];
+
+/// Words after which Java packages or Python packages are named.
+const PACKAGE_WORDS: &[&str] = &["paket", "pakete", "paketen", "package", "packages"];
+/// Words after which Python modules are named.
+const MODULE_WORDS: &[&str] = &["modul", "module", "moduls", "modulen", "modules"];
+/// Words that continue a list of names („Punkt, Rechteck und Kreis“).
+const LIST_WORDS: &[&str] = &["und", "sowie", "and", "&"];
+
+/// Lower-case words that are no package or module name.
+const STOPWORDS: &[&str] = &[
+    "mit",
+    "und",
+    "oder",
+    "der",
+    "die",
+    "das",
+    "den",
+    "dem",
+    "des",
+    "ein",
+    "eine",
+    "einen",
+    "einem",
+    "einer",
+    "für",
+    "von",
+    "vom",
+    "zu",
+    "zum",
+    "zur",
+    "an",
+    "am",
+    "auf",
+    "im",
+    "in",
+    "ist",
+    "sind",
+    "wird",
+    "werden",
+    "soll",
+    "sollen",
+    "enthält",
+    "enthalten",
+    "liegt",
+    "liegen",
+    "with",
+    "and",
+    "or",
+    "the",
+    "a",
+    "an",
+    "of",
+    "for",
+    "to",
+    "in",
+    "is",
+    "are",
+    "named",
+    "namens",
+    "called",
+    "heißt",
+    "mit",
+    "aus",
+    "als",
+    "bei",
+    "nach",
+    "über",
+    "unter",
+];
+
+/// Python standard library modules task sheets mention („Verwenden Sie das
+/// Modul math“) – never a module to write.
+const PYTHON_STDLIB: &[&str] = &[
+    "math",
+    "random",
+    "sys",
+    "os",
+    "re",
+    "time",
+    "datetime",
+    "string",
+    "itertools",
+    "functools",
+    "collections",
+    "statistics",
+    "decimal",
+    "fractions",
+    "json",
+    "csv",
+    "turtle",
+    "typing",
+    "copy",
+    "operator",
+    "unittest",
+    "doctest",
+    "pathlib",
+    "dataclasses",
+    "enum",
+    "abc",
+    "heapq",
+    "bisect",
+    "textwrap",
+    "calendar",
+    "secrets",
+    "array",
+    "io",
+];
+
+/// A word without surrounding quotes and punctuation; `true` if it was
+/// quoted.
+fn bare_word(w: &str) -> (&str, bool) {
+    let quoted = w.trim_start_matches(['(', '[']).starts_with(QUOTES);
+    let b = w.trim_matches(|c: char| QUOTES.contains(&c) || "()[],;:!?{}<>".contains(c));
+    let b = b.strip_suffix('.').unwrap_or(b);
+    let b = b.trim_matches(|c: char| QUOTES.contains(&c));
+    (b, quoted)
+}
+
+/// A relative path of identifier-like segments ending in `ext`.
+fn file_name(word: &str, ext: &str) -> Option<String> {
+    let stem = word.strip_suffix(ext)?;
+    let ok = !stem.is_empty()
+        && stem.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !seg.starts_with(|c: char| c.is_ascii_digit())
+        });
+    ok.then(|| word.to_string())
+}
+
+/// `bank`, `a.b`: lower-case identifiers joined by dots.
+fn package_name(word: &str) -> bool {
+    !word.is_empty()
+        && word.len() <= 64
+        && word.split('.').all(|seg| {
+            seg.starts_with(|c: char| c.is_ascii_lowercase())
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        })
+}
+
+fn push_unique(list: &mut Vec<String>, name: String) {
+    if !list.contains(&name) {
+        list.push(name);
+    }
+}
+
+/// Names after `words[i]` (a keyword), as a list („Punkt, Rechteck und
+/// Kreis“): `accept(name, quoted)` decides per name; the list ends at the
+/// first other word.
+fn names_after(words: &[&str], i: usize, accept: impl Fn(&str, bool) -> bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut j = i + 1;
+    while let Some(w) = words.get(j) {
+        let (name, quoted) = bare_word(w);
+        if LIST_WORDS.contains(&name.to_lowercase().as_str()) && !out.is_empty() {
+            j += 1;
+            continue;
+        }
+        if !accept(name, quoted) {
+            break;
+        }
+        out.push(name.to_string());
+        // „Punkt,“ continues the list; „Punkt.“ or „Punkt:“ ends it.
+        let continues = w.ends_with(',')
+            || words
+                .get(j + 1)
+                .is_some_and(|n| LIST_WORDS.contains(&bare_word(n).0.to_lowercase().as_str()));
+        if !continues {
+            break;
+        }
+        j += 1;
+    }
+    out
+}
+
+/// The files a task asks for (see the module documentation); empty for a
+/// single-file task. Conservative: Java classes only count with a phrase
+/// like „in einer eigenen Datei“, unquoted package names only in a text
+/// about imports or folders, Python standard modules never. Pure.
+pub fn expected_files(text: &str, language: &str) -> FileLayout {
+    let java = language == "java";
+    let ext = if java { ".java" } else { ".py" };
+    let lower = text.to_lowercase();
+    let own_files = OWN_FILE_PHRASES.iter().any(|p| lower.contains(p));
+    // An unquoted name only counts if the text uses it as a name in code
+    // too (`import bank.Konto`, `bank/Konto.java`) – not „ein Paket wiegt“.
+    let corroborated = |name: &str| {
+        let n = name.to_lowercase();
+        [
+            format!("import {n}"),
+            format!("from {n}"),
+            format!("package {n}"),
+            format!("{n}/"),
+            format!("{n}.py"),
+        ]
+        .iter()
+        .any(|p| lower.contains(p.as_str()))
+    };
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut layout = FileLayout {
+        own_files,
+        ..FileLayout::default()
+    };
+    let accept_package = |name: &str, quoted: bool| {
+        package_name(name)
+            && !STOPWORDS.contains(&name)
+            && (quoted || (java && name.contains('.')) || corroborated(name))
+            && !(!java && PYTHON_STDLIB.contains(&name))
+    };
+    for (i, w) in words.iter().enumerate() {
+        let (bare, _) = bare_word(w);
+        if let Some(f) = file_name(bare, ext) {
+            if let Some((dir, _)) = f.rsplit_once('/') {
+                if java {
+                    push_unique(&mut layout.packages, dir.replace('/', "."));
+                }
+            }
+            push_unique(&mut layout.files, f);
+            continue;
+        }
+        let lw = bare.to_lowercase();
+        // `package bank;` in a quoted code line.
+        if java && *w == "package" {
+            if let Some(next) = words.get(i + 1).filter(|n| n.ends_with(';')) {
+                let name = next.trim_end_matches(';');
+                if package_name(name) {
+                    push_unique(&mut layout.packages, name.to_string());
+                    continue;
+                }
+            }
+        }
+        if PACKAGE_WORDS.contains(&lw.as_str()) || lw.ends_with("-paket") {
+            for p in names_after(&words, i, accept_package) {
+                push_unique(&mut layout.packages, p);
+            }
+            continue;
+        }
+        if !java && MODULE_WORDS.contains(&lw.as_str()) {
+            let accept = |name: &str, quoted: bool| {
+                let name = name.strip_suffix(".py").unwrap_or(name);
+                package_name(name)
+                    && !STOPWORDS.contains(&name)
+                    && !PYTHON_STDLIB.contains(&name)
+                    && (quoted || corroborated(name))
+            };
+            for m in names_after(&words, i, accept) {
+                let m = m.strip_suffix(".py").unwrap_or(&m).to_string();
+                push_unique(&mut layout.units, m);
+            }
+            continue;
+        }
+        if java
+            && own_files
+            && (lw.ends_with("klasse")
+                || lw.ends_with("klassen")
+                || lw == "class"
+                || lw == "classes")
+        {
+            let accept = |name: &str, quoted: bool| {
+                plausible_class(name) && (quoted || !GERMAN_NOUNS.contains(&name))
+            };
+            for c in names_after(&words, i, accept) {
+                push_unique(&mut layout.units, c);
+            }
+        }
+    }
+    layout
+}
+
+/// The checked files of a multi-file answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFiles {
+    /// In the order of the answer, paths checked (`sources::normalize`).
+    pub files: Vec<SourceFile>,
+    /// Index of the start file (Java: the file with the main class, Python:
+    /// the start file), `None` if the files have no single start.
+    pub start: Option<usize>,
+    /// The files have no single start (no or several main classes, Python
+    /// without `main.py`): German hint of the run (see `project::plan`).
+    pub start_hint: Option<String>,
+}
+
+impl ExtractedFiles {
+    /// The start file's content, else the first file's (the single-file
+    /// field `GenerateResult::reference_solution`).
+    pub fn main_content(&self) -> String {
+        self.start
+            .or(if self.files.is_empty() { None } else { Some(0) })
+            .map(|i| self.files[i].content.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Repair message (English, for the model) when the answer has several code
+/// blocks without file paths.
+pub const MISSING_PATHS: &str = "Several code blocks have no file path. Start every code block \
+with a comment line naming its file.";
+
+/// Repair message (English) when the answer has no code block.
+pub const NO_FILES: &str = "No code block found in the answer.";
+
+/// Repair message (English) for a program without a single start.
+pub const NO_SINGLE_START: &str = "The files do not form one program with a single start.";
+
+/// Path in a header line: `// File: bank/Konto.java`, `# file: a/b.py`,
+/// `// bank/Konto.java`, `**app/Main.java**`, `` `main.py`: ``, also
+/// „Datei:“.
+fn header_path(line: &str, ext: &str) -> Option<String> {
+    let mut t = line.trim();
+    for p in ["//", "/*", "#", "<!--", "--"] {
+        if let Some(rest) = t.strip_prefix(p) {
+            t = rest.trim();
+            break;
+        }
+    }
+    for s in ["*/", "-->"] {
+        t = t.strip_suffix(s).unwrap_or(t).trim();
+    }
+    t = t.trim_matches(|c: char| c == '*' || c == '`' || c == '"' || c == '\'');
+    let lower = t.to_lowercase();
+    // After a label the rest is the path, also with a space (then
+    // rejected as invalid path instead of read as code).
+    let mut labelled = false;
+    for label in [
+        "file:",
+        "datei:",
+        "filename:",
+        "path:",
+        "pfad:",
+        "file",
+        "datei",
+    ] {
+        if lower.starts_with(label) {
+            t = t[label.len()..].trim();
+            labelled = label.ends_with(':');
+            break;
+        }
+    }
+    let t = t
+        .trim_matches(|c: char| c == '*' || c == '`' || c == '"' || c == '\'' || c == ':')
+        .trim();
+    let t = t.strip_prefix("./").unwrap_or(t);
+    (t.ends_with(ext) && (labelled || !t.contains(char::is_whitespace)) && t.len() > ext.len())
+        .then(|| t.to_string())
+}
+
+/// One fenced block with the last non-empty line before it.
+struct FileBlock {
+    info: String,
+    lines: Vec<String>,
+    before: Option<String>,
+}
+
+fn file_blocks(answer: &str) -> Vec<FileBlock> {
+    let mut blocks = Vec::new();
+    let mut current: Option<FileBlock> = None;
+    let mut last_text: Option<String> = None;
+    for line in answer.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("```") {
+            match current.take() {
+                Some(b) => {
+                    blocks.push(b);
+                    last_text = None;
+                }
+                None => {
+                    current = Some(FileBlock {
+                        info: rest.trim().to_ascii_lowercase(),
+                        lines: Vec::new(),
+                        before: last_text.take(),
+                    })
+                }
+            }
+        } else if let Some(b) = current.as_mut() {
+            b.lines.push(line.to_string());
+        } else if !t.trim().is_empty() {
+            last_text = Some(t.trim().to_string());
+        }
+    }
+    // An unclosed last block (no closing fence) still counts; an answer
+    // cut off at the token limit is never parsed (see the pipeline).
+    blocks.extend(current);
+    blocks
+}
+
+fn looks_like(code: &str, java: bool) -> bool {
+    if java {
+        code.contains("class ") || code.contains("interface ") || code.contains("enum ")
+    } else {
+        ["def ", "class ", "print(", "import ", "input(", "="]
+            .iter()
+            .any(|k| code.contains(k))
+    }
+}
+
+/// Java path from the code: package folders and the public (else main,
+/// else first) type.
+fn java_path(code: &str) -> String {
+    let p = java::analyze(code);
+    let stem = p.file_stem();
+    match &p.package {
+        Some(pkg) => format!("{}/{stem}.java", pkg.replace('.', "/")),
+        None => format!("{stem}.java"),
+    }
+}
+
+/// Reads the files of a multi-file answer (see the module documentation)
+/// and checks them like a submission. `Err`: English repair message for the
+/// model (missing code block or paths, invalid path, duplicate file, files
+/// that do not fit together). A single code block without a path becomes
+/// one file named as in a single-file run. Pure.
+pub fn extract_files(answer: &str, lang: &LanguageConfig) -> Result<ExtractedFiles, String> {
+    let java = lang.id == "java";
+    let ext = if java { ".java" } else { ".py" };
+    let tags: &[&str] = if java {
+        &["java"]
+    } else {
+        &["python", "py", "python3"]
+    };
+    let mut raw: Vec<(Option<String>, String)> = Vec::new();
+    for b in file_blocks(answer) {
+        let first = b.lines.iter().position(|l| !l.trim().is_empty());
+        let header = first.and_then(|k| header_path(&b.lines[k], ext));
+        let tagged = tags.contains(&b.info.as_str());
+        let (path, body) = match header {
+            Some(p) => (Some(p), b.lines[first.unwrap_or(0) + 1..].join("\n")),
+            None => (
+                b.before.as_deref().and_then(|l| header_path(l, ext)),
+                b.lines.join("\n"),
+            ),
+        };
+        let body = body.trim_matches('\n');
+        if body.trim().is_empty() {
+            continue;
+        }
+        if !(tagged || path.is_some() || (b.info.is_empty() && looks_like(body, java))) {
+            continue;
+        }
+        raw.push((path, format!("{body}\n")));
+    }
+    if raw.is_empty() {
+        return Err(NO_FILES.into());
+    }
+    let several = raw.len() > 1;
+    let mut files: Vec<SourceFile> = Vec::with_capacity(raw.len());
+    for (path, content) in raw {
+        let path = match path {
+            Some(p) => p,
+            None if java => java_path(&content),
+            None if !several => python::DEFAULT_START.to_string(),
+            None => return Err(MISSING_PATHS.into()),
+        };
+        if let Err(e) = sources::validate_path(&path, lang) {
+            return Err(format!(
+                "Invalid file path `{path}` ({e}). Use relative paths with `/` between \
+                 folders and only letters, digits, `_`, `-` and `.`."
+            ));
+        }
+        match files
+            .iter()
+            .position(|f| f.path.to_lowercase() == path.to_lowercase())
+        {
+            Some(k) if files[k].content == content => continue,
+            Some(_) => {
+                return Err(format!(
+                    "The file `{path}` appears twice with different code. Write every file \
+                     exactly once."
+                ))
+            }
+            None => files.push(SourceFile::new(path, content)),
+        }
+    }
+    let files = sources::normalize(lang, "", &files)
+        .map_err(|e| format!("The files cannot be used: {e}"))?;
+    let plan = project::plan(lang, &files, None)
+        .map_err(|e| format!("The files do not fit together: {e}"))?;
+    let start = plan.entry.as_deref().and_then(|entry| {
+        if java {
+            files.iter().position(|f| {
+                let p = java::analyze(&f.content);
+                p.main_types.iter().any(|m| p.qualified(m) == entry)
+            })
+        } else {
+            files.iter().position(|f| f.path == entry)
+        }
+    });
+    Ok(ExtractedFiles {
+        files,
+        start,
+        start_hint: plan.hint,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::languages;
+
+    fn py() -> &'static LanguageConfig {
+        languages::get("python").unwrap()
+    }
+    fn java() -> &'static LanguageConfig {
+        languages::get("java").unwrap()
+    }
+
+    /// Every task text of the KI-Benchmark and the fixtures of 1.1.2 stays
+    /// a single-file task.
+    #[test]
+    fn single_file_tasks_stay_single() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ki-bench/tasks");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let task: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            if task["multi_file"].as_bool() == Some(true) {
+                continue;
+            }
+            let text = task["text"].as_str().unwrap();
+            for lang in ["java", "python"] {
+                let l = expected_files(text, lang);
+                assert!(!l.is_multi(), "{} ({lang}): {l:?}", task["name"]);
+            }
+            seen += 1;
+        }
+        assert!(seen >= 11, "{seen}");
+        for text in [
+            super::super::prompts::TIME_SHEET,
+            super::super::no_input::tests::BANK_ACCOUNT,
+            "Verwenden Sie die Module math und random, um eine Zufallszahl zu runden.",
+            "Ein Paket wiegt 5 kg. Lies das Gewicht weiterer Pakete ein und gib die Summe aus.",
+            "Schreiben Sie die Klasse Auto mit der inneren Klasse Motor. Laden Sie Auto.java hoch.",
+            "Importieren Sie das Modul math und berechnen Sie die Wurzel.",
+            "Speichern Sie Ihr Programm in der Datei main.py.",
+        ] {
+            for lang in ["java", "python"] {
+                let l = expected_files(text, lang);
+                assert!(!l.is_multi(), "{text} ({lang}): {l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn java_classes_in_files_of_their_own() {
+        let l = expected_files(
+            "Erstellen Sie die Klassen Punkt, Rechteck und Kreis jeweils in einer eigenen \
+             Datei. Die Klasse Main liest die Koordinaten ein.",
+            "java",
+        );
+        assert_eq!(l.units, ["Punkt", "Rechteck", "Kreis", "Main"]);
+        assert!(l.own_files);
+        assert_eq!(l.file_count(), 4);
+        assert!(l.is_multi());
+        // Python ignores Java classes.
+        assert!(
+            expected_files("Klassen Punkt und Rechteck in eigenen Dateien", "python")
+                .units
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn java_packages_and_file_names() {
+        let l = expected_files(
+            "Legen Sie die Klasse Konto im Paket `bank` an (Datei bank/Konto.java) und die \
+             Klasse Main im Paket „app“, die Konto importiert.",
+            "java",
+        );
+        assert_eq!(l.files, ["bank/Konto.java"]);
+        assert_eq!(l.packages, ["bank", "app"]);
+        assert!(l.is_multi());
+        let l = expected_files("Schreiben Sie die Dateien Bank.java und Main.java.", "java");
+        assert_eq!(l.files, ["Bank.java", "Main.java"]);
+        assert!(l.is_multi());
+        let l = expected_files("Die erste Zeile lautet package de.uni.bank; …", "java");
+        assert_eq!(l.packages, ["de.uni.bank"]);
+        // Unquoted only in a text about imports or folders.
+        assert!(expected_files("Das Paket bank enthält Konten.", "java")
+            .packages
+            .is_empty());
+        assert_eq!(
+            expected_files(
+                "Das Paket bank enthält Konto; Main nutzt import bank.Konto;",
+                "java"
+            )
+            .packages,
+            ["bank"]
+        );
+    }
+
+    #[test]
+    fn python_modules_and_packages() {
+        let l = expected_files(
+            "Schreiben Sie das Modul `geometrie` mit der Funktion flaeche und ein \
+             Hauptprogramm main.py, das das Modul importiert. Verwenden Sie das Modul math.",
+            "python",
+        );
+        assert_eq!(l.files, ["main.py"]);
+        assert_eq!(l.units, ["geometrie"]);
+        assert_eq!(l.file_count(), 2);
+        assert!(l.is_multi());
+        let l = expected_files(
+            "Legen Sie das Package `geometrie` mit dem Modul punkt (geometrie/punkt.py) an.",
+            "python",
+        );
+        assert_eq!(l.packages, ["geometrie"]);
+        assert_eq!(l.files, ["geometrie/punkt.py"]);
+        assert!(l.is_multi());
+        // A single module: one file (the loader finds its names anyway).
+        assert!(!expected_files(
+            "Schreiben Sie das Modul `bank` mit der Klasse Konto.",
+            "python"
+        )
+        .is_multi());
+    }
+
+    const TWO_JAVA: &str = "Hier:\n```java\n// File: bank/Konto.java\npackage bank;\n\npublic class Konto {\n    public int stand() { return 1; }\n}\n```\n\n```java\n// File: app/Main.java\npackage app;\n\nimport bank.Konto;\n\npublic class Main {\n    public static void main(String[] args) {\n        System.out.println(new Konto().stand());\n    }\n}\n```\nFertig.";
+
+    #[test]
+    fn reads_files_with_headers() {
+        let r = extract_files(TWO_JAVA, java()).unwrap();
+        let paths: Vec<&str> = r.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["bank/Konto.java", "app/Main.java"]);
+        assert!(r.files[0].content.starts_with("package bank;\n"));
+        assert!(!r.files[0].content.contains("File:"));
+        assert_eq!(r.start, Some(1));
+        assert_eq!(r.start_hint, None);
+        assert!(r.main_content().contains("public static void main"));
+        // Python, header variants and the prefill form.
+        let a = "```python\n# File: geometrie/punkt.py\ndef f():\n    return 1\n```\n**main.py**\n```python\nfrom geometrie.punkt import f\nprint(f())\n```";
+        let r = extract_files(a, py()).unwrap();
+        let paths: Vec<&str> = r.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["geometrie/punkt.py", "main.py"]);
+        assert_eq!(r.start, Some(1));
+        for h in [
+            "// File: A.java",
+            "//file: A.java",
+            "// A.java",
+            "/* File: A.java */",
+            "// Datei: A.java",
+            "// `A.java`",
+        ] {
+            assert_eq!(header_path(h, ".java").as_deref(), Some("A.java"), "{h}");
+        }
+        assert_eq!(header_path("// compute the sum", ".java"), None);
+        assert_eq!(header_path("# x = 1.py", ".py"), None);
+    }
+
+    #[test]
+    fn java_paths_come_from_the_code_without_headers() {
+        let a = "```java\npackage bank;\npublic class Konto {}\n```\n```java\npublic class Main { public static void main(String[] a) { } }\n```";
+        let r = extract_files(a, java()).unwrap();
+        let paths: Vec<&str> = r.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["bank/Konto.java", "Main.java"]);
+    }
+
+    #[test]
+    fn single_block_without_path_is_one_file() {
+        let r = extract_files("```python\nprint(input())\n```", py()).unwrap();
+        assert_eq!(r.files, [SourceFile::new("main.py", "print(input())\n")]);
+        assert_eq!(r.start, Some(0));
+    }
+
+    #[test]
+    fn rejects_broken_answers() {
+        assert_eq!(extract_files("Keine Ahnung.", py()), Err(NO_FILES.into()));
+        let two = "```python\nimport x\nprint(x.f())\n```\n```python\ndef f():\n    return 1\n```";
+        assert_eq!(extract_files(two, py()), Err(MISSING_PATHS.into()));
+        for bad in [
+            "../evil.py",
+            "/etc/x.py",
+            "geo metrie/x.py",
+            "ä.py",
+            ".hidden/x.py",
+        ] {
+            let a = format!("```python\n# File: {bad}\nprint(1)\n```\n```python\n# File: main.py\nprint(2)\n```");
+            let e = extract_files(&a, py()).unwrap_err();
+            assert!(e.starts_with("Invalid file path"), "{bad}: {e}");
+        }
+        let dup = "```python\n# File: a.py\nx = 1\n```\n```python\n# File: A.py\nx = 2\n```";
+        assert!(extract_files(dup, py())
+            .unwrap_err()
+            .contains("appears twice"));
+        // The same file twice with the same code is kept once.
+        let same =
+            "```python\n# File: main.py\nprint(1)\n```\n```python\n# File: main.py\nprint(1)\n```";
+        assert_eq!(extract_files(same, py()).unwrap().files.len(), 1);
+        // Two public classes stored under the same name.
+        let clash = "```java\n// File: a/X.java\npackage a;\npublic class X {}\n```\n```java\n// File: a/Y.java\npackage a;\npublic class X {}\n```";
+        assert!(extract_files(clash, java())
+            .unwrap_err()
+            .starts_with("The files do not fit together"));
+        // Too many files.
+        let many: String = (0..51)
+            .map(|i| format!("```python\n# File: m{i}.py\nx = {i}\n```\n"))
+            .collect();
+        assert!(extract_files(&many, py())
+            .unwrap_err()
+            .starts_with("The files cannot be used"));
+    }
+
+    #[test]
+    fn programs_without_a_single_start_get_a_hint() {
+        let a = "```java\n// File: A.java\npublic class A { public static void main(String[] x) {} }\n```\n```java\n// File: B.java\npublic class B { public static void main(String[] x) {} }\n```";
+        let r = extract_files(a, java()).unwrap();
+        assert_eq!(r.start, None);
+        assert!(r.start_hint.is_some());
+        let a = "```python\n# File: a.py\nx = 1\n```\n```python\n# File: b.py\ny = 2\n```";
+        assert!(extract_files(a, py()).unwrap().start_hint.is_some());
+        // Classes only (class task): no start, first file as content.
+        let a = "```java\n// File: A.java\npublic class A {}\n```\n```java\n// File: B.java\npublic class B {}\n```";
+        let r = extract_files(a, java()).unwrap();
+        assert_eq!(r.main_content(), "public class A {}\n");
+    }
+}

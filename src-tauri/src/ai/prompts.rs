@@ -109,7 +109,7 @@ const JDK_CLASSES: &[&str] = &[
 
 /// German nouns that follow "Klasse" without being a class name ("in der
 /// Klasse Methoden ergänzen"); only checked for unquoted names.
-const GERMAN_NOUNS: &[&str] = &[
+pub(crate) const GERMAN_NOUNS: &[&str] = &[
     "Attribute",
     "Datei",
     "Eigenschaften",
@@ -126,7 +126,7 @@ const GERMAN_NOUNS: &[&str] = &[
 
 /// A plausible class name: ASCII Java identifier with a capital first
 /// letter, not a JDK class.
-fn plausible_class(name: &str) -> bool {
+pub(crate) fn plausible_class(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_uppercase())
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -134,7 +134,7 @@ fn plausible_class(name: &str) -> bool {
         && !JDK_CLASSES.contains(&name)
 }
 
-const QUOTES: &[char] = &['`', '"', '\'', '„', '“', '”', '‚', '‘', '’', '»', '«', '*'];
+pub(crate) const QUOTES: &[char] = &['`', '"', '\'', '„', '“', '”', '‚', '‘', '’', '»', '«', '*'];
 
 /// The Java class an exercise sheet asks for, e.g. „Öffnen Sie die
 /// bereitgestellte Java-Klasse `Time`“ → `Time`. Conservative: recognised
