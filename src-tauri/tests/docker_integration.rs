@@ -1178,3 +1178,85 @@ async fn session_runs_test_programs_for_the_ai() {
     session.close().await;
     result
 }
+
+// --- Opening a submission (1.2.0, P2): import, then check ---
+
+/// A ZIP as students hand it in (folder „Übung 1/“ with umlaut and space,
+/// macOS clutter, a text file, a Windows-1252 file) is imported and the
+/// files are checked like typed ones.
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn imported_zip_and_folder_run() {
+    use code_pruefer_lib::picker::PickKind;
+    use code_pruefer_lib::sources_import;
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!("cp-import-it-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Python package with wrapping folder.
+    let zip_path = dir.join("abgabe.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut z = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in [
+            (
+                "Übung 1/main.py",
+                &b"from geometrie.punkt import abstand\nprint(abstand(int(input())))\n"[..],
+            ),
+            ("Übung 1/geometrie/__init__.py", b""),
+            // Windows-1252: „ä“ = 0xE4.
+            (
+                "Übung 1/geometrie/punkt.py",
+                b"def abstand(x):\n    return f'L\xe4nge {abs(x)}'\n",
+            ),
+            ("Übung 1/notizen.txt", b"x"),
+            ("__MACOSX/Übung 1/._main.py", b"junk"),
+        ] {
+            z.start_file(name, opts).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let imported = sources_import::import(PickKind::SourceZip, &[zip_path], "java").unwrap();
+    assert_eq!(imported.language, "python");
+    let r = run_files(
+        "python",
+        imported.files,
+        None,
+        vec![tc("-3\n", "Länge 3\n")],
+    )
+    .await;
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert_eq!(statuses(&r), vec![TestStatus::Passed], "{:?}", r.tests[0]);
+
+    // Java folder with packages below „Abgabe/src/“.
+    let src = dir.join("Abgabe/src");
+    std::fs::create_dir_all(src.join("bank")).unwrap();
+    std::fs::create_dir_all(src.join("app")).unwrap();
+    std::fs::write(
+        src.join("bank/Konto.java"),
+        "package bank;\npublic class Konto { public int doppelt(int x) { return 2 * x; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("app/Main.java"),
+        "package app;\nimport bank.Konto;\nimport java.util.Scanner;\npublic class Main {\n    \
+         public static void main(String[] a) {\n        \
+         System.out.println(new Konto().doppelt(new Scanner(System.in).nextInt()));\n    }\n}\n",
+    )
+    .unwrap();
+    let imported =
+        sources_import::import(PickKind::SourceFolder, &[dir.join("Abgabe")], "python").unwrap();
+    assert_eq!(imported.language, "java");
+    let paths: Vec<&str> = imported.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["app/Main.java", "bank/Konto.java"]);
+    let r = run_files("java", imported.files, None, vec![tc("21\n", "42\n")]).await;
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert_eq!(statuses(&r), vec![TestStatus::Passed], "{:?}", r.tests[0]);
+    assert_eq!(r.entry.as_deref(), Some("app.Main"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
