@@ -5,7 +5,7 @@ llama-server und echter Sandbox auf festen Aufgaben, damit Änderungen an
 Prompts und Pipeline vorher/nachher verglichen werden können.
 
 - `tasks/*.json`: Aufgaben (`name`, `language` `python`/`java`, `text`,
-  `kind` `program`/`api`/`method_demo`, `reference`). `reference` ist bei `program` ein
+  `kind` `program`/`api`/`method_demo`/`api_test`, `reference`). `reference` ist bei `program` ein
   Python-Programm (stdin → stdout), das die richtigen Ausgaben liefert; bei
   `api` (Klassen/Methoden ohne Konsolen-Ein-/Ausgabe) nur eine Beschreibung,
   dort gilt Rot/keine Tests als erwartet (ab 1.1.2-e3 meldet die Pipeline das
@@ -16,6 +16,17 @@ Prompts und Pipeline vorher/nachher verglichen werden können.
   `backwards` war bis 1.1.2-e2 `api`, in 1.1.2-e3 `program` und ist seit
   1.1.2-e3b `method_demo`; frühere Läufe sind für diese Aufgabe nicht direkt
   vergleichbar.
+- `kind` `api_test` (ab 1.2.0-e1: `bankaccount`, `backwards`): Klassen- und
+  Methoden-Aufgaben, für die die App Testprogramme erzeugt (Issue #59).
+  `reference_files` (`{"Pfad": "Inhalt"}`) ist die Referenz in der
+  Aufgabensprache, `reference_variants` optional weitere vertretbare Lesarten
+  der Aufgabe. `evaluate.py` übersetzt jedes erzeugte Testprogramm im
+  Runner-Image (`code-pruefer-<sprache>:dev`, ohne Netz, read-only, wie die
+  App) gegen die Referenz, führt es aus und vergleicht mit der erwarteten
+  Ausgabe; ein Test stimmt, wenn er zu einer Referenz passt. Docker ist dafür
+  Pflicht, ohne Docker zählt der Lauf als `ungeprüft`. Läufe aus Versionen vor
+  1.2.0 (ohne Feld `taskKind`) werden nach `previous_kind` bewertet, damit
+  alte Ergebnisdateien unverändert auswerten.
 - `src-tauri/tests/ki_bench.rs`: der Lauf (`#[ignore]`), schreibt je Lauf
   eine JSON-Zeile nach `src-tauri/target/ki-bench/<label>.jsonl`.
 - `evaluate.py`: prüft die erzeugten Tests gegen die Referenzen.
@@ -65,6 +76,7 @@ Kategorien je Lauf: `korrekt` (Grün/Gelb, alle Tests stimmen mit der
 Referenz), `falsch-grün`, `falsch-gelb` (mindestens ein Test weicht ab),
 `rot-leer` (Rot, keine Tests; bei `method_demo` zählt Gelb mit Hinweis als
 `korrekt`, Grün als `falsch-grün`), `api-ungeprüft` (Grün/Gelb bei einer
-`api`-Aufgabe), `fehler` (Lauf abgebrochen). Dazu je Aufgabe die mittleren
+`api`-Aufgabe), `ungeprüft` (`api_test` ohne Docker), `fehler` (Lauf
+abgebrochen). Dazu je Aufgabe die mittleren
 Zeiten je Phase, Prompt-, Cache- und Ausgabe-Tokens und die Zahl der am
 Token-Limit abgeschnittenen Lösungen.

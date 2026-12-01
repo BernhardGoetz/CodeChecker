@@ -17,6 +17,24 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   `__init__.py`) und einer Startdatei auch in einem Unterordner. Jeder Dateipfad wird
   vorher geprüft: nur relative Pfade ohne `..`, ohne versteckte Namen, nur `.java`- bzw.
   `.py`-Dateien, höchstens 50 Dateien und 1 MB pro Abgabe.
+- Testprogramme für Klassen- und Methoden-Aufgaben (Issue #59, Etappe 3 von Version
+  1.2.0): Für Aufgaben ohne Hauptprogramm wie „BankAccount“ (Klasse mit `deposit` und
+  `withdraw`) oder „Backwards“ (Methode `reverseString`) schreibt die KI jetzt kleine
+  Testprogramme, die die Methoden direkt aufrufen, z. B. `new BankAccount("Max")` und
+  `deposit(100)` → „Your current balance is €100.0“. Die erwarteten Ausgaben entstehen
+  weiterhin nur durch Ausführen der drei KI-Musterlösungen mit Mehrheitsentscheid je
+  Testprogramm; ein Testprogramm, das sich gegen die Mehrheit der Lösungen nicht
+  übersetzen lässt, wird verworfen. Konfidenz Grün nur bei mindestens drei
+  Testprogrammen, alle einstimmig und mindestens zwei übersetzten Lösungen.
+- Testprogramme lassen sich auch von Hand anlegen: Im Testfall-Editor kann ein Testfall
+  statt „Eingabe (stdin)“ ein „Testprogramm“ haben (Java: Klasse mit `main`, z. B.
+  `CodePrueferTest`, oder nur Anweisungen; Python: Skript). Der Code der Abgabe – auch
+  aus mehreren Dateien und Packages – wird zusammen mit dem Testprogramm übersetzt; eine
+  eigene `main` der Abgabe stört nicht, bei Python läuft kein Demo-Code unter
+  `if __name__ == "__main__"`.
+- Neuer Prüfstatus „Testprogramm passt nicht zum Code“ mit verständlicher Meldung, z. B.
+  „Methode deposit(int) fehlt in BankAccount oder hat eine andere Signatur.“, „Klasse
+  Konto nicht gefunden“ oder „Konstruktor BankAccount(String) … hat andere Parameter“.
 
 ### Geändert
 
@@ -26,6 +44,18 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   Dateinamen, Befehle und Meldungen).
 - Eine Byte-Order-Mark (BOM) am Dateianfang wird bei Abgaben aus mehreren Dateien
   entfernt; `javac` lehnt sie sonst ab.
+- Klassen-Aufgaben melden nicht mehr „Automatische Testfälle sind dafür noch nicht
+  möglich“, sondern bekommen Testprogramme. Methoden-Aufgaben mit Demo-Programm (z. B.
+  „Backwards“) bekommen nur noch Testprogramme statt Testfällen mit angenommener Ein- und
+  Ausgabe; der Gelb-Hinweis aus 1.1.2 entfällt, die Ampel folgt der normalen Regel.
+- Eine Abgabe ohne `main` lässt sich mit Testprogrammen prüfen; der Hinweis „Keine
+  Klasse mit einer main-Methode“ betrifft nur noch Testfälle mit Eingabe.
+- Der Variationstest wird für Testprogramm-Testfälle übersprungen („Bei Testprogrammen
+  gibt es keinen Variationstest.“).
+- KI-Benchmark: Aufgabenart `api_test` mit Referenzklassen (`reference_files`);
+  `evaluate.py` führt die erzeugten Testprogramme im Runner-Image gegen die Referenz
+  aus. `bankaccount` und `backwards` sind jetzt `api_test`; ältere Ergebnisdateien
+  werten unverändert aus.
 
 ## [1.1.2] - 2026-11-26
 
