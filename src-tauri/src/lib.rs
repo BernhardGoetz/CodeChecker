@@ -62,6 +62,18 @@ fn list_languages() -> Vec<languages::LanguageInfo> {
     languages::infos()
 }
 
+/// Checks and plans source files like a run would (paths, limits, start
+/// class/file, warnings), without the engine; for the editor. Async, so
+/// up to 1 MB of code is analysed off the main thread.
+#[tauri::command]
+async fn inspect_sources(
+    language: String,
+    files: Vec<runner::sources::SourceFile>,
+    entry: Option<String>,
+) -> runner::project::SourcesInfo {
+    runner::project::inspect(&language, &files, entry.as_deref())
+}
+
 /// "Prüfen": starts the chosen engine first if it does not answer (the
 /// frontend's engine status may be stale), then runs the tests.
 #[tauri::command]
@@ -436,6 +448,7 @@ pub fn run() {
             set_engine,
             start_engine,
             list_languages,
+            inspect_sources,
             run_tests,
             prepare_images,
             update_images,

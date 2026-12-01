@@ -6,7 +6,10 @@ pub mod docker;
 pub mod images;
 pub mod java;
 pub mod languages;
+pub mod project;
 pub mod prompt_tolerance;
+pub mod python;
+pub mod sources;
 pub mod template;
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +19,9 @@ use compare::{
     CompareMode, DiffLine,
 };
 use docker::{PullProgress, Sandbox, STDIN_FILE};
+use project::BuildPlan;
 use prompt_tolerance::{matches_ignoring_prompts, prompt_budget};
+use sources::SourceFile;
 use template::OutputTemplate;
 
 /// Maximum accepted size of source code and of a single test input/expectation.
@@ -99,7 +104,17 @@ pub enum TestOrigin {
 #[serde(rename_all = "camelCase")]
 pub struct RunRequest {
     pub language: String,
+    /// Single-file submission (older frontends); ignored if `files` is set.
+    #[serde(default)]
     pub code: String,
+    /// The submission as files with relative paths (packages, modules);
+    /// empty = `code` as one file (Python `main.py`, Java `<Klasse>.java`).
+    #[serde(default)]
+    pub files: Vec<SourceFile>,
+    /// Start class (Java, qualified) or start file (Python); `None` =
+    /// automatic.
+    #[serde(default)]
+    pub entry: Option<String>,
     pub tests: Vec<TestCase>,
     /// Ignore trailing whitespace per line and trailing newlines (default on).
     /// Only used without `compare_mode`.
@@ -225,6 +240,12 @@ pub struct RunReport {
     pub tests: Vec<TestResult>,
     pub passed: usize,
     pub total: usize,
+    /// The class/file that was started (or would have been).
+    pub entry: Option<String>,
+    /// Paths of the source files in the container.
+    pub files: Vec<String>,
+    /// German warnings about the files (e.g. package and folder differ).
+    pub warnings: Vec<String>,
 }
 
 /// Progress events for the UI.
@@ -305,7 +326,11 @@ pub async fn run_submission(
     run_submission_with(&docker, req, on_progress).await
 }
 
-fn validate_request(req: &RunRequest) -> Result<&'static languages::LanguageConfig, RunnerError> {
+/// Checks the request without the engine (limits, paths, start) and
+/// plans the build.
+fn validate_request(
+    req: &RunRequest,
+) -> Result<(&'static languages::LanguageConfig, BuildPlan), RunnerError> {
     let lang = language(&req.language)?;
     check_limits(
         &req.code,
@@ -315,7 +340,9 @@ fn validate_request(req: &RunRequest) -> Result<&'static languages::LanguageConf
         req.tests.len(),
     )?;
     req.mode().validate().map_err(RunnerError::Other)?;
-    Ok(lang)
+    let files = sources::normalize(lang, &req.code, &req.files)?;
+    let plan = project::plan(lang, &files, req.entry.as_deref())?;
+    Ok((lang, plan))
 }
 
 /// Runs a submission on an engine that is already connected.
@@ -324,11 +351,10 @@ pub async fn run_submission_with(
     req: RunRequest,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<RunReport, RunnerError> {
-    let lang = validate_request(&req)?;
-    let hint = languages::precheck(lang, &req.code);
+    let (lang, plan) = validate_request(&req)?;
 
     let (sandbox, image) = start_sandbox(docker, lang, &mut on_progress).await?;
-    let result = run_in_sandbox(&sandbox, lang, &req, &mut on_progress).await;
+    let result = run_in_sandbox(&sandbox, lang, &plan, &req, &mut on_progress).await;
     sandbox.remove().await;
 
     let (compile, compile_ok, tests) = result?;
@@ -341,10 +367,13 @@ pub async fn run_submission_with(
         image,
         compile,
         compile_ok,
-        hint: if compile_ok { None } else { hint },
+        hint: if compile_ok { None } else { plan.hint.clone() },
         total: req.tests.len(),
         passed,
         tests,
+        files: plan.targets(),
+        entry: plan.entry,
+        warnings: plan.warnings,
     })
 }
 
@@ -415,8 +444,8 @@ pub async fn run_program(
 pub struct SandboxSession {
     sandbox: Sandbox,
     lang: &'static languages::LanguageConfig,
-    /// Entry point of the last compiled program (Java: class to start).
-    entry: std::sync::Mutex<languages::EntryPoint>,
+    /// Run command of the last compiled program.
+    run_cmd: std::sync::Mutex<Vec<String>>,
 }
 
 impl SandboxSession {
@@ -429,20 +458,37 @@ impl SandboxSession {
         Ok(Self {
             sandbox: Sandbox::create(docker, image).await?,
             lang,
-            entry: std::sync::Mutex::new(lang.entry("").0),
+            // As before 1.2.0: without a compiled program the default name
+            // is started (and fails like any missing program).
+            run_cmd: std::sync::Mutex::new(default_run_cmd(lang)),
         })
     }
 
-    /// Writes `code` (replacing an earlier program) and compiles it.
+    /// Single-file form of [`SandboxSession::compile_files`] (`code` named
+    /// as in [`sources::normalize`]).
     pub async fn compile(
         &self,
         code: &str,
         on_progress: &mut impl FnMut(Progress),
     ) -> Result<(Option<StepOutput>, bool), RunnerError> {
+        self.compile_files(code, &[], None, on_progress).await
+    }
+
+    /// Replaces an earlier program (the work folder is emptied first) by
+    /// `files` (or `code` if `files` is empty) and compiles it; `entry` as
+    /// in [`RunRequest::entry`].
+    pub async fn compile_files(
+        &self,
+        code: &str,
+        files: &[SourceFile],
+        entry: Option<&str>,
+        on_progress: &mut impl FnMut(Progress),
+    ) -> Result<(Option<StepOutput>, bool), RunnerError> {
         check_limits(code, [], 0)?;
-        let (output, ok, entry) =
-            compile_in_sandbox(&self.sandbox, self.lang, code, on_progress).await?;
-        *self.entry.lock().unwrap_or_else(|e| e.into_inner()) = entry;
+        let files = sources::normalize(self.lang, code, files)?;
+        let plan = project::plan(self.lang, &files, entry)?;
+        let (output, ok) = compile_in_sandbox(&self.sandbox, self.lang, &plan, on_progress).await?;
+        *self.run_cmd.lock().unwrap_or_else(|e| e.into_inner()) = plan.run;
         Ok((output, ok))
     }
 
@@ -453,14 +499,18 @@ impl SandboxSession {
         on_progress: &mut impl FnMut(Progress),
     ) -> Result<Vec<StepOutput>, RunnerError> {
         check_limits("", inputs.iter().map(String::as_str), inputs.len())?;
-        let entry = self.entry.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let run_cmd = self
+            .run_cmd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut outputs = Vec::with_capacity(inputs.len());
         for (index, input) in inputs.iter().enumerate() {
             on_progress(Progress::Phase {
                 message: format!("Eingabe {} von {} …", index + 1, inputs.len()),
             });
             outputs.push(
-                run_input(&self.sandbox, self.lang, &entry, input)
+                run_input(&self.sandbox, self.lang, &run_cmd, input)
                     .await?
                     .into(),
             );
@@ -474,51 +524,62 @@ impl SandboxSession {
     }
 }
 
-/// Writes the source file (named after the entry point, e.g. the Java
-/// class) and compiles it (if the language has a compile step). Returns
-/// the compiler output, whether the program can run (compiled and has an
-/// entry point, see [`languages::precheck`]) and the entry point.
+/// Run command of an empty single-file program (Python `main.py`, Java
+/// `Main`).
+fn default_run_cmd(lang: &languages::LanguageConfig) -> Vec<String> {
+    sources::normalize(lang, "", &[])
+        .and_then(|files| project::plan(lang, &files, None))
+        .map(|p| p.run)
+        .unwrap_or_default()
+}
+
+/// Empties the work folder (no class files or modules of an earlier
+/// program may survive), writes the source files of `plan` and compiles
+/// them (if the language has a compile step). Returns the compiler output
+/// and whether the program can run (compiled and has a start, see
+/// [`BuildPlan::hint`]).
 async fn compile_in_sandbox(
     sandbox: &Sandbox,
     lang: &languages::LanguageConfig,
-    code: &str,
+    plan: &BuildPlan,
     on_progress: &mut impl FnMut(Progress),
-) -> Result<(Option<StepOutput>, bool, languages::EntryPoint), RunnerError> {
-    let (entry, hint) = lang.entry(code);
-    let source_path = format!("{}/{}", docker::WORK_DIR, lang.source_file_for(&entry));
-    sandbox
-        .write_file(&source_path, normalize_newlines(code).as_bytes())
-        .await?;
+) -> Result<(Option<StepOutput>, bool), RunnerError> {
+    sandbox.clear_work_dir().await?;
+    let files: Vec<(String, &[u8])> = plan
+        .files
+        .iter()
+        .map(|(path, content)| (format!("{}/{path}", docker::WORK_DIR), content.as_bytes()))
+        .collect();
+    sandbox.write_files(&files).await?;
 
-    let Some(cmd) = lang.compile_cmd else {
-        return Ok((None, hint.is_none(), entry));
+    let Some(cmd) = &plan.compile else {
+        return Ok((None, plan.hint.is_none()));
     };
     on_progress(Progress::Phase {
         message: "Kompiliere …".into(),
     });
-    let cmd = lang.command(cmd, &entry);
     let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
     let out = sandbox
         .exec_with_stdin_file(&cmd, None, lang.compile_timeout)
         .await?;
     // Without an entry point there is nothing to start, even if javac
     // accepted the code (the hint explains why).
-    let ok = !out.timed_out && out.exit_code == Some(0) && hint.is_none();
-    Ok((Some(StepOutput::from(out)), ok, entry))
+    let ok = !out.timed_out && out.exit_code == Some(0) && plan.hint.is_none();
+    Ok((Some(StepOutput::from(out)), ok))
 }
 
-/// Runs the compiled program once with `input` as stdin.
+/// Runs the compiled program (`run_cmd` from the plan) once with `input`
+/// as stdin.
 async fn run_input(
     sandbox: &Sandbox,
     lang: &languages::LanguageConfig,
-    entry: &languages::EntryPoint,
+    run_cmd: &[String],
     input: &str,
 ) -> Result<docker::ExecOutput, RunnerError> {
     sandbox
         .write_file(STDIN_FILE, normalize_newlines(input).as_bytes())
         .await?;
-    let cmd = lang.command(lang.run_cmd, entry);
-    let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    let cmd: Vec<&str> = run_cmd.iter().map(String::as_str).collect();
     sandbox
         .exec_with_stdin_file(&cmd, Some(STDIN_FILE), lang.run_timeout)
         .await
@@ -529,11 +590,11 @@ type SandboxResult = (Option<StepOutput>, bool, Vec<TestResult>);
 async fn run_in_sandbox(
     sandbox: &Sandbox,
     lang: &languages::LanguageConfig,
+    plan: &BuildPlan,
     req: &RunRequest,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<SandboxResult, RunnerError> {
-    let (compile, compile_ok, entry) =
-        compile_in_sandbox(sandbox, lang, &req.code, on_progress).await?;
+    let (compile, compile_ok) = compile_in_sandbox(sandbox, lang, plan, on_progress).await?;
     if !compile_ok {
         return Ok((compile, false, Vec::new()));
     }
@@ -549,7 +610,7 @@ async fn run_in_sandbox(
         } else {
             test.name.clone()
         };
-        let mut result = match run_input(sandbox, lang, &entry, &test.input).await {
+        let mut result = match run_input(sandbox, lang, &plan.run, &test.input).await {
             Ok(out) => evaluate(
                 index,
                 name,
@@ -849,6 +910,8 @@ mod tests {
         let req = |n: usize| RunRequest {
             language: "python".into(),
             code: "print(1)".into(),
+            files: Vec::new(),
+            entry: None,
             tests: (0..n)
                 .map(|_| TestCase {
                     name: String::new(),
@@ -873,6 +936,92 @@ mod tests {
             .to_string();
         assert!(msg.contains("Zu viele Testfälle (51)"), "{msg}");
         assert!(msg.contains("höchstens 50"), "{msg}");
+    }
+
+    /// Bad paths, too many or too large files and an unknown start are
+    /// rejected with a German message before any engine access.
+    #[test]
+    fn bad_files_are_rejected_before_engine_access() {
+        let req = |language: &str, files: Vec<SourceFile>, entry: Option<&str>| RunRequest {
+            language: language.into(),
+            code: String::new(),
+            files,
+            entry: entry.map(str::to_string),
+            tests: Vec::new(),
+            trim_whitespace: true,
+            compare_mode: None,
+            forbid_trailing_newline: false,
+            output_templates: Vec::new(),
+        };
+        let one = |path: &str| vec![SourceFile::new(path, "print(1)")];
+        let cases = [
+            (req("python", one("../x.py"), None), "„..“"),
+            (req("python", one("/etc/passwd.py"), None), "absolut"),
+            (req("python", one("C:/x.py"), None), "Laufwerksbuchstaben"),
+            (
+                req("python", one(".code-pruefer/x.py"), None),
+                "versteckten",
+            ),
+            (req("python", one("daten.txt"), None), "Endung .py"),
+            (req("java", one("Main.py"), None), "Endung .java"),
+            (
+                req(
+                    "python",
+                    (0..=sources::MAX_FILES)
+                        .map(|i| SourceFile::new(format!("m{i}.py"), ""))
+                        .collect(),
+                    None,
+                ),
+                "Zu viele Dateien",
+            ),
+            (
+                req(
+                    "python",
+                    vec![SourceFile::new(
+                        "a.py",
+                        "x".repeat(sources::MAX_TOTAL_BYTES + 1),
+                    )],
+                    None,
+                ),
+                "zu groß",
+            ),
+            (
+                req("python", one("a.py"), Some("b.py")),
+                "„b.py“ gibt es nicht",
+            ),
+        ];
+        for (r, needle) in cases {
+            let msg = block_on(run_submission(r, |_| {})).unwrap_err().to_string();
+            assert!(msg.contains(needle), "{needle}: {msg}");
+            assert!(!msg.contains("Container-Engine"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn default_run_command_starts_the_default_name() {
+        assert_eq!(default_run_cmd(py()), vec!["python", "-u", "main.py"]);
+        let java = languages::get("java").unwrap();
+        assert_eq!(
+            default_run_cmd(java).last().map(String::as_str),
+            Some("Main")
+        );
+    }
+
+    #[test]
+    fn run_request_files_json() {
+        // Old frontends send only `code`.
+        let req: RunRequest =
+            serde_json::from_str(r#"{"language":"python","code":"print(1)","tests":[]}"#).unwrap();
+        assert!(req.files.is_empty());
+        assert_eq!(req.entry, None);
+        let req: RunRequest = serde_json::from_str(
+            r#"{"language":"java","files":[{"path":"app/Main.java","content":"x"}],
+                "entry":"app.Main","tests":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(req.code, "");
+        assert_eq!(req.files, vec![SourceFile::new("app/Main.java", "x")]);
+        assert_eq!(req.entry.as_deref(), Some("app.Main"));
     }
 
     #[test]
@@ -1139,6 +1288,8 @@ mod tests {
         let req = RunRequest {
             language: "python".into(),
             code: "print(1)".into(),
+            files: Vec::new(),
+            entry: None,
             tests: Vec::new(),
             trim_whitespace: true,
             compare_mode: Some(CompareMode::Float {

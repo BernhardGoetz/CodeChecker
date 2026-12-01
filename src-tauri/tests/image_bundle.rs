@@ -99,6 +99,8 @@ async fn load_via_app(archived_as: &str) {
         runner::RunRequest {
             language: "python".into(),
             code: "print(input())".into(),
+            files: Vec::new(),
+            entry: None,
             tests: vec![runner::TestCase {
                 name: String::new(),
                 input: "x\n".into(),

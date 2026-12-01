@@ -46,6 +46,9 @@ const ENV: &[&str] = &["LANG=C.UTF-8", "LC_ALL=C.UTF-8", "HOME=/tmp"];
 /// Raw bytes per `write_file` exec; base64 inflates by 4/3 and must stay
 /// below the kernel's 128 KiB limit for a single argument.
 const WRITE_CHUNK: usize = 48 * 1024;
+/// Raw bytes of small files written together in one `exec` (base64 about
+/// 256 KB of arguments, well below the usual 2 MB limit).
+const WRITE_BATCH: usize = 192 * 1024;
 
 /// `DOCKER_HOST`, if set. It stays supported in release builds because some
 /// Podman and remote setups need it.
@@ -774,9 +777,13 @@ impl Sandbox {
             chunks.push(&[]);
         }
         for (i, chunk) in chunks.iter().enumerate() {
-            let redirect = if i == 0 { ">" } else { ">>" };
-            let script = format!("printf %s \"$1\" | base64 -d {redirect} \"$2\"");
-            let cmd = ["sh", "-c", &script, "sh", &b64.encode(chunk), path];
+            // The first chunk creates missing folders (packages, modules).
+            let script = if i == 0 {
+                "mkdir -p \"$(dirname \"$2\")\" && printf %s \"$1\" | base64 -d > \"$2\""
+            } else {
+                "printf %s \"$1\" | base64 -d >> \"$2\""
+            };
+            let cmd = ["sh", "-c", script, "sh", &b64.encode(chunk), path];
             let out = self.exec(&cmd, Duration::from_secs(10)).await?;
             if out.exit_code != Some(0) {
                 return Err(RunnerError::Other(format!(
@@ -784,6 +791,63 @@ impl Sandbox {
                     out.stderr.trim()
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Writes several files (absolute paths below [`WORK_DIR`], folders
+    /// are created). Small files share one `exec` (a submission may have
+    /// up to 50 files); larger ones go through [`Sandbox::write_file`].
+    pub async fn write_files(&self, files: &[(String, &[u8])]) -> Result<(), RunnerError> {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        const SCRIPT: &str = "while [ $# -gt 0 ]; do mkdir -p \"$(dirname \"$1\")\" && \
+                              printf %s \"$2\" | base64 -d > \"$1\" || exit 1; shift 2; done";
+        let mut batch: Vec<String> = Vec::new();
+        let mut batch_bytes = 0usize;
+        let flush = |batch: Vec<String>| async move {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let mut cmd = vec!["sh", "-c", SCRIPT, "sh"];
+            cmd.extend(batch.iter().map(String::as_str));
+            let out = self.exec(&cmd, Duration::from_secs(10)).await?;
+            if out.exit_code != Some(0) {
+                return Err(RunnerError::Other(format!(
+                    "Dateien konnten nicht in den Container geschrieben werden: {}",
+                    out.stderr.trim()
+                )));
+            }
+            Ok(())
+        };
+        for (path, content) in files {
+            if content.len() > WRITE_CHUNK {
+                self.write_file(path, content).await?;
+                continue;
+            }
+            if batch_bytes + content.len() > WRITE_BATCH {
+                flush(std::mem::take(&mut batch)).await?;
+                batch_bytes = 0;
+            }
+            batch_bytes += content.len();
+            batch.push(path.clone());
+            batch.push(b64.encode(content));
+        }
+        flush(batch).await
+    }
+
+    /// Deletes everything in [`WORK_DIR`] (left-overs of an earlier
+    /// program, e.g. class files of another solution in the same session).
+    pub async fn clear_work_dir(&self) -> Result<(), RunnerError> {
+        let script =
+            format!("chmod -R u+rwX {WORK_DIR} 2>/dev/null; find {WORK_DIR} -mindepth 1 -delete");
+        let out = self
+            .exec(&["sh", "-c", &script], Duration::from_secs(10))
+            .await?;
+        if out.exit_code != Some(0) {
+            return Err(RunnerError::Other(format!(
+                "Der Arbeitsordner im Container konnte nicht geleert werden: {}",
+                out.stderr.trim()
+            )));
         }
         Ok(())
     }

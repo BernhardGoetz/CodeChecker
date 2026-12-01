@@ -14,6 +14,7 @@
 //! `cargo test` uses).
 
 use code_pruefer_lib::runner::compare::CompareMode;
+use code_pruefer_lib::runner::sources::SourceFile;
 use code_pruefer_lib::runner::{self, docker, RunReport, RunRequest, TestCase, TestStatus};
 
 fn setup() {
@@ -46,6 +47,8 @@ async fn run(language: &str, code: &str, tests: Vec<TestCase>) -> RunReport {
         RunRequest {
             language: language.into(),
             code: code.into(),
+            files: Vec::new(),
+            entry: None,
             tests,
             trim_whitespace: true,
             compare_mode: None,
@@ -198,6 +201,8 @@ async fn tokens_mode_ignores_line_structure() {
     let request = |mode| RunRequest {
         language: "python".into(),
         code: code.into(),
+        files: Vec::new(),
+        entry: None,
         tests: vec![tc("3\n", "0\n1\n2\n")],
         trim_whitespace: true,
         compare_mode: Some(mode),
@@ -224,6 +229,8 @@ async fn forbid_trailing_newline_rejects_print() {
     let request = |code: &str, forbid| RunRequest {
         language: "python".into(),
         code: code.into(),
+        files: Vec::new(),
+        entry: None,
         tests: vec![tc("", "Hallo")],
         trim_whitespace: true,
         compare_mode: None,
@@ -447,6 +454,8 @@ async fn missing_override_image_gives_actionable_error() {
         RunRequest {
             language: "python".into(),
             code: "print(1)".into(),
+            files: Vec::new(),
+            entry: None,
             tests: vec![tc("", "1")],
             trim_whitespace: true,
             compare_mode: None,
@@ -542,4 +551,253 @@ async fn cleanup_removes_outdated_tags() {
     }
     // The base image itself is untouched (only tags were removed).
     assert!(docker::image_exists(&docker, base).await.unwrap());
+}
+
+// --- Several files (1.2.0, P1) ---
+
+fn sf(path: &str, content: &str) -> SourceFile {
+    SourceFile::new(path, content)
+}
+
+async fn run_files(
+    language: &str,
+    files: Vec<SourceFile>,
+    entry: Option<&str>,
+    tests: Vec<TestCase>,
+) -> RunReport {
+    setup();
+    runner::run_submission(
+        RunRequest {
+            language: language.into(),
+            code: String::new(),
+            files,
+            entry: entry.map(str::to_string),
+            tests,
+            trim_whitespace: true,
+            compare_mode: None,
+            forbid_trailing_newline: false,
+            output_templates: Vec::new(),
+        },
+        |_| {},
+    )
+    .await
+    .expect("run_submission failed")
+}
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn java_multi_file_with_packages() {
+    let konto = "package bank;\n\npublic class BankAccount {\n    private double balance;\n    \
+                 public String deposit(double amount) {\n        balance += amount;\n        \
+                 return \"Your current balance is €\" + balance;\n    }\n}\n";
+    let main = "package app;\n\nimport bank.BankAccount;\nimport java.util.Scanner;\n\n\
+                public class Main {\n    public static void main(String[] args) {\n        \
+                Scanner sc = new Scanner(System.in);\n        BankAccount a = new BankAccount();\n        \
+                System.out.println(a.deposit(sc.nextDouble()));\n    }\n}\n";
+    let r = run_files(
+        "java",
+        vec![
+            sf("bank/BankAccount.java", konto),
+            sf("app/Main.java", main),
+        ],
+        None,
+        vec![tc("100\n", "Your current balance is €100.0\n")],
+    )
+    .await;
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert_eq!(statuses(&r), vec![TestStatus::Passed], "{:?}", r.tests[0]);
+    assert_eq!(r.entry.as_deref(), Some("app.Main"));
+    assert_eq!(r.files, vec!["bank/BankAccount.java", "app/Main.java"]);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+    // A compile error names the user's folder.
+    let broken = main.replace("a.deposit(", "a.einzahlen(");
+    let r = run_files(
+        "java",
+        vec![
+            sf("bank/BankAccount.java", konto),
+            sf("app/Main.java", &broken),
+        ],
+        None,
+        vec![tc("1\n", "")],
+    )
+    .await;
+    assert!(!r.compile_ok);
+    let stderr = &r.compile.unwrap().stderr;
+    assert!(stderr.contains("app/Main.java"), "{stderr}");
+}
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn java_three_classes_and_main_default_package() {
+    let files = vec![
+        sf(
+            "Klasse1.java",
+            "public class Klasse1 { int wert() { return 1; } }\n",
+        ),
+        sf(
+            "Klasse2.java",
+            "public class Klasse2 { int wert() { return 2; } }\n",
+        ),
+        // Not public: the file name stays.
+        sf(
+            "Klasse3.java",
+            "class Klasse3 { int wert() { return 3; } }\n",
+        ),
+        sf(
+            "Main.java",
+            "public class Main { public static void main(String[] a) { System.out.println(\
+             new Klasse1().wert() + new Klasse2().wert() + new Klasse3().wert()); } }\n",
+        ),
+    ];
+    let r = run_files("java", files, None, vec![tc("", "6\n")]).await;
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert_eq!(statuses(&r), vec![TestStatus::Passed], "{:?}", r.tests[0]);
+    assert_eq!(r.entry.as_deref(), Some("Main"));
+}
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn java_two_mains_needs_entry() {
+    let files = || {
+        vec![
+            sf(
+                "app/Main.java",
+                "package app;\npublic class Main { public static void main(String[] a) { \
+                 System.out.println(\"app\"); } }\n",
+            ),
+            sf(
+                "test/Demo.java",
+                "package test;\npublic class Demo { public static void main(String[] a) { \
+                 System.out.println(\"demo\"); } }\n",
+            ),
+        ]
+    };
+    let r = run_files("java", files(), None, vec![tc("", "app\n")]).await;
+    assert!(!r.compile_ok);
+    let hint = r.hint.unwrap();
+    assert!(
+        hint.contains("app.Main, test.Demo") && hint.contains("Startklasse"),
+        "{hint}"
+    );
+    let r = run_files("java", files(), Some("app.Main"), vec![tc("", "app\n")]).await;
+    assert!(r.compile_ok, "{:?}", r.compile);
+    assert_eq!(statuses(&r), vec![TestStatus::Passed]);
+    let r = run_files("java", files(), Some("test.Demo"), vec![tc("", "demo\n")]).await;
+    assert_eq!(statuses(&r), vec![TestStatus::Passed]);
+}
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn python_modules_and_package() {
+    // Package with __init__.py, start file main.py in the root folder.
+    let punkt =
+        "class Punkt:\n    def __init__(self, x, y):\n        self.x, self.y = x, y\n\n    \
+                 def summe(self):\n        return self.x + self.y\n";
+    let main =
+        "from geometrie.punkt import Punkt\nimport hilfe\n\nx, y = map(int, input().split())\n\
+                print(hilfe.doppelt(Punkt(x, y).summe()))\n";
+    let r = run_files(
+        "python",
+        vec![
+            sf("main.py", main),
+            sf("geometrie/__init__.py", ""),
+            sf("geometrie/punkt.py", punkt),
+            sf("hilfe.py", "def doppelt(n):\n    return 2 * n\n"),
+        ],
+        None,
+        vec![tc("2 3\n", "10\n")],
+    )
+    .await;
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert_eq!(statuses(&r), vec![TestStatus::Passed], "{:?}", r.tests[0]);
+    assert_eq!(r.entry.as_deref(), Some("main.py"));
+
+    // Namespace package (no __init__.py).
+    let r = run_files(
+        "python",
+        vec![
+            sf("main.py", main),
+            sf("geometrie/punkt.py", punkt),
+            sf("hilfe.py", "def doppelt(n):\n    return 2 * n\n"),
+        ],
+        None,
+        vec![tc("1 1\n", "4\n")],
+    )
+    .await;
+    assert_eq!(statuses(&r), vec![TestStatus::Passed], "{:?}", r.tests[0]);
+
+    // Start file in a sub folder (started with -m): imports from the root
+    // folder work.
+    let start = "import bank\n\nif __name__ == \"__main__\":\n    print(bank.zins(int(input())))\n";
+    let r = run_files(
+        "python",
+        vec![
+            sf("bank.py", "def zins(n):\n    return n * 3\n"),
+            sf("app/start.py", start),
+        ],
+        None,
+        vec![tc("5\n", "15\n")],
+    )
+    .await;
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert_eq!(r.entry.as_deref(), Some("app/start.py"));
+    assert_eq!(statuses(&r), vec![TestStatus::Passed], "{:?}", r.tests[0]);
+}
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn stale_files_are_removed_between_compiles() {
+    setup();
+    let lang = runner::language("java").unwrap();
+    let client = docker::connect().await.expect("engine");
+    let image = runner::prepare(&client, lang, &mut |_| {})
+        .await
+        .expect("image");
+    let session = runner::SandboxSession::open(&client, lang, &image)
+        .await
+        .expect("session");
+    let result = async {
+        // Program A brings the class Extra along.
+        let a = "public class Main { public static void main(String[] a) { \
+                 System.out.println(new Extra().f()); } }\nclass Extra { int f() { return 7; } }\n";
+        let (_, ok) = session.compile(a, &mut |_| {}).await.unwrap();
+        assert!(ok);
+        let out = session.run(&[String::new()], &mut |_| {}).await.unwrap();
+        assert_eq!(out[0].stdout, "7\n");
+        // Program B looks for Extra at run time: it must be gone.
+        let b = "public class Main { public static void main(String[] a) throws Exception { \
+                 try { Class.forName(\"Extra\"); System.out.println(\"alt\"); } \
+                 catch (ClassNotFoundException e) { System.out.println(\"weg\"); } } }\n";
+        let (_, ok) = session.compile(b, &mut |_| {}).await.unwrap();
+        assert!(ok);
+        let out = session.run(&[String::new()], &mut |_| {}).await.unwrap();
+        assert_eq!(out[0].stdout, "weg\n", "{:?}", out[0]);
+        // Several files through the session, then a single file again.
+        let files = vec![
+            sf(
+                "p/A.java",
+                "package p;\npublic class A { public static int v() { return 1; } }\n",
+            ),
+            sf(
+                "Main.java",
+                "public class Main { public static void main(String[] a) { \
+                 System.out.println(p.A.v()); } }\n",
+            ),
+        ];
+        let (_, ok) = session
+            .compile_files("", &files, None, &mut |_| {})
+            .await
+            .unwrap();
+        assert!(ok);
+        let out = session.run(&[String::new()], &mut |_| {}).await.unwrap();
+        assert_eq!(out[0].stdout, "1\n");
+        let (_, ok) = session.compile(b, &mut |_| {}).await.unwrap();
+        assert!(ok);
+        let out = session.run(&[String::new()], &mut |_| {}).await.unwrap();
+        assert_eq!(out[0].stdout, "weg\n");
+    }
+    .await;
+    session.close().await;
+    result
 }
