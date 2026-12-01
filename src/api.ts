@@ -39,6 +39,13 @@ export interface TestCase {
   /** Agreement of the AI solutions and their differing outputs (frontend only). */
   aiAgreement?: number;
   aiAlternatives?: AlternativeOutput[];
+  /**
+   * Test program (class and method tasks): run instead of feeding `input` to the
+   * submission's main; `expected` is the program's output. Java: a class with main
+   * (e.g. `public class CodePrueferTest`) or just statements; Python: a script that
+   * uses the submission's classes and functions directly.
+   */
+  program?: string;
 }
 
 export interface StepOutput {
@@ -68,7 +75,9 @@ export type TestStatus =
   /** Matched the expectation, but not the output template of the task sheet. */
   | "formatMismatch"
   /** Passed, but the variation check showed it is only right for the given values. */
-  | "wrongLogic";
+  | "wrongLogic"
+  /** The test program does not fit the code (missing class/method, other signature). */
+  | "apiMismatch";
 
 /** Output template with placeholders (OutputTemplate in src-tauri/src/runner/template.rs). */
 export interface OutputTemplate {
@@ -89,6 +98,8 @@ export interface TestResult {
   onlyTrailingWhitespaceDiffers: boolean;
   /** Passed only because these input prompts were ignored (AI tests only). */
   promptsIgnored?: string[];
+  /** The test program of the test, if it has one. */
+  program?: string | null;
 }
 
 export interface RunReport {
@@ -155,7 +166,7 @@ export interface RunRequest {
   /** Start class (Java, qualified) or start file (Python); missing = automatic. */
   entry?: string | null;
   /** origin "ai": input prompts in the output are tolerated (AI tests only). */
-  tests: { name: string; input: string; expected: string; origin?: "ai" }[];
+  tests: { name: string; input: string; expected: string; origin?: "ai"; program?: string }[];
   trimWhitespace: boolean;
   compareMode?: CompareMode;
   /** Outputs ending with a line break fail (independent of the mode). */
@@ -340,6 +351,8 @@ export interface GeneratedTest {
   agreement: number;
   /** Outputs of the solutions outside the majority (empty when all agree). */
   alternatives?: AlternativeOutput[];
+  /** Test program (class and method tasks); `input` is empty then. */
+  program?: string | null;
 }
 
 /** A differing output of the minority of the AI solutions. */
@@ -365,6 +378,9 @@ export interface GenerateStats {
   /** Model templates joined into one or subsumed by a longer one. */
   templatesMerged?: number;
   inputsGenerated: number;
+  /** Class and method tasks: test programs written by the AI and the ones discarded. */
+  programsGenerated?: number;
+  programsDiscarded?: number;
   testsDropped: number;
   /** Model inputs on which every solution crashed or timed out (not taken over). */
   inputsInvalid?: number;
@@ -416,8 +432,13 @@ export interface GenerateResult {
   stats: GenerateStats;
   /** Variation check suggested (fixed values or no input); the app sets its switch to this. */
   variationSuggested?: boolean;
-  /** Task kind the generation cannot check yet ("API_TASK": only a class, no main program). */
+  /**
+   * Task kind the generation cannot check ("API_TASK": only a class, no main program, in a
+   * language without test programs; since 1.2.0 only a fallback).
+   */
   unsupported?: "API_TASK" | null;
+  /** "api": class or method task, the tests are test programs (issue #59). */
+  taskKind?: "program" | "api";
   /**
    * Method task with a demo program: the text asks for a method, not for console
    * input/output, so the tests' input/output is an assumption (at most yellow).

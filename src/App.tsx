@@ -409,6 +409,7 @@ export default function App() {
         aiExpected: t.expected,
         aiAgreement: t.agreement,
         aiAlternatives: t.alternatives ?? [],
+        program: t.program ?? undefined,
       })),
     ]);
   };
@@ -446,6 +447,11 @@ export default function App() {
   // reference solution exists and the switch is on.
   const startVariation = (r: RunReport, request: Parameters<typeof checkVariations>[0]) => {
     if (!variationEnabled || !r.compileOk || r.passed < 1) return;
+    // Test programs call methods with values of their own: nothing to vary.
+    if (request.tests.length === 0) {
+      setVariation(skippedVariation("Bei Testprogrammen gibt es keinen Variationstest."));
+      return;
+    }
     if (!reference) {
       setVariation(
         skippedVariation(
@@ -484,7 +490,13 @@ export default function App() {
     setError(null);
     setReport(null);
     setProgress(null);
-    const testData = tests.map(({ name, input, expected, origin }) => ({ name, input, expected, origin }));
+    const testData = tests.map(({ name, input, expected, origin, program }) => ({
+      name,
+      input,
+      expected,
+      origin,
+      program,
+    }));
     try {
       const r = await runTests({
         language: languageId,
@@ -505,7 +517,8 @@ export default function App() {
         referenceSolution: reference?.code ?? null,
         compareMode,
         outputTemplates,
-        tests: testData,
+        // Only stdin tests are varied (test programs bring their own values).
+        tests: testData.filter((t) => t.program === undefined),
         inputFormat: activeAi?.inputFormat ?? "",
         inputConstraints: activeAi?.inputConstraints ?? "",
       });
@@ -686,6 +699,7 @@ export default function App() {
         <TabPanel id="tests" active={tab === "tests"}>
           <div className="tests-layout">
             <TestCaseEditor
+              language={languageId}
               tests={tests}
               onChange={setTests}
               compareMode={compareMode}

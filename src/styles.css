@@ -319,6 +319,12 @@ main {
 .field-status { font-size: var(--text-xs); font-weight: var(--weight-regular); color: var(--color-text-muted); min-height: 1.5em; }
 .field-status.warn-text { color: var(--color-warning); }
 .add-test { align-self: flex-start; }
+/* Test program (class and method tasks): the program needs more room than the output. */
+.io.io-program { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+@media (max-width: 799px) { .io.io-program { grid-template-columns: minmax(0, 1fr); } }
+textarea.code { white-space: pre; overflow-wrap: normal; overflow-x: auto; tab-size: 4; }
+.test-kind { flex: none; }
+.test-program summary { cursor: pointer; }
 
 /* KI */
 .ai-panel p { max-width: 70ch; }

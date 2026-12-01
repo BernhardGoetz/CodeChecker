@@ -221,8 +221,9 @@ export function AiPanel({
       {!running && !result && !error && !cancelled && (
         <p className="muted small">
           Die KI schreibt mehrere Lösungen und Testeingaben; die erwarteten Ausgaben entstehen durch
-          Ausführen der Lösungen, die die Beispiele des Blatts bestehen. Je nach Rechner dauert das
-          1–10 Minuten.
+          Ausführen der Lösungen, die die Beispiele des Blatts bestehen. Bei Klassen- und
+          Methoden-Aufgaben ohne Hauptprogramm schreibt sie stattdessen Testprogramme, die die
+          Methoden direkt aufrufen. Je nach Rechner dauert das 1–10 Minuten.
         </p>
       )}
       {cancelled && <p className="muted small">Abgebrochen.</p>}
@@ -259,7 +260,16 @@ export function AiPanel({
                 <li key={r}>{r}</li>
               ))}
           </ul>
-          <p className="small muted">
+          {result.taskKind === "api" && (
+            <p className="small muted">
+              {result.tests.length} Testfälle mit Testprogramm übernommen (mit „KI“ markiert) ·{" "}
+              {result.stats.solutionsPassed} von {result.stats.solutionsRequested} Lösungen übersetzt ·{" "}
+              {result.stats.programsGenerated ?? 0} Testprogramm(e) geschrieben
+              {(result.stats.programsDiscarded ?? 0) > 0 && `, ${result.stats.programsDiscarded} verworfen`} ·{" "}
+              {Math.round(result.stats.durationMs / 1000)} s · kein Variationstest (Testprogramme)
+            </p>
+          )}
+          <p className="small muted" hidden={result.taskKind === "api"}>
             {result.tests.length} Testfälle übernommen (mit „KI“ markiert) ·{" "}
             {result.stats.solutionsPassed} von {result.stats.solutionsRequested} Lösungen bestanden ·{" "}
             {result.stats.examplesFound} Beispiel(e) aus dem Blatt
