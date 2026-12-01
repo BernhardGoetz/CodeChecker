@@ -570,6 +570,107 @@ async fn pipeline_with_real_sandbox() {
     assert!(r.reference_solution.unwrap().contains("long a"));
 }
 
+/// Several files (1.2.0, P4): solutions with packages and modules are
+/// compiled together in the real sandbox; a solution with an invalid path
+/// is repaired.
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn pipeline_with_real_sandbox_multi_file() {
+    setup_images();
+    let cancel = CancellationToken::new();
+    let exec = SandboxExecutor::connect(cancel.clone(), |m| eprintln!("{m}"))
+        .await
+        .expect("Engine");
+    let structure = r#"{"inputFormat":"a b","outputFormat":"a+b","examples":[{"input":"3 4","output":"7"}],"compareMode":"tokens"}"#;
+    let inputs = r#"{"inputs":["0 0","-5 12","2000000000 2000000000"]}"#;
+    let settings = || Settings {
+        solutions: 3,
+        repair_rounds: 1,
+        speeds: None,
+    };
+
+    let java_task = "Die Klasse Konto im Paket `bank` (Datei bank/Konto.java) hat die Methode \
+        summe. Die Klasse Main im Paket `app` liest zwei ganze Zahlen a und b und gibt a + b \
+        aus.\n\nBeispiel\nEingabe:\n3 4\nAusgabe:\n7\n";
+    let java_ok = "```java\n// File: bank/Konto.java\npackage bank;\n\npublic class Konto {\n    public static long summe(long a, long b) { return a + b; }\n}\n```\n\n```java\n// File: app/Main.java\npackage app;\n\nimport bank.Konto;\nimport java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] x) {\n        Scanner s = new Scanner(System.in);\n        System.out.println(Konto.summe(s.nextLong(), s.nextLong()));\n    }\n}\n```";
+    let java_bad = "```java\n// File: ../Konto.java\npackage bank;\npublic class Konto {}\n```\n```java\n// File: app/Main.java\npackage app;\npublic class Main { public static void main(String[] x) {} }\n```";
+    let java = ScriptedLlm {
+        calls: Default::default(),
+        solutions: vec![
+            java_ok, // Invalid path (twice): repaired with solution 0.
+            java_bad, java_bad,
+        ],
+        structure,
+        inputs,
+    };
+    let r = pipeline::generate(
+        &java,
+        &exec,
+        &GenerateRequest {
+            task_text: java_task.into(),
+            language: "java".into(),
+            compare_mode: None,
+        },
+        settings(),
+        &cancel,
+        |_| {},
+    )
+    .await
+    .expect("Pipeline Java");
+    eprintln!("Java: {:?} {:?}\n{:?}", r.confidence, r.stats, r.tests);
+    assert!(r.stats.multi_file);
+    assert_eq!(r.stats.solutions_passed, 3);
+    assert_eq!(r.stats.solutions_repaired, 2);
+    assert_eq!(r.confidence.level, ConfidenceLevel::Green);
+    let expected: Vec<&str> = r.tests.iter().map(|t| t.expected.as_str()).collect();
+    assert_eq!(expected, vec!["7\n", "0\n", "7\n", "4000000000\n"]);
+    let paths: Vec<String> = r
+        .reference_files
+        .unwrap()
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    assert_eq!(paths, ["bank/Konto.java", "app/Main.java"]);
+    assert!(r.reference_solution.unwrap().contains("package app;"));
+
+    let python_task = "Schreiben Sie das Modul `rechnen` mit der Funktion summe(a, b) und das \
+        Hauptprogramm main.py, das zwei ganze Zahlen a und b liest und a + b ausgibt.\n\n\
+        Beispiel\nEingabe:\n3 4\nAusgabe:\n7\n";
+    let python_ok = "```python\n# File: rechnen.py\ndef summe(a, b):\n    return a + b\n```\n```python\n# File: main.py\nfrom rechnen import summe\n\na, b = map(int, input().split())\nprint(summe(a, b))\n```";
+    let python = ScriptedLlm {
+        calls: Default::default(),
+        solutions: vec![
+            python_ok,
+            // A package with `-m` start would also do; here a sub module.
+            "```python\n# File: rechnen/__init__.py\nfrom rechnen.kern import summe\n```\n```python\n# File: rechnen/kern.py\ndef summe(a, b):\n    return a + b\n```\n```python\n# File: main.py\nfrom rechnen import summe\nimport sys\nprint(summe(*map(int, sys.stdin.read().split())))\n```",
+            python_ok,
+        ],
+        structure,
+        inputs,
+    };
+    let r = pipeline::generate(
+        &python,
+        &exec,
+        &GenerateRequest {
+            task_text: python_task.into(),
+            language: "python".into(),
+            compare_mode: None,
+        },
+        settings(),
+        &cancel,
+        |_| {},
+    )
+    .await
+    .expect("Pipeline Python");
+    eprintln!("Python: {:?} {:?}\n{:?}", r.confidence, r.stats, r.tests);
+    assert!(r.stats.multi_file);
+    assert_eq!(r.stats.solutions_passed, 3);
+    assert_eq!(r.confidence.level, ConfidenceLevel::Green);
+    let expected: Vec<&str> = r.tests.iter().map(|t| t.expected.as_str()).collect();
+    assert_eq!(expected, vec!["7\n", "0\n", "7\n", "4000000000\n"]);
+    assert!(r.reference_files.unwrap().len() >= 2);
+}
+
 /// Sandbox containers of this test process (label `de.code-pruefer.sandbox`).
 fn sandbox_containers() -> Vec<String> {
     let out = std::process::Command::new("docker")
