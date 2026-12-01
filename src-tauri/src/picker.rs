@@ -73,6 +73,10 @@ struct Entry {
 /// after "Trotzdem importieren"), at most [`MAX_ENTRIES`].
 pub const TTL: Duration = Duration::from_secs(60 * 60);
 pub const MAX_ENTRIES: usize = 8;
+/// Source selections (dialog or drag and drop) are imported right away;
+/// at most this many are kept, so repeated drops never push out a model
+/// import waiting for „Trotzdem importieren“.
+pub const MAX_SOURCE_ENTRIES: usize = 2;
 
 /// Token → selection; pure apart from the clock, unit-tested.
 #[derive(Default)]
@@ -90,6 +94,17 @@ impl Store {
     pub fn insert(&mut self, token: String, selection: Selection, now: Instant) -> Picked {
         self.entries
             .retain(|e| now.saturating_duration_since(e.created) < TTL);
+        if PickKind::SOURCES.contains(&selection.kind) {
+            let is_source = |e: &Entry| PickKind::SOURCES.contains(&e.selection.kind);
+            while self.entries.iter().filter(|e| is_source(e)).count() >= MAX_SOURCE_ENTRIES {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .position(is_source)
+                    .expect("counted above");
+                self.entries.remove(oldest);
+            }
+        }
         while self.entries.len() >= MAX_ENTRIES {
             self.entries.pop_front();
         }
@@ -278,5 +293,20 @@ mod tests {
         assert!(store.get("s", &[PickKind::TaskDocument], t0).is_err());
         store.insert("d".into(), sel(PickKind::TaskDocument, &["/a.pdf"]), t0);
         assert!(store.get("d", &PickKind::SOURCES, t0).is_err());
+    }
+
+    #[test]
+    fn drops_never_push_out_other_selections() {
+        let mut store = Store::new();
+        let t0 = Instant::now();
+        store.insert("model".into(), sel(PickKind::Model, &["/m.gguf"]), t0);
+        for i in 0..MAX_ENTRIES * 2 {
+            store.insert(format!("drop{i}"), sel(PickKind::Dropped, &["/x"]), t0);
+        }
+        assert!(store.get("model", &[PickKind::Model], t0).is_ok());
+        let last = format!("drop{}", MAX_ENTRIES * 2 - 1);
+        assert!(store.get(&last, &PickKind::SOURCES, t0).is_ok());
+        assert!(store.get("drop0", &PickKind::SOURCES, t0).is_err());
+        assert_eq!(store.entries.len(), 1 + MAX_SOURCE_ENTRIES);
     }
 }

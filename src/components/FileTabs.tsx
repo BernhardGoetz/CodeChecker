@@ -16,7 +16,8 @@ interface Props {
   disabled?: boolean;
 }
 
-export const fileTabId = (path: string) => `file-tab-${path.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+/** DOM id of the tab at `index` (paths may differ only in characters an id cannot hold). */
+export const fileTabId = (index: number) => `file-tab-${index}`;
 export const FILE_PANEL_ID = "code-editor";
 
 type Editing = { mode: "add" } | { mode: "rename"; path: string };
@@ -147,7 +148,7 @@ export function FileTabs({ files, active, onSelect, onAdd, onRename, onRemove, t
                 }}
                 role="tab"
                 type="button"
-                id={fileTabId(f.path)}
+                id={fileTabId(i)}
                 aria-selected={selected}
                 aria-controls={FILE_PANEL_ID}
                 tabIndex={selected ? 0 : -1}

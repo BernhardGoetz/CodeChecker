@@ -34,9 +34,20 @@ const MAX_WALK_DEPTH: usize = MAX_DEPTH + 1;
 /// At most this many skipped entries are listed (the rest is counted).
 pub const MAX_SKIPPED_LISTED: usize = 100;
 
-/// Folders that never contain the submission's sources (build output, IDE
-/// and system folders); skipped with one note per folder.
-const BUILD_DIRS: &[&str] = &["out", "bin", "build", "target", "node_modules"];
+/// Folders that never contain the submission's sources (build output,
+/// virtual environments with installed packages); skipped with one note
+/// per folder.
+const BUILD_DIRS: &[&str] = &[
+    "out",
+    "bin",
+    "build",
+    "target",
+    "node_modules",
+    "venv",
+    "env",
+    "site-packages",
+    "__pypackages__",
+];
 
 /// A file or folder that was not imported, with the German reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -74,6 +85,8 @@ struct Collector {
     skipped: Vec<Skipped>,
     /// Folders already reported as skipped (one note per folder).
     reported: BTreeSet<String>,
+    /// Source files whose extension was written in capitals (old → new).
+    renamed: Vec<(String, String)>,
     examined: usize,
     total: usize,
 }
@@ -164,7 +177,10 @@ fn classify(path: &str) -> Class {
         return Class::Ignore;
     }
     let ext = file.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    if let Some(lang) = LANGUAGES.iter().find(|l| l.extensions.contains(&ext)) {
+    if let Some(lang) = LANGUAGES
+        .iter()
+        .find(|l| l.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+    {
         return Class::Source(lang);
     }
     Class::Skip(match ext.to_ascii_lowercase().as_str() {
@@ -174,13 +190,22 @@ fn classify(path: &str) -> Class {
     })
 }
 
-/// Handles one file entry: ignores, skips or reads it via `read`
-/// (called with the remaining byte budget plus one).
+/// `path` with its extension in lower case (`HALLO.JAVA` → `HALLO.java`).
+fn lower_extension(path: &str) -> String {
+    match path.rsplit_once('.') {
+        Some((stem, ext)) if !stem.ends_with('/') => format!("{stem}.{}", ext.to_ascii_lowercase()),
+        _ => path.to_string(),
+    }
+}
+
+/// Handles one file entry: ignores, skips or reads it via `read` (called
+/// with the remaining byte budget plus one; a read error skips the file).
+/// Errors are limits that stop the whole import.
 fn take_file(
     col: &mut Collector,
     path: &str,
     declared: u64,
-    read: impl FnOnce(u64) -> Result<Vec<u8>, String>,
+    read: impl FnOnce(u64) -> std::io::Result<Vec<u8>>,
 ) -> Result<(), String> {
     match classify(path) {
         Class::Ignore => Ok(()),
@@ -197,18 +222,26 @@ fn take_file(
         Class::Source(_) => {
             col.reserve(declared)?;
             let budget = (MAX_TOTAL_BYTES - col.total) as u64 + 1;
-            let bytes = read(budget)?;
-            col.add(path.to_string(), bytes)
+            let bytes = match read(budget) {
+                Ok(b) => b,
+                Err(e) => {
+                    col.skip(path, format!("nicht lesbar ({e})"));
+                    return Ok(());
+                }
+            };
+            let fixed = lower_extension(path);
+            if fixed != path {
+                col.renamed.push((path.to_string(), fixed.clone()));
+            }
+            col.add(fixed, bytes)
         }
     }
 }
 
 /// Reads at most `limit` bytes of a file.
-fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+fn read_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut data = Vec::new();
-    File::open(path)
-        .and_then(|f| f.take(limit).read_to_end(&mut data))
-        .map_err(|e| format!("„{}“ konnte nicht gelesen werden: {e}", display_name(path)))?;
+    File::open(path)?.take(limit).read_to_end(&mut data)?;
     Ok(data)
 }
 
@@ -218,17 +251,10 @@ fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// A symbolic link, or on Windows any reparse point (junction): never
-/// followed.
+/// A symbolic link; never followed. On Windows `is_symlink` is true for
+/// all name-surrogate reparse points, i.e. symbolic links and junctions,
+/// but not for OneDrive placeholders (whose files must stay readable).
 fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
     meta.file_type().is_symlink()
 }
 
@@ -241,7 +267,13 @@ fn walk(col: &mut Collector, dir: &Path, prefix: &str, depth: usize) -> Result<(
                 display_name(dir)
             )
         })?
-        .filter_map(Result::ok)
+        .filter_map(|e| match e {
+            Ok(e) => Some(e),
+            Err(e) => {
+                col.skip(format!("{prefix}…"), format!("Eintrag nicht lesbar ({e})"));
+                None
+            }
+        })
         .collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -266,7 +298,8 @@ fn walk(col: &mut Collector, dir: &Path, prefix: &str, depth: usize) -> Result<(
                 col.skip(format!("{rel}/"), "Build- oder Systemordner – ignoriert");
                 continue;
             }
-            if depth + 1 > MAX_WALK_DEPTH {
+            // Files inside would have depth + 2 path segments.
+            if depth + 2 > MAX_WALK_DEPTH {
                 col.skip(format!("{rel}/"), "zu tief verschachtelt – ignoriert");
                 continue;
             }
@@ -311,7 +344,8 @@ fn read_zip(col: &mut Collector, path: &Path) -> Result<(), String> {
             MAX_ZIP_BYTES / (1024 * 1024)
         ));
     }
-    let bytes = read_limited(path, MAX_ZIP_BYTES + 1)?;
+    let bytes = read_limited(path, MAX_ZIP_BYTES + 1)
+        .map_err(|e| format!("„{name}“ konnte nicht gelesen werden: {e}"))?;
     if bytes.len() as u64 > MAX_ZIP_BYTES {
         return Err("Die ZIP-Datei ist zu groß.".into());
     }
@@ -340,6 +374,10 @@ fn read_zip_bytes(col: &mut Collector, bytes: &[u8]) -> Result<(), String> {
             .into_owned();
         let path = zip_entry_path(&raw, entry.enclosed_name().is_some())?;
         if entry.is_dir() || path.ends_with('/') {
+            continue;
+        }
+        if path.split('/').count() > MAX_WALK_DEPTH {
+            col.skip(path, "zu tief verschachtelt – ignoriert");
             continue;
         }
         let class = classify(&path);
@@ -379,10 +417,7 @@ fn read_zip_bytes(col: &mut Collector, bytes: &[u8]) -> Result<(), String> {
         };
         take_file(col, &path, 0, |limit| {
             let mut data = Vec::new();
-            entry
-                .take(limit)
-                .read_to_end(&mut data)
-                .map_err(|e| format!("„{path}“ in der ZIP-Datei ist beschädigt ({e})."))?;
+            entry.take(limit).read_to_end(&mut data)?;
             Ok(data)
         })?;
     }
@@ -538,9 +573,16 @@ fn python_imports(code: &str, name: &str) -> bool {
 /// selected in the app).
 fn finish(col: Collector, current: &str) -> Result<ImportedSources, String> {
     let Collector {
-        raws, mut skipped, ..
+        raws,
+        mut skipped,
+        renamed,
+        ..
     } = col;
     let mut notes = Vec::new();
+    if !renamed.is_empty() {
+        let list: Vec<String> = renamed.iter().map(|(a, b)| format!("{a} → {b}")).collect();
+        notes.push(format!("Endung kleingeschrieben: {}.", list.join(", ")));
+    }
     let mut decoded: Vec<(String, String)> = Vec::new();
     let mut cp1252: Vec<String> = Vec::new();
     for raw in raws {
@@ -906,8 +948,66 @@ mod tests {
             .rposition(|w| w == [0x50, 0x4b, 0x01, 0x02])
             .unwrap();
         bytes[cd + 24..cd + 28].copy_from_slice(&1u32.to_le_bytes());
-        let e = from_zip(&bytes, "python").unwrap_err();
-        assert!(e.contains("zu groß") || e.contains("beschädigt"), "{e}");
+        // Either the limit stops the import, or the entry is unreadable
+        // (skipped); never more than 1 MB is taken.
+        match from_zip(&bytes, "python") {
+            Err(e) => assert!(
+                e.contains("zu groß") || e.contains("Keine Quelltextdateien"),
+                "{e}"
+            ),
+            Ok(r) => panic!(
+                "imported {:?}",
+                r.files.iter().map(|f| f.content.len()).collect::<Vec<_>>()
+            ),
+        }
+    }
+
+    #[test]
+    fn too_deep_zip_entries_are_skipped() {
+        let deep = "a/b/c/d/e/f/g/h/i/x.py";
+        let r = from_zip(&zip_of(&[("main.py", b"\n"), (deep, b"\n")]), "python").unwrap();
+        assert_eq!(paths(&r), ["main.py"]);
+        assert_eq!(r.skipped[0].path, deep);
+        assert!(r.skipped[0].reason.contains("zu tief"));
+        // Nine segments are fine when a wrapping folder is removed.
+        let r = from_zip(
+            &zip_of(&[("w/a/b/c/d/e/f/g/x.py", b"\n"), ("w/main.py", b"\n")]),
+            "python",
+        )
+        .unwrap();
+        assert_eq!(paths(&r), ["a/b/c/d/e/f/g/x.py", "main.py"]);
+    }
+
+    #[test]
+    fn upper_case_extensions_are_accepted() {
+        let r = from_zip(
+            &zip_of(&[(
+                "HALLO.JAVA",
+                b"public class HALLO { public static void main(String[] a) {} }\n",
+            )]),
+            "python",
+        )
+        .unwrap();
+        assert_eq!(r.language, "java");
+        assert_eq!(paths(&r), ["HALLO.java"]);
+        assert!(
+            r.notes[0].contains("HALLO.JAVA → HALLO.java"),
+            "{:?}",
+            r.notes
+        );
+    }
+
+    #[test]
+    fn virtual_environments_are_skipped() {
+        let mut entries: Vec<(String, &[u8])> = vec![("projekt/main.py".into(), b"print(1)\n")];
+        for i in 0..60 {
+            entries.push((format!("projekt/venv/Lib/site-packages/pip/m{i}.py"), b"\n"));
+        }
+        let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+        let r = from_zip(&zip_of(&refs), "python").unwrap();
+        assert_eq!(paths(&r), ["main.py"]);
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.skipped[0].path, "projekt/venv/");
     }
 
     #[test]
@@ -1111,6 +1211,17 @@ mod tests {
         assert_eq!(paths(&r), ["main.py"]);
         let skipped: Vec<&str> = r.skipped.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(skipped, ["draussen", "geheim.py"]);
+    }
+
+    #[test]
+    fn folder_depth_limit_skips_only_the_deep_folder() {
+        let t = TempDir::new("deep");
+        t.file("Abgabe/main.py", b"print(1)\n");
+        t.file("Abgabe/a/b/c/d/e/f/g/ok.py", b"\n");
+        t.file("Abgabe/a/b/c/d/e/f/g/h/zu_tief.py", b"\n");
+        let r = import(PickKind::SourceFolder, std::slice::from_ref(&t.0), "python").unwrap();
+        assert_eq!(paths(&r), ["a/b/c/d/e/f/g/ok.py", "main.py"]);
+        assert_eq!(r.skipped[0].path, "Abgabe/a/b/c/d/e/f/g/h/");
     }
 
     #[test]

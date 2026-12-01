@@ -1,4 +1,4 @@
-import Editor from "@monaco-editor/react";
+import Editor, { type Monaco, type OnMount } from "@monaco-editor/react";
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import type { LanguageInfo, SourcePickKind, SourcesInfo } from "../api";
 import { readStored, writeStored, type Theme } from "../theme";
@@ -174,6 +174,27 @@ export function CodeEditor({
   const file = workspace ? activeFile(workspace) : undefined;
   const files = workspace?.files ?? [];
   const multi = files.length > 1;
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+  const monacoRef = useRef<Monaco | null>(null);
+  const modelPath = (path: string) => `inmemory://${language?.id ?? "code"}/${path}`;
+
+  // Models of closed or renamed files are disposed; otherwise a new file
+  // with the same name would get the old model (and its old text).
+  const pathsKey = files.map((f) => f.path).join("\n");
+  useEffect(() => {
+    const monaco = monacoRef.current;
+    if (!monaco || !language) return;
+    const open = new Set(pathsKey.split("\n"));
+    for (const model of monaco.editor.getModels()) {
+      const uri = model.uri;
+      if (uri.scheme === "inmemory" && uri.authority === language.id && !open.has(uri.path.slice(1))) model.dispose();
+    }
+  }, [pathsKey, language]);
+  // After switching files the shown model must hold the file's text.
+  useEffect(() => {
+    const model = editorRef.current?.getModel();
+    if (model && file && model.getValue() !== file.content) model.setValue(file.content);
+  }, [file?.path]);
 
   const onAdd = (path: string): string | null => {
     if (!workspace || !language) return "Keine Sprache gewählt.";
@@ -297,16 +318,20 @@ export function CodeEditor({
         id={FILE_PANEL_ID}
         ref={box}
         role="tabpanel"
-        aria-labelledby={file ? fileTabId(file.path) : undefined}
+        aria-labelledby={file ? fileTabId(files.indexOf(file)) : undefined}
         style={height === null ? undefined : { height }}
       >
         <Editor
           height="100%"
           // One model per file: each keeps its own undo history.
-          path={file ? `inmemory://${language?.id ?? "code"}/${file.path}` : undefined}
+          path={file ? modelPath(file.path) : undefined}
           language={language?.id ?? "plaintext"}
           value={file?.content ?? ""}
           theme={theme === "dark" ? "cp-dark" : "cp-light"}
+          onMount={(editor, monaco) => {
+            editorRef.current = editor;
+            monacoRef.current = monaco;
+          }}
           onChange={(v) => workspace && file && onChange(setContent(workspace, file.path, v ?? ""))}
           options={{
             minimap: { enabled: false },

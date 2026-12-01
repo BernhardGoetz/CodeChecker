@@ -391,7 +391,13 @@ export default function App() {
       ? "Bitte warten, bis die KI fertig ist."
       : importing
         ? "Wird geöffnet …"
-        : null;
+        : pendingImport !== null
+          ? "Bitte zuerst die Frage „Geöffnete Dateien ersetzen?“ beantworten."
+          : null;
+  // Current files for the „Ersetzen?“ decision after the (awaited) import:
+  // edits made meanwhile count.
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
   const applyImport = (r: ImportedSources) => {
     const target = languages.find((l) => l.id === r.language);
     setWorkspaces((m) => ({ ...m, [r.language]: fromFiles(r.files) }));
@@ -405,7 +411,7 @@ export default function App() {
     try {
       const r = await importSources(token, languageId);
       const target = languages.find((l) => l.id === r.language);
-      if (target && !isPristine(workspaces[r.language], target)) setPendingImport(r);
+      if (target && !isPristine(workspacesRef.current[r.language], target)) setPendingImport(r);
       else applyImport(r);
     } catch (e) {
       setImportNote({ result: null, switched: null, error: String(e) });
