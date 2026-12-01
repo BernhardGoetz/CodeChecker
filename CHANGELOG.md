@@ -9,8 +9,29 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 
 ### Hinzugefügt
 
-- Grundlage für Abgaben aus mehreren Dateien (Etappe 1 von Version 1.2.0, in der
-  Oberfläche noch nicht sichtbar): Der Prüf-Teil im Hintergrund übersetzt und startet
+- Abgaben aus mehreren Dateien in der Oberfläche (Etappe 2 von Version 1.2.0): Der
+  Editor zeigt jede Datei in einem eigenen Tab. Dateien lassen sich anlegen („+ Datei“,
+  Unterordner über den Namen, z. B. `bank/BankAccount.java`), umbenennen (Doppelklick
+  oder F2) und schließen (mit Rückfrage). Bei mehreren `main`-Methoden bzw.
+  Startdateien wählt man oben „Startklasse“ bzw. „Startdatei“; das Ergebnis nennt die
+  gestartete Klasse.
+- Menü „Öffnen“ mit „Dateien …“ (Mehrfachauswahl), „Ordner …“ und „ZIP-Datei …“;
+  außerdem lassen sich Dateien, Ordner oder eine ZIP-Datei ins Fenster ziehen. Ein
+  Import ersetzt die geöffneten Dateien (vorher Rückfrage, wenn sie mehr als die Vorlage
+  enthalten) und wechselt bei Bedarf die Sprache. Ein gemeinsamer Ordner wie „Übung 1/“
+  oder „Abgabe/src/“ wird entfernt, Java-Paketordner und Python-Packages bleiben.
+  Übernommen werden nur `.java`- und `.py`-Dateien; `.txt` und andere Dateien sowie
+  Build-Ordner (`out`, `bin`, `target` …) erscheinen als Liste „nicht übernommen“,
+  versteckte Dateien und `__MACOSX` werden still ignoriert. Dateien, die nicht in UTF-8
+  gespeichert sind, werden als Windows-1252 gelesen (mit Hinweis). Pfade mit Umlauten
+  oder Leerzeichen, die nach dem Entfernen des gemeinsamen Ordners übrig bleiben, werden
+  mit Begründung abgelehnt.
+- Sicherer ZIP-Import: Das Archiv wird nur im Speicher gelesen; Einträge mit `..`,
+  absolutem Pfad oder Laufwerksbuchstaben lehnen das ganze Archiv ab, Verknüpfungen und
+  verschlüsselte Einträge werden übersprungen, Größe und Anzahl werden vor dem Entpacken
+  geprüft (ZIP höchstens 10 MB, höchstens 2000 Einträge, 50 Quelltextdateien und 1 MB
+  Quelltext). Beim Ordner-Import werden Verknüpfungen nie verfolgt.
+- Grundlage für Abgaben aus mehreren Dateien (Etappe 1 von Version 1.2.0): Der Prüf-Teil im Hintergrund übersetzt und startet
   jetzt auch Programme aus mehreren Dateien – Java mit mehreren Klassen und Packages in
   Ordnern (`import`, Start über den voll qualifizierten Klassennamen, bei mehreren
   `main`-Methoden mit wählbarer Startklasse), Python mit Modulen, Packages (mit und ohne
@@ -52,6 +73,9 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   Klasse mit einer main-Methode“ betrifft nur noch Testfälle mit Eingabe.
 - Der Variationstest wird für Testprogramm-Testfälle übersprungen („Bei Testprogrammen
   gibt es keinen Variationstest.“).
+- „Datei hochladen …“ heißt jetzt „Öffnen“ (Dateiauswahl im Hintergrundprozess wie beim
+  Aufgabenblatt). Eine einzelne Datei wird geprüft wie bisher (gleiche Dateinamen und
+  Befehle); der Variationstest wird bei mehreren Dateien mit Hinweis übersprungen.
 - KI-Benchmark: Aufgabenart `api_test` mit Referenzklassen (`reference_files`);
   `evaluate.py` führt die erzeugten Testprogramme im Runner-Image gegen die Referenz
   aus. `bankaccount` und `backwards` sind jetzt `api_test`; ältere Ergebnisdateien
