@@ -2,7 +2,8 @@
 //! a real llama-server and the real sandbox on the tasks in
 //! `scripts/ki-bench/tasks/*.json` and writes one JSON line per run to
 //! `target/ki-bench/<label>.jsonl`. `scripts/ki-bench/evaluate.py` checks
-//! the generated tests against the reference programs.
+//! the generated tests against the reference programs (test programs of
+//! class and method tasks against the reference classes in the runner image).
 //!
 //! `#[ignore]`d; needs what `ai_integration.rs` needs (llama-server, a GGUF
 //! model, Docker with the `:dev` runner images). Environment:
@@ -89,6 +90,8 @@ fn request_kind(req: &ChatRequest) -> &'static str {
         "structure"
     } else if prompts::is_step(&req.messages, prompts::INPUTS_RULES) {
         "inputs"
+    } else if prompts::is_step(&req.messages, prompts::TEST_PROGRAM_RULES) {
+        "programs"
     } else if req.prefill.is_some() && req.messages.len() > 2 {
         "repair"
     } else if req.prefill.is_some() {
@@ -319,6 +322,7 @@ async fn ki_bench() {
                     line["unsupported"] = serde_json::to_value(res.unsupported).unwrap();
                     line["ioAssumptionNote"] = json!(res.io_assumption_note);
                     line["variationSuggested"] = json!(res.variation_suggested);
+                    line["taskKind"] = serde_json::to_value(res.task_kind).unwrap();
                     line["reasons"] = json!(res.confidence.reasons);
                     line["testCount"] = json!(res.tests.len());
                     line["tests"] = json!(res
@@ -330,6 +334,7 @@ async fn ki_bench() {
                             "expected": t.expected,
                             "source": t.source,
                             "agreement": t.agreement,
+                            "program": t.program,
                         }))
                         .collect::<Vec<_>>());
                     line["compareMode"] = serde_json::to_value(res.compare_mode).unwrap();

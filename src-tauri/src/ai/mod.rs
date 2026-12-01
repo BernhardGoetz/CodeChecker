@@ -6,6 +6,7 @@
 //! download from huggingface.co (`models`).
 
 pub mod api_task;
+pub mod api_tests;
 pub mod eta;
 pub mod gguf;
 pub mod limits;

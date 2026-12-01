@@ -792,11 +792,199 @@ pub fn inputs_messages(task_text: &str, ctx: &InputsContext) -> Vec<ChatMessage>
     task_messages(task_text, &user)
 }
 
+// --- Class and method tasks: solutions and test programs (issue #59) -------
+
+/// Upper bound for test programs per test generation.
+pub const MAX_TEST_PROGRAMS: usize = 6;
+/// Test programs requested from the model per request.
+pub const TEST_PROGRAMS_REQUESTED: usize = 5;
+
+/// What the prompts of a class or method task know besides its text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApiContext<'a> {
+    /// The class the task is about (`super::api_task::api_class_name`).
+    pub class_name: Option<&'a str>,
+    /// Signatures and member names stated in the task
+    /// (`super::api_task::signature_hints`).
+    pub signatures: &'a [String],
+}
+
+/// Instructions of a solution of a class or method task (the solutions'
+/// counterpart of [`TEST_PROGRAM_RULES`]); followed by the language part.
+pub const API_SOLUTION_RULES: &str = "Solve the programming exercise above by implementing \
+exactly the classes and methods it asks for, with exactly the names, parameter types and \
+return types stated in the task. The code is not run as a program: test programs call the \
+methods directly. Do not write a main method, do not read input and print nothing unless the \
+task says so; methods return their results as the task describes. Return texts given in the \
+task exactly as written, in the format of the task's examples.";
+
+fn api_language_rules(language: &str, class_name: Option<&str>) -> String {
+    match language {
+        "java" => {
+            let class = class_name.unwrap_or(crate::runner::java::DEFAULT_CLASS);
+            format!(
+                "Write Java 21. Put the code into `public class {class}` (the file is \
+                 {class}.java); further classes the task asks for go into the same file without \
+                 `public`. No package declaration, only the standard library."
+            )
+        }
+        _ => "Write Python 3.12 using only the standard library. Define the classes and \
+              functions at module level with exactly the names from the task (keep names like \
+              `reverseString` as they are); a static method or a method of a program becomes a \
+              module-level function. No code at module level besides the definitions."
+            .to_string(),
+    }
+}
+
+/// Signatures and class name as context lines (after the rules).
+fn api_context_lines(user: &mut String, ctx: &ApiContext) {
+    if let Some(c) = ctx.class_name {
+        user.push_str(&format!("\n\nClass named by the task: {c}"));
+    }
+    if !ctx.signatures.is_empty() {
+        let sep = if ctx.class_name.is_some() {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        user.push_str(&format!(
+            "{sep}Signatures and names stated in the task: {}",
+            ctx.signatures
+                .iter()
+                .map(|s| format!("`{s}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+}
+
+/// Messages of a solution of a class or method task (same shared prefix as
+/// every step). The answer is one code block (see [`code_prefill`]).
+pub fn api_solution_messages(
+    task_text: &str,
+    language: &str,
+    ctx: &ApiContext,
+) -> Vec<ChatMessage> {
+    let mut user = format!(
+        "{API_SOLUTION_RULES} {} Answer with exactly one ```{} code block containing the whole \
+         code.{NO_COMMENTS_RULE}",
+        api_language_rules(language, ctx.class_name),
+        fence(language)
+    );
+    api_context_lines(&mut user, ctx);
+    task_messages(task_text, &user)
+}
+
+/// Instructions of the test program step: the model writes programs that
+/// call the methods, never expected outputs (they come from running the
+/// solutions).
+pub const TEST_PROGRAM_RULES: &str = "Write test programs for solutions of the programming \
+exercise above. The solutions implement the classes and methods the task asks for; each test \
+program calls them directly and prints what they return. Write 5 short, independent test \
+programs. Use fixed values only (no input, no randomness, no time or date). Call only the \
+constructors and methods the task names, with the parameter types the task states. Print the \
+result of every call on its own line, one print per line; for a method without a result, \
+print a getter afterwards. Together the test programs cover typical cases and every special \
+case the task mentions (e.g. invalid values, not enough money, an empty text). Never print \
+expected values, labels or explanations, only what the methods return. Never define the \
+task's classes or methods again.";
+
+fn test_program_language_rules(language: &str) -> &'static str {
+    match language {
+        "java" => {
+            "Java: each test program is a complete `public class CodePrueferTest` with \
+                   `public static void main(String[] args)`, without package declaration; the \
+                   solution's classes are in the same package (no import needed). Print with \
+                   `System.out.println`. Answer with one ```java code block per test program and \
+                   nothing else."
+        }
+        _ => {
+            "Python: each test program is a short script; the solution's classes and functions \
+              are already defined (do not import or define them). Print with `print`. Answer \
+              with one ```python code block per test program and nothing else."
+        }
+    }
+}
+
+/// Messages of the test program step (same shared prefix as every step).
+pub fn test_program_messages(
+    task_text: &str,
+    language: &str,
+    ctx: &ApiContext,
+) -> Vec<ChatMessage> {
+    let mut user = format!(
+        "{TEST_PROGRAM_RULES} {}",
+        test_program_language_rules(language)
+    );
+    api_context_lines(&mut user, ctx);
+    task_messages(task_text, &user)
+}
+
+/// Follow-up when too few test programs were usable (German meaning:
+/// „Schreibe 3 weitere, andere Testprogramme“).
+pub const MORE_PROGRAMS: &str = "Write 3 more test programs, different from the ones above, \
+following the same rules.";
+
+/// The test program conversation plus [`MORE_PROGRAMS`].
+pub fn more_programs_messages(
+    mut conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    language: &str,
+) -> Vec<ChatMessage> {
+    conversation.push(ChatMessage::assistant(previous_answer));
+    conversation.push(ChatMessage::user(format!(
+        "{MORE_PROGRAMS} {}",
+        test_program_language_rules(language)
+    )));
+    conversation
+}
+
+/// The test programs of a model answer: every complete code block of the
+/// language (an unclosed last block – answer cut off – is dropped), empty
+/// and repeated ones left out, at most [`MAX_TEST_PROGRAMS`].
+pub fn extract_blocks(answer: &str, language: &str) -> Vec<String> {
+    let tags: &[&str] = match language {
+        "java" => &["java"],
+        _ => &["python", "py", "python3"],
+    };
+    let mut out: Vec<String> = Vec::new();
+    for b in fenced_blocks(answer) {
+        let tagged = tags.contains(&b.info.to_ascii_lowercase().as_str());
+        let untagged_code = b.info.is_empty()
+            && match language {
+                "java" => b.body.contains(';'),
+                _ => b.body.contains("print("),
+            };
+        if !b.closed || !(tagged || untagged_code) {
+            continue;
+        }
+        let code = b.body.trim_matches('\n');
+        if code.trim().is_empty() {
+            continue;
+        }
+        let code = format!("{code}\n");
+        let key: String = code.split_whitespace().collect();
+        if out
+            .iter()
+            .any(|o| o.split_whitespace().collect::<String>() == key)
+        {
+            continue;
+        }
+        out.push(code);
+        if out.len() == MAX_TEST_PROGRAMS {
+            break;
+        }
+    }
+    out
+}
+
 // --- Code extraction --------------------------------------------------------
 
 struct Block<'a> {
     info: &'a str,
     body: String,
+    /// The closing fence was found (an answer cut off leaves it open).
+    closed: bool,
 }
 
 /// Fenced blocks (```info … ```); an unclosed last block (answer cut off)
@@ -811,6 +999,7 @@ fn fenced_blocks(text: &str) -> Vec<Block<'_>> {
                 Some((info, lines)) => blocks.push(Block {
                     info,
                     body: lines.join("\n"),
+                    closed: true,
                 }),
                 None => current = Some((rest.trim(), Vec::new())),
             }
@@ -822,6 +1011,7 @@ fn fenced_blocks(text: &str) -> Vec<Block<'_>> {
         blocks.push(Block {
             info,
             body: lines.join("\n"),
+            closed: false,
         });
     }
     blocks
@@ -976,6 +1166,35 @@ mod tests {
             ),
         ));
         steps.push(("inputs", inputs_messages(task, &InputsContext::default())));
+        // Class and method tasks (issue #59): solutions, their repairs and
+        // the test programs share the same prefix.
+        let signatures = ["deposit(double amount)".to_string()];
+        for lang in ["python", "java"] {
+            for ctx in [
+                ApiContext::default(),
+                ApiContext {
+                    class_name: Some("BankAccount"),
+                    signatures: &signatures,
+                },
+            ] {
+                let m = api_solution_messages(task, lang, &ctx);
+                steps.push((
+                    "api repair",
+                    repair_messages(m.clone(), "```\nx\n```", "err", lang),
+                ));
+                steps.push((
+                    "api truncated",
+                    truncated_repair_messages(m.clone(), "```\nx", lang),
+                ));
+                steps.push(("api solution", m));
+                let p = test_program_messages(task, lang, &ctx);
+                steps.push((
+                    "more programs",
+                    more_programs_messages(p.clone(), "```java\nx\n```", lang),
+                ));
+                steps.push(("test programs", p));
+            }
+        }
         for (name, m) in &steps {
             assert_eq!(m[0].role, Role::System, "{name}");
             assert_eq!(m[0].content, COMMON_SYSTEM, "{name}");
@@ -1017,9 +1236,93 @@ mod tests {
             NO_COMMENTS_RULE,
             STEPS_RULE,
             FIXED_VALUES_RULE,
+            API_SOLUTION_RULES,
+            TEST_PROGRAM_RULES,
+            MORE_PROGRAMS,
         ] {
             assert!(!COMMON_SYSTEM.contains(rule.trim()));
         }
+        // The new steps are recognisable (benchmark) and distinct.
+        let p = test_program_messages(task, "java", &ApiContext::default());
+        assert!(is_step(&p, TEST_PROGRAM_RULES));
+        assert!(!is_step(&p, API_SOLUTION_RULES));
+        let a = api_solution_messages(task, "java", &ApiContext::default());
+        assert!(is_step(&a, API_SOLUTION_RULES));
+        assert!(!is_step(&a, TEST_PROGRAM_RULES));
+        assert!(!is_step(&structure_messages(task), TEST_PROGRAM_RULES));
+    }
+
+    /// The text of #47's shared prefix stays byte-identical (all earlier
+    /// measurements depend on it).
+    #[test]
+    fn common_system_prompt_is_unchanged() {
+        assert_eq!(
+            COMMON_SYSTEM,
+            "You are an expert programmer and work on programming exercises whose programs read \
+             from standard input and write to standard output. The user message starts with the \
+             task text, followed by the instructions for the current step under \"### \
+             Instructions\". Follow these instructions exactly."
+        );
+        assert_eq!(
+            shared_prefix("T"),
+            "Task (verbatim from the exercise sheet):\n<<<\nT\n>>>\n\n### Instructions\n"
+        );
+    }
+
+    #[test]
+    fn api_prompts_name_class_and_signatures() {
+        let signatures = [
+            "public static String reverseString(String str)".to_string(),
+            "getBalance".to_string(),
+        ];
+        let ctx = ApiContext {
+            class_name: Some("Backwards"),
+            signatures: &signatures,
+        };
+        let m = api_solution_messages("T", "java", &ctx);
+        let user = &m[1].content;
+        assert!(user.contains("`public class Backwards` (the file is Backwards.java)"));
+        assert!(user.contains("Do not write a main method"));
+        assert!(user.contains(NO_COMMENTS_RULE));
+        assert!(
+            user.ends_with(
+                "Class named by the task: Backwards\nSignatures and names stated in the task: \
+             `public static String reverseString(String str)`, `getBalance`"
+            ),
+            "{user}"
+        );
+        let m = api_solution_messages("T", "python", &ApiContext::default());
+        assert!(m[1].content.contains("module-level function"));
+        assert!(!m[1].content.contains("Class named"));
+        let m = test_program_messages("T", "java", &ctx);
+        assert!(m[1].content.contains("`public class CodePrueferTest`"));
+        assert!(m[1].content.contains("Never print expected values"));
+        assert!(m[1].content.contains("`getBalance`"));
+        let m = test_program_messages("T", "python", &ApiContext::default());
+        assert!(m[1]
+            .content
+            .contains("already defined (do not import or define them)"));
+        let more = more_programs_messages(m.clone(), "```python\nprint(1)\n```", "python");
+        assert_eq!(more.len(), 4);
+        assert!(more[3].content.starts_with(MORE_PROGRAMS));
+    }
+
+    #[test]
+    fn test_program_blocks() {
+        let answer = "```java\npublic class CodePrueferTest { public static void main(String[] a) { System.out.println(1); } }\n```\n\
+                      Some text.\n```java\npublic class CodePrueferTest { public static void main(String[] a) { System.out.println(1); } }\n```\n\
+                      ```\nSystem.out.println(2);\n```\n```text\nIgnored;\n```\n```java\n\n```\n\
+                      ```java\nSystem.out.println(3);";
+        let blocks = extract_blocks(answer, "java");
+        // Repeated, empty, foreign and unclosed (cut off) blocks are left out.
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(blocks[0].ends_with("} }\n"));
+        assert_eq!(blocks[1], "System.out.println(2);\n");
+        let many: String = (0..10)
+            .map(|i| format!("```python\nprint({i})\n```\n"))
+            .collect();
+        assert_eq!(extract_blocks(&many, "python").len(), MAX_TEST_PROGRAMS);
+        assert!(extract_blocks("no code", "python").is_empty());
     }
 
     #[test]
