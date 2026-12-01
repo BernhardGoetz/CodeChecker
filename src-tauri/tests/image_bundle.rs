@@ -106,6 +106,7 @@ async fn load_via_app(archived_as: &str) {
                 input: "x\n".into(),
                 expected: "x\n".into(),
                 origin: None,
+                program: None,
             }],
             trim_whitespace: true,
             compare_mode: None,

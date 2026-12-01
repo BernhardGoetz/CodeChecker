@@ -1,5 +1,6 @@
 //! Runs a submission against its test cases inside a sandbox container.
 
+pub mod api_hints;
 pub mod cleanup;
 pub mod compare;
 pub mod docker;
@@ -11,6 +12,7 @@ pub mod prompt_tolerance;
 pub mod python;
 pub mod sources;
 pub mod template;
+pub mod test_program;
 
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +91,10 @@ pub struct TestCase {
     /// Where the test comes from; `None` = written by hand (strict).
     #[serde(default)]
     pub origin: Option<TestOrigin>,
+    /// Test program (see [`test_program`]): run instead of feeding `input`
+    /// to the submission's start; `expected` is the program's output.
+    #[serde(default)]
+    pub program: Option<String>,
 }
 
 /// Origin of a test case (`"ai"` in JSON).
@@ -179,6 +185,9 @@ pub enum TestStatus {
     /// Passed, but the variation check showed that the program is only
     /// right for the given values (set by the frontend, `check_variations`).
     WrongLogic,
+    /// The test program does not fit the submission (missing class or
+    /// method, other signature; see [`api_hints`]) or is itself broken.
+    ApiMismatch,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -222,6 +231,9 @@ pub struct TestResult {
     pub only_trailing_whitespace_differs: bool,
     /// Passed only because these input prompts were ignored (AI tests only).
     pub prompts_ignored: Vec<String>,
+    /// The test program of the test (see [`TestCase::program`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
 }
 
 /// German message when [`RunRequest::forbid_trailing_newline`] rejects an output.
@@ -334,9 +346,13 @@ fn validate_request(
     let lang = language(&req.language)?;
     check_limits(
         &req.code,
-        req.tests
-            .iter()
-            .flat_map(|t| [t.input.as_str(), t.expected.as_str()]),
+        req.tests.iter().flat_map(|t| {
+            [
+                t.input.as_str(),
+                t.expected.as_str(),
+                t.program.as_deref().unwrap_or(""),
+            ]
+        }),
         req.tests.len(),
     )?;
     req.mode().validate().map_err(RunnerError::Other)?;
@@ -362,12 +378,14 @@ pub async fn run_submission_with(
         .iter()
         .filter(|t| t.status == TestStatus::Passed)
         .count();
+    // Test programs need no start: the hint only matters for stdin tests.
+    let needs_start = req.tests.is_empty() || req.tests.iter().any(|t| t.program.is_none());
     Ok(RunReport {
         language: lang.id.to_string(),
         image,
         compile,
         compile_ok,
-        hint: if compile_ok { None } else { plan.hint.clone() },
+        hint: plan.hint.clone().filter(|_| !compile_ok || needs_start),
         total: req.tests.len(),
         passed,
         tests,
@@ -446,6 +464,32 @@ pub struct SandboxSession {
     lang: &'static languages::LanguageConfig,
     /// Run command of the last compiled program.
     run_cmd: std::sync::Mutex<Vec<String>>,
+    /// What test programs need to know about the last compiled program.
+    programs: std::sync::Mutex<test_program::Context>,
+}
+
+/// Result of [`SandboxSession::compile_detailed`].
+#[derive(Debug, Clone)]
+pub struct Compiled {
+    pub output: Option<StepOutput>,
+    /// The compiler accepted the code.
+    pub compiled: bool,
+    /// Compiled and has a start (main class / start file): stdin runs work.
+    pub startable: bool,
+}
+
+/// A test program run against the compiled program of a session.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramOutcome {
+    /// The test program compiled together with the program (Python: no
+    /// syntax error) and could be started.
+    pub compiled: bool,
+    /// Compiler output of the test program (also the German reason when
+    /// it could not be planned).
+    pub compile: Option<StepOutput>,
+    /// Output of the run (`None` if it did not compile).
+    pub output: Option<StepOutput>,
 }
 
 impl SandboxSession {
@@ -461,6 +505,7 @@ impl SandboxSession {
             // As before 1.2.0: without a compiled program the default name
             // is started (and fails like any missing program).
             run_cmd: std::sync::Mutex::new(default_run_cmd(lang)),
+            programs: std::sync::Mutex::new(test_program::Context::default()),
         })
     }
 
@@ -484,12 +529,66 @@ impl SandboxSession {
         entry: Option<&str>,
         on_progress: &mut impl FnMut(Progress),
     ) -> Result<(Option<StepOutput>, bool), RunnerError> {
+        let c = self
+            .compile_detailed(code, files, entry, on_progress)
+            .await?;
+        Ok((c.output, c.startable))
+    }
+
+    /// Like [`SandboxSession::compile_files`], but tells apart "compiled"
+    /// and "can be started": test programs (see [`run_programs`]) only need
+    /// the former (e.g. a class without `main`).
+    ///
+    /// [`run_programs`]: SandboxSession::run_programs
+    pub async fn compile_detailed(
+        &self,
+        code: &str,
+        files: &[SourceFile],
+        entry: Option<&str>,
+        on_progress: &mut impl FnMut(Progress),
+    ) -> Result<Compiled, RunnerError> {
         check_limits(code, [], 0)?;
         let files = sources::normalize(self.lang, code, files)?;
         let plan = project::plan(self.lang, &files, entry)?;
-        let (output, ok) = compile_in_sandbox(&self.sandbox, self.lang, &plan, on_progress).await?;
+        let (output, compiled) =
+            compile_in_sandbox(&self.sandbox, self.lang, &plan, on_progress).await?;
+        *self.programs.lock().unwrap_or_else(|e| e.into_inner()) =
+            test_program::context(self.lang, &plan);
+        let startable = compiled && plan.hint.is_none();
         *self.run_cmd.lock().unwrap_or_else(|e| e.into_inner()) = plan.run;
-        Ok((output, ok))
+        Ok(Compiled {
+            output,
+            compiled,
+            startable,
+        })
+    }
+
+    /// Compiles and runs every test program against the compiled program
+    /// (each in a fresh process, see [`test_program`]).
+    pub async fn run_programs(
+        &self,
+        programs: &[String],
+        on_progress: &mut impl FnMut(Progress),
+    ) -> Result<Vec<ProgramOutcome>, RunnerError> {
+        check_limits("", programs.iter().map(String::as_str), programs.len())?;
+        let ctx = self
+            .programs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut out = Vec::with_capacity(programs.len());
+        for (index, program) in programs.iter().enumerate() {
+            on_progress(Progress::Phase {
+                message: format!("Testprogramm {} von {} …", index + 1, programs.len()),
+            });
+            let r = run_test_program(&self.sandbox, self.lang, &ctx, index, program).await?;
+            out.push(ProgramOutcome {
+                compiled: r.compiled,
+                compile: r.compile,
+                output: r.output.map(StepOutput::from),
+            });
+        }
+        Ok(out)
     }
 
     /// Runs the compiled program once per input.
@@ -536,8 +635,8 @@ fn default_run_cmd(lang: &languages::LanguageConfig) -> Vec<String> {
 /// Empties the work folder (no class files or modules of an earlier
 /// program may survive), writes the source files of `plan` and compiles
 /// them (if the language has a compile step). Returns the compiler output
-/// and whether the program can run (compiled and has a start, see
-/// [`BuildPlan::hint`]).
+/// and whether the compiler accepted the code; whether it can also be
+/// started is up to the caller ([`BuildPlan::hint`]).
 async fn compile_in_sandbox(
     sandbox: &Sandbox,
     lang: &languages::LanguageConfig,
@@ -553,7 +652,7 @@ async fn compile_in_sandbox(
     sandbox.write_files(&files).await?;
 
     let Some(cmd) = &plan.compile else {
-        return Ok((None, plan.hint.is_none()));
+        return Ok((None, true));
     };
     on_progress(Progress::Phase {
         message: "Kompiliere …".into(),
@@ -562,10 +661,84 @@ async fn compile_in_sandbox(
     let out = sandbox
         .exec_with_stdin_file(&cmd, None, lang.compile_timeout)
         .await?;
-    // Without an entry point there is nothing to start, even if javac
-    // accepted the code (the hint explains why).
-    let ok = !out.timed_out && out.exit_code == Some(0) && plan.hint.is_none();
+    let ok = !out.timed_out && out.exit_code == Some(0);
     Ok((Some(StepOutput::from(out)), ok))
+}
+
+/// Result of [`run_test_program`].
+struct ProgramRun {
+    compiled: bool,
+    /// Compiler output, or the German reason why the program could not be
+    /// planned (as stderr).
+    compile: Option<StepOutput>,
+    output: Option<docker::ExecOutput>,
+    /// Path of the program in the container (for [`api_hints::python`]).
+    program_path: String,
+}
+
+/// A step output carrying only a German message (as stderr).
+fn message_output(message: String) -> StepOutput {
+    StepOutput {
+        stdout: String::new(),
+        stderr: message,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        exit_code: None,
+        timed_out: false,
+        duration_ms: 0,
+    }
+}
+
+/// Writes, compiles and runs test program `index` against the compiled
+/// submission (stdin empty).
+async fn run_test_program(
+    sandbox: &Sandbox,
+    lang: &languages::LanguageConfig,
+    ctx: &test_program::Context,
+    index: usize,
+    program: &str,
+) -> Result<ProgramRun, RunnerError> {
+    let prepared = match test_program::prepare(lang, ctx, index, program) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(ProgramRun {
+                compiled: false,
+                compile: Some(message_output(e)),
+                output: None,
+                program_path: String::new(),
+            })
+        }
+    };
+    let files: Vec<(String, &[u8])> = prepared
+        .files
+        .iter()
+        .map(|(p, c)| (p.clone(), c.as_bytes()))
+        .collect();
+    sandbox.write_files(&files).await?;
+    let cmd: Vec<&str> = prepared.compile.iter().map(String::as_str).collect();
+    let compiled = sandbox
+        .exec_with_stdin_file(&cmd, None, lang.compile_timeout)
+        .await?;
+    let ok = !compiled.timed_out && compiled.exit_code == Some(0);
+    let compile = Some(StepOutput::from(compiled));
+    if !ok {
+        return Ok(ProgramRun {
+            compiled: false,
+            compile,
+            output: None,
+            program_path: prepared.program_path,
+        });
+    }
+    let cmd: Vec<&str> = prepared.run.iter().map(String::as_str).collect();
+    let output = sandbox
+        .exec_with_stdin_file(&cmd, None, lang.run_timeout)
+        .await?;
+    Ok(ProgramRun {
+        compiled: true,
+        compile,
+        output: Some(output),
+        program_path: prepared.program_path,
+    })
 }
 
 /// Runs the compiled program (`run_cmd` from the plan) once with `input`
@@ -594,12 +767,16 @@ async fn run_in_sandbox(
     req: &RunRequest,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<SandboxResult, RunnerError> {
-    let (compile, compile_ok) = compile_in_sandbox(sandbox, lang, plan, on_progress).await?;
-    if !compile_ok {
+    let (compile, compiled) = compile_in_sandbox(sandbox, lang, plan, on_progress).await?;
+    let startable = compiled && plan.hint.is_none();
+    let has_programs = req.tests.iter().any(|t| t.program.is_some());
+    // Test programs only need compiled code (e.g. a class without main).
+    if !startable && !(compiled && has_programs) {
         return Ok((compile, false, Vec::new()));
     }
 
     let mode = req.mode();
+    let programs = test_program::context(lang, plan);
     let mut results = Vec::with_capacity(req.tests.len());
     for (index, test) in req.tests.iter().enumerate() {
         on_progress(Progress::Phase {
@@ -610,6 +787,31 @@ async fn run_in_sandbox(
         } else {
             test.name.clone()
         };
+        if let Some(program) = &test.program {
+            let result = match run_test_program(sandbox, lang, &programs, index, program).await {
+                Ok(run) => evaluate_program(
+                    index,
+                    name,
+                    run,
+                    &test.expected,
+                    &mode,
+                    req.forbid_trailing_newline,
+                    lang,
+                ),
+                Err(e) => error_result(index, name, e.to_string()),
+            };
+            results.push(TestResult {
+                program: Some(program.clone()),
+                ..result
+            });
+            continue;
+        }
+        if !startable {
+            // Compiled for the test programs, but nothing to start.
+            let hint = plan.hint.clone().unwrap_or_default();
+            results.push(error_result(index, name, format!("Nicht startbar: {hint}")));
+            continue;
+        }
         let mut result = match run_input(sandbox, lang, &plan.run, &test.input).await {
             Ok(out) => evaluate(
                 index,
@@ -620,16 +822,7 @@ async fn run_in_sandbox(
                 req.forbid_trailing_newline,
                 lang,
             ),
-            Err(e) => TestResult {
-                index,
-                name,
-                status: TestStatus::Error,
-                output: None,
-                diff: Vec::new(),
-                message: Some(e.to_string()),
-                only_trailing_whitespace_differs: false,
-                prompts_ignored: Vec::new(),
-            },
+            Err(e) => error_result(index, name, e.to_string()),
         };
         let cleaned = if test.origin == Some(TestOrigin::Ai) {
             tolerate_prompts(
@@ -646,6 +839,93 @@ async fn run_in_sandbox(
         results.push(result);
     }
     Ok((compile, true, results))
+}
+
+/// A test that could not run (sandbox failure, nothing to start).
+fn error_result(index: usize, name: String, message: String) -> TestResult {
+    TestResult {
+        index,
+        name,
+        status: TestStatus::Error,
+        output: None,
+        diff: Vec::new(),
+        message: Some(message),
+        only_trailing_whitespace_differs: false,
+        prompts_ignored: Vec::new(),
+        program: None,
+    }
+}
+
+/// German message when a test program does not compile with the code and
+/// no specific reason was recognised.
+pub const PROGRAM_COMPILE_FAILED: &str = "Das Testprogramm ließ sich zusammen mit dem Code nicht \
+übersetzen (Meldung unten). Fehlt eine Klasse oder Methode, oder hat sie eine andere Signatur als \
+in der Aufgabe?";
+
+/// Classifies a test program run (pure): not compiled →
+/// [`TestStatus::ApiMismatch`] with a German reason ([`api_hints`]); a
+/// Python error raised in the test program itself (missing method, other
+/// signature) as well; else like [`evaluate`].
+fn evaluate_program(
+    index: usize,
+    name: String,
+    run: ProgramRun,
+    expected: &str,
+    mode: &CompareMode,
+    forbid_trailing_newline: bool,
+    lang: &languages::LanguageConfig,
+) -> TestResult {
+    let Some(out) = run.output.filter(|_| run.compiled) else {
+        let compile = run.compile;
+        let planned = compile
+            .as_ref()
+            .is_some_and(|c| c.exit_code.is_some() || c.timed_out);
+        let stderr = compile.as_ref().map_or("", |c| c.stderr.as_str());
+        let message = if !planned {
+            // Not planned at all: the German reason is the stderr.
+            stderr.to_string()
+        } else if compile.as_ref().is_some_and(|c| c.timed_out) {
+            "Zeitlimit beim Übersetzen des Testprogramms überschritten.".to_string()
+        } else {
+            let hints = match lang.id {
+                "java" => api_hints::java(stderr),
+                _ => Vec::new(),
+            };
+            if hints.is_empty() {
+                PROGRAM_COMPILE_FAILED.to_string()
+            } else {
+                format!("Testprogramm passt nicht zum Code: {}", hints.join(" "))
+            }
+        };
+        return TestResult {
+            index,
+            name,
+            status: TestStatus::ApiMismatch,
+            output: compile.filter(|_| planned),
+            diff: Vec::new(),
+            message: Some(message),
+            only_trailing_whitespace_differs: false,
+            prompts_ignored: Vec::new(),
+            program: None,
+        };
+    };
+    let mut result = evaluate(
+        index,
+        name,
+        out,
+        expected,
+        mode,
+        forbid_trailing_newline,
+        lang,
+    );
+    if result.status == TestStatus::RuntimeError && lang.id == "python" {
+        let stderr = result.output.as_ref().map_or("", |o| o.stderr.as_str());
+        if let Some(hint) = api_hints::python(stderr, &run.program_path) {
+            result.status = TestStatus::ApiMismatch;
+            result.message = Some(format!("Testprogramm passt nicht zum Code: {hint}"));
+        }
+    }
+    result
 }
 
 /// German message for a test that passed only thanks to the prompt
@@ -794,6 +1074,7 @@ pub fn evaluate(
         message,
         only_trailing_whitespace_differs,
         prompts_ignored: Vec::new(),
+        program: None,
     }
 }
 
@@ -918,6 +1199,7 @@ mod tests {
                     input: String::new(),
                     expected: "1".into(),
                     origin: None,
+                    program: None,
                 })
                 .collect(),
             trim_whitespace: true,
@@ -1430,5 +1712,163 @@ mod tests {
         )
         .unwrap();
         assert_eq!(req.tests[0].origin, Some(TestOrigin::Ai));
+    }
+
+    #[test]
+    fn test_program_json_and_limits() {
+        let req: RunRequest = serde_json::from_str(
+            r#"{"language":"java","code":"","tests":[{"input":"","expected":"1","program":"System.out.println(1);"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            req.tests[0].program.as_deref(),
+            Some("System.out.println(1);")
+        );
+        assert!(req.tests[0].program.is_some());
+        let v = serde_json::to_value(TestStatus::ApiMismatch).unwrap();
+        assert_eq!(v, "apiMismatch");
+        // A too large program is rejected before any engine access.
+        let mut req = req;
+        req.code = "class A {}".into();
+        req.tests[0].program = Some("x".repeat(MAX_INPUT_BYTES + 1));
+        let msg = block_on(run_submission(req, |_| {}))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("zu groß"), "{msg}");
+    }
+
+    fn java() -> &'static languages::LanguageConfig {
+        languages::get("java").unwrap()
+    }
+
+    fn compile_out(stderr: &str, exit: Option<i64>) -> StepOutput {
+        StepOutput {
+            stdout: String::new(),
+            stderr: stderr.into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit_code: exit,
+            timed_out: false,
+            duration_ms: 1,
+        }
+    }
+
+    #[test]
+    fn test_program_results() {
+        let mode = CompareMode::lines(true);
+        let run = |compiled: bool, compile: StepOutput, output: Option<ExecOutput>, path: &str| {
+            ProgramRun {
+                compiled,
+                compile: Some(compile),
+                output,
+                program_path: path.into(),
+            }
+        };
+        // Passed.
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(
+                true,
+                compile_out("", Some(0)),
+                Some(out("inU\n", Some(0), false)),
+                "",
+            ),
+            "inU",
+            &mode,
+            false,
+            java(),
+        );
+        assert_eq!(r.status, TestStatus::Passed);
+        // javac error with a known reason.
+        let stderr = "/work/.code-pruefer/t1/CodePrueferTest.java:3: error: cannot find symbol\n  \
+                      symbol:   method deposit(int)\n  location: variable a of type BankAccount\n1 error\n";
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(false, compile_out(stderr, Some(1)), None, ""),
+            "x",
+            &mode,
+            false,
+            java(),
+        );
+        assert_eq!(r.status, TestStatus::ApiMismatch);
+        assert_eq!(
+            r.message.as_deref(),
+            Some("Testprogramm passt nicht zum Code: Methode deposit(int) fehlt in BankAccount oder hat eine andere Signatur.")
+        );
+        assert_eq!(r.output.unwrap().stderr, stderr);
+        // javac error without a known reason.
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(
+                false,
+                compile_out("t.java:1: error: ';' expected", Some(1)),
+                None,
+                "",
+            ),
+            "x",
+            &mode,
+            false,
+            java(),
+        );
+        assert_eq!(r.message.as_deref(), Some(PROGRAM_COMPILE_FAILED));
+        // Not planned (German reason, no compiler output).
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(
+                false,
+                compile_out("Das Testprogramm ist leer.", None),
+                None,
+                "",
+            ),
+            "x",
+            &mode,
+            false,
+            java(),
+        );
+        assert_eq!(r.status, TestStatus::ApiMismatch);
+        assert_eq!(r.message.as_deref(), Some("Das Testprogramm ist leer."));
+        assert!(r.output.is_none());
+        // Python: error in the test program → mismatch, in the code → runtime error.
+        let path = "/work/.code-pruefer/t1.py";
+        let tb = |file: &str| {
+            let mut o = out("", Some(1), false);
+            o.stderr = format!(
+                "Traceback (most recent call last):\n  File \"{file}\", line 2, in <module>\n    x\nAttributeError: 'BankAccount' object has no attribute 'deposit'\n"
+            );
+            o
+        };
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(true, compile_out("", Some(0)), Some(tb(path)), path),
+            "x",
+            &mode,
+            false,
+            py(),
+        );
+        assert_eq!(r.status, TestStatus::ApiMismatch);
+        assert!(r
+            .message
+            .unwrap()
+            .contains("„deposit“ fehlt in BankAccount"));
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(
+                true,
+                compile_out("", Some(0)),
+                Some(tb("/work/main.py")),
+                path,
+            ),
+            "x",
+            &mode,
+            false,
+            py(),
+        );
+        assert_eq!(r.status, TestStatus::RuntimeError);
     }
 }

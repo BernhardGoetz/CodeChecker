@@ -38,6 +38,7 @@ fn tc(input: &str, expected: &str) -> TestCase {
         input: input.into(),
         expected: expected.into(),
         origin: None,
+        program: None,
     }
 }
 
@@ -796,6 +797,382 @@ async fn stale_files_are_removed_between_compiles() {
         assert!(ok);
         let out = session.run(&[String::new()], &mut |_| {}).await.unwrap();
         assert_eq!(out[0].stdout, "weg\n");
+    }
+    .await;
+    session.close().await;
+    result
+}
+
+// --- Test programs (issue #59) ---------------------------------------------
+
+fn tp(program: &str, expected: &str) -> TestCase {
+    TestCase {
+        program: Some(program.into()),
+        ..tc("", expected)
+    }
+}
+
+/// Aufgabe 6.2 BankAccount as a student would write it, with an own main
+/// that reads stdin (it must not disturb the test programs).
+const BANK_ACCOUNT: &str = r#"import java.util.Scanner;
+
+public class BankAccount {
+    private String ownerName;
+    private double balance = 0.0;
+
+    public BankAccount(String ownerName) { this.ownerName = ownerName; }
+    public BankAccount() { this("Unknown"); }
+
+    public String getOwnerName() { return ownerName; }
+    public void setOwnerName(String ownerName) { this.ownerName = ownerName; }
+    public double getBalance() { return balance; }
+
+    public String deposit(double amount) {
+        if (amount <= 0) return "The amount must be greater than zero.";
+        balance += amount;
+        return "Your current balance is €" + balance;
+    }
+
+    public String withdraw(double amount) {
+        if (amount > balance) return "You have insufficient funds.";
+        balance -= amount;
+        return "Your current balance is €" + balance;
+    }
+
+    public static void main(String[] args) {
+        Scanner sc = new Scanner(System.in);
+        System.out.println(new BankAccount(sc.nextLine()).deposit(sc.nextDouble()));
+    }
+}
+"#;
+
+const BANK_TEST: &str = r#"public class CodePrueferTest {
+    public static void main(String[] args) {
+        BankAccount a = new BankAccount("Max");
+        System.out.println(a.deposit(100));
+        System.out.println(a.withdraw(500));
+        System.out.println(a.deposit(-5));
+        System.out.println(new BankAccount().getOwnerName());
+    }
+}
+"#;
+
+const BANK_EXPECTED: &str = "Your current balance is €100.0\nYou have insufficient funds.\n\
+                             The amount must be greater than zero.\nUnknown\n";
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn java_test_program_with_student_main() {
+    let statements = "BankAccount a = new BankAccount();\nSystem.out.println(a.withdraw(1));\n";
+    let r = run(
+        "java",
+        BANK_ACCOUNT,
+        vec![
+            tp(BANK_TEST, BANK_EXPECTED),
+            // Statements only: wrapped into CodePrueferTest.main.
+            tp(statements, "You have insufficient funds.\n"),
+            tp(statements, "falsch\n"),
+            // A stdin test next to the test programs still uses the main.
+            tc("Eva\n7\n", "Your current balance is €7.0\n"),
+        ],
+    )
+    .await;
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert_eq!(
+        statuses(&r),
+        vec![
+            TestStatus::Passed,
+            TestStatus::Passed,
+            TestStatus::Failed,
+            TestStatus::Passed
+        ],
+        "{:#?}",
+        r.tests
+    );
+    assert_eq!(r.tests[0].program.as_deref(), Some(BANK_TEST));
+    assert!(r.tests[3].program.is_none());
+}
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn java_test_program_class_without_main_and_mismatch() {
+    // Only the class (Aufgabe 6.2 asks for no main).
+    let code = BANK_ACCOUNT
+        .split("    public static void main")
+        .next()
+        .unwrap()
+        .to_string()
+        + "}\n";
+    let renamed = code.replace("deposit(", "einzahlen(");
+    let r = run(
+        "java",
+        &renamed,
+        vec![
+            tp(BANK_TEST, BANK_EXPECTED),
+            tp(
+                "System.out.println(new BankAccount(\"Max\", 5).getBalance());",
+                "5.0\n",
+            ),
+            tp("System.out.println(Konto.x());", "1\n"),
+            tc("", "x\n"),
+        ],
+    )
+    .await;
+    // Compiled; the stdin test cannot start (no main), the hint says why.
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert!(
+        r.hint.as_deref().unwrap_or("").contains("main"),
+        "{:?}",
+        r.hint
+    );
+    assert_eq!(
+        statuses(&r),
+        vec![
+            TestStatus::ApiMismatch,
+            TestStatus::ApiMismatch,
+            TestStatus::ApiMismatch,
+            TestStatus::Error
+        ],
+        "{:#?}",
+        r.tests
+    );
+    let msg = |i: usize| r.tests[i].message.clone().unwrap_or_default();
+    assert!(
+        msg(0).contains("Methode deposit(int) fehlt in BankAccount"),
+        "{}",
+        msg(0)
+    );
+    assert!(
+        msg(1).contains("Konstruktor BankAccount(String, int) fehlt in BankAccount"),
+        "{}",
+        msg(1)
+    );
+    assert!(msg(2).contains("Konto nicht gefunden"), "{}", msg(2));
+    assert!(msg(3).starts_with("Nicht startbar"), "{}", msg(3));
+
+    // Only test programs: no hint about the missing main.
+    let r = run("java", &code, vec![tp(BANK_TEST, BANK_EXPECTED)]).await;
+    assert!(r.compile_ok);
+    assert_eq!(r.hint, None);
+    assert_eq!(statuses(&r), vec![TestStatus::Passed], "{:#?}", r.tests);
+
+    // A compile error of the submission stays a compile error.
+    let r = run(
+        "java",
+        "public class BankAccount {",
+        vec![tp(BANK_TEST, "")],
+    )
+    .await;
+    assert!(!r.compile_ok);
+    assert!(r.tests.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn java_test_program_with_packages() {
+    let konto = "package bank;\n\npublic class BankAccount {\n    private double balance;\n    \
+                 public String deposit(double amount) {\n        balance += amount;\n        \
+                 return \"Your current balance is €\" + balance;\n    }\n}\n";
+    let util =
+        "package app.util;\n\npublic class Format {\n    public static String fett(String s) \
+                { return \"*\" + s + \"*\"; }\n}\n";
+    let main = "package app;\n\nimport bank.BankAccount;\nimport java.util.Scanner;\n\n\
+                public class Main {\n    public static void main(String[] args) {\n        \
+                Scanner sc = new Scanner(System.in);\n        \
+                System.out.println(new BankAccount().deposit(sc.nextDouble()));\n    }\n}\n";
+    let files = vec![
+        sf("bank/BankAccount.java", konto),
+        sf("app/util/Format.java", util),
+        sf("app/Main.java", main),
+    ];
+    let program = "import java.util.List;\n\nBankAccount a = new BankAccount();\n\
+                   System.out.println(a.deposit(2.5));\nSystem.out.println(Format.fett(\"x\") + List.of(1));\n";
+    let r = run_files(
+        "java",
+        files.clone(),
+        None,
+        vec![
+            tp(program, "Your current balance is €2.5\n*x*[1]\n"),
+            tc("3\n", "Your current balance is €3.0\n"),
+        ],
+    )
+    .await;
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert_eq!(
+        statuses(&r),
+        vec![TestStatus::Passed, TestStatus::Passed],
+        "{:#?}",
+        r.tests
+    );
+
+    // The same class name in two packages: ambiguous for `import p.*`.
+    let mut files = files;
+    files.push(sf(
+        "app/BankAccount.java",
+        "package app;\npublic class BankAccount { }\n",
+    ));
+    let r = run_files(
+        "java",
+        files,
+        None,
+        vec![tp("System.out.println(new BankAccount());", "")],
+    )
+    .await;
+    assert_eq!(
+        statuses(&r),
+        vec![TestStatus::ApiMismatch],
+        "{:#?}",
+        r.tests
+    );
+    let msg = r.tests[0].message.clone().unwrap_or_default();
+    assert!(msg.contains("mehreren Paketen"), "{msg}");
+}
+
+const PY_BANK: &str = r#"class BankAccount:
+    def __init__(self, owner_name="Unknown"):
+        self.owner_name = owner_name
+        self.balance = 0.0
+
+    def deposit(self, amount):
+        if amount <= 0:
+            return "The amount must be greater than zero."
+        self.balance += amount
+        return f"Your current balance is €{self.balance}"
+
+
+name = input("Name: ")
+print("Demo", BankAccount(name).deposit(1))
+"#;
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn python_test_program_with_input_on_import() {
+    // The module reads input on import: EOFError while loading, the class
+    // stays defined; its demo output is not part of the test output.
+    let r = run(
+        "python",
+        PY_BANK,
+        vec![
+            tp(
+                "a = BankAccount(\"Max\")\nprint(a.deposit(100))\nprint(a.deposit(-5))\n",
+                "Your current balance is €100.0\nThe amount must be greater than zero.\n",
+            ),
+            // Importing the submission under any name works.
+            tp(
+                "from bankaccount import BankAccount\nprint(BankAccount().owner_name)\n",
+                "Unknown\n",
+            ),
+            tp("print(BankAccount().withdraw(5))\n", ""),
+            tp("print(BankAccount(1, 2, 3))\n", ""),
+            tp("print(Konto())\n", ""),
+            tp("def f(:\n", ""),
+            // A stdin test still runs the module as program.
+            tc("Eva\n", "Name: Demo Your current balance is €1.0\n"),
+        ],
+    )
+    .await;
+    assert!(r.compile_ok, "{:?}", r.compile);
+    assert_eq!(
+        statuses(&r),
+        vec![
+            TestStatus::Passed,
+            TestStatus::Passed,
+            TestStatus::ApiMismatch,
+            TestStatus::ApiMismatch,
+            TestStatus::ApiMismatch,
+            TestStatus::ApiMismatch,
+            TestStatus::Passed,
+        ],
+        "{:#?}",
+        r.tests
+    );
+    let msg = |i: usize| r.tests[i].message.clone().unwrap_or_default();
+    assert!(
+        msg(2).contains("„withdraw“ fehlt in BankAccount"),
+        "{}",
+        msg(2)
+    );
+    assert!(msg(3).contains("andere Parameter"), "{}", msg(3));
+    assert!(msg(4).contains("„Konto“ nicht gefunden"), "{}", msg(4));
+    // The loader names the aborted import on stderr.
+    let stderr = &r.tests[0].output.as_ref().unwrap().stderr;
+    assert!(stderr.contains("EOFError"), "{stderr}");
+}
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn python_test_program_respects_main_guard() {
+    let files = vec![
+        sf(
+            "main.py",
+            "from geometrie.punkt import Punkt\n\n\ndef abstand(a, b):\n    \
+             return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5\n\n\n\
+             if __name__ == \"__main__\":\n    print(\"Demo\")\n    print(abstand(Punkt(0, 0), Punkt(int(input()), 4)))\n",
+        ),
+        sf("geometrie/__init__.py", ""),
+        sf(
+            "geometrie/punkt.py",
+            "class Punkt:\n    def __init__(self, x, y):\n        self.x = x\n        self.y = y\n\n\n\
+             if __name__ == \"__main__\":\n    print(\"Punkt-Demo\")\n",
+        ),
+    ];
+    let r = run_files(
+        "python",
+        files,
+        None,
+        vec![
+            tp(
+                "print(abstand(Punkt(0, 0), Punkt(3, 4)))\nimport geometrie.punkt as gp\nprint(gp.Punkt(1, 2).y)\n",
+                "5.0\n2\n",
+            ),
+            tc("3\n", "Demo\n5.0\n"),
+        ],
+    )
+    .await;
+    assert!(r.compile_ok, "{:?} {:?}", r.hint, r.compile);
+    assert_eq!(
+        statuses(&r),
+        vec![TestStatus::Passed, TestStatus::Passed],
+        "{:#?}",
+        r.tests
+    );
+    let stderr = &r.tests[0].output.as_ref().unwrap().stderr;
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[tokio::test]
+#[ignore = "benötigt Docker und die Runner-Images"]
+async fn session_runs_test_programs_for_the_ai() {
+    setup();
+    let lang = runner::language("java").unwrap();
+    let client = docker::connect().await.expect("engine");
+    let image = runner::prepare(&client, lang, &mut |_| {})
+        .await
+        .expect("image");
+    let session = runner::SandboxSession::open(&client, lang, &image)
+        .await
+        .expect("session");
+    let result = async {
+        let class = "public class Backwards {\n    public static String reverseString(String str) {\n        \
+                     return new StringBuilder(str).reverse().toString();\n    }\n}\n";
+        let c = session
+            .compile_detailed(class, &[], None, &mut |_| {})
+            .await
+            .unwrap();
+        assert!(c.compiled && !c.startable, "{c:?}");
+        let programs = vec![
+            "System.out.println(Backwards.reverseString(\"Uni\"));".to_string(),
+            "System.out.println(Backwards.umkehren(\"Uni\"));".to_string(),
+            "throw new RuntimeException(\"x\");".to_string(),
+        ];
+        let out = session.run_programs(&programs, &mut |_| {}).await.unwrap();
+        assert!(out[0].compiled);
+        assert_eq!(out[0].output.as_ref().unwrap().stdout, "inU\n");
+        assert!(!out[1].compiled);
+        assert!(out[1].output.is_none());
+        assert!(out[1].compile.as_ref().unwrap().stderr.contains("cannot find symbol"));
+        assert!(out[2].compiled);
+        assert_eq!(out[2].output.as_ref().unwrap().exit_code, Some(1));
     }
     .await;
     session.close().await;

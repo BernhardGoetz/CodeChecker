@@ -93,6 +93,9 @@ pub struct VariationRequest {
 
 /// Note when the submission has several files (not supported in 1.2.0).
 pub const MULTI_FILE_SKIP: &str = "Der Variationstest ist bei mehreren Dateien noch nicht möglich.";
+/// Skip note when every test is a test program (issue #59): they call
+/// methods with values of their own, there is no input to vary.
+pub const TEST_PROGRAM_SKIP: &str = "Bei Testprogrammen gibt es keinen Variationstest.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,6 +159,9 @@ impl VariationRequest {
         if self.student_files.len() > 1 {
             return Some(MULTI_FILE_SKIP.into());
         }
+        if !self.tests.is_empty() && self.tests.iter().all(|t| t.program.is_some()) {
+            return Some(TEST_PROGRAM_SKIP.into());
+        }
         let reference = self.reference_solution.as_deref().unwrap_or("");
         if reference.trim().is_empty() {
             return Some(
@@ -198,7 +204,7 @@ impl VariationRequest {
     /// Distinct test inputs (stdin form), at most [`MAX_TESTS`].
     fn test_inputs(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for t in &self.tests {
+        for t in self.tests.iter().filter(|t| t.program.is_none()) {
             let i = as_stdin(&t.input);
             if i.len() <= MAX_INPUT_BYTES && !out.contains(&i) && out.len() < MAX_TESTS {
                 out.push(i);
@@ -208,7 +214,9 @@ impl VariationRequest {
     }
 
     fn has_inputs(&self) -> bool {
-        self.tests.iter().any(|t| !t.input.trim().is_empty())
+        self.tests
+            .iter()
+            .any(|t| t.program.is_none() && !t.input.trim().is_empty())
     }
 }
 
@@ -1650,6 +1658,7 @@ mod tests {
                 input: String::new(),
                 expected: String::new(),
                 origin: None,
+                program: None,
             }],
             input_format: String::new(),
             input_constraints: String::new(),
@@ -1790,6 +1799,28 @@ mod tests {
     }
 
     #[test]
+    fn test_programs_are_skipped() {
+        let mut req = request(MODULO);
+        for t in &mut req.tests {
+            t.program = Some("print(1)\n".into());
+        }
+        let model = scenario_model("[]", "x");
+        let (r, (opened, _)) = run_check(Some(&model), &req);
+        assert_eq!(r.state, VariationState::Skipped);
+        assert_eq!(r.note.as_deref(), Some(TEST_PROGRAM_SKIP));
+        assert_eq!(opened, 0);
+        assert!(model.calls.lock().unwrap().is_empty());
+        // Mixed: only the stdin tests count.
+        let mut req = request(MODULO);
+        let mut extra = req.tests[0].clone();
+        extra.input = "99\n".into();
+        extra.program = Some("print(1)\n".into());
+        req.tests.push(extra);
+        assert!(req.skip_reason().is_none());
+        assert!(!req.test_inputs().contains(&"99\n".to_string()));
+    }
+
+    #[test]
     fn several_files_are_skipped_one_file_is_used() {
         let mut req = request(MODULO);
         req.student_code = String::new();
@@ -1907,6 +1938,7 @@ mod tests {
             input: "21\n".into(),
             expected: "42\n".into(),
             origin: None,
+            program: None,
         }];
         req.input_format = "eine Zahl n".into();
         let (r, _) = run_check(Some(&model), &req);
@@ -1946,6 +1978,7 @@ mod tests {
             input: "21\n".into(),
             expected: "42\n".into(),
             origin: Some(crate::runner::TestOrigin::Ai),
+            program: None,
         }];
         req.input_format = "eine Zahl n".into();
         let (r, _) = run_check(Some(&model()), &req);
