@@ -23,6 +23,8 @@
 //! plus a quote that must occur in the student's code); it decides nothing.
 
 use serde::{Deserialize, Serialize};
+
+use crate::runner::sources::SourceFile;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -65,7 +67,12 @@ const GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 pub struct VariationRequest {
     pub task_text: String,
     pub language: String,
+    #[serde(default)]
     pub student_code: String,
+    /// The submission as files (see `RunRequest::files`); one file is used
+    /// like `student_code`, several are not supported yet (skipped).
+    #[serde(default)]
+    pub student_files: Vec<SourceFile>,
     #[serde(default)]
     pub reference_solution: Option<String>,
     #[serde(default)]
@@ -83,6 +90,9 @@ pub struct VariationRequest {
     #[serde(default)]
     pub input_constraints: String,
 }
+
+/// Note when the submission has several files (not supported in 1.2.0).
+pub const MULTI_FILE_SKIP: &str = "Der Variationstest ist bei mehreren Dateien noch nicht möglich.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,6 +153,9 @@ impl VariationResult {
 impl VariationRequest {
     /// Why the check cannot run at all (German), before anything starts.
     pub fn skip_reason(&self) -> Option<String> {
+        if self.student_files.len() > 1 {
+            return Some(MULTI_FILE_SKIP.into());
+        }
         let reference = self.reference_solution.as_deref().unwrap_or("");
         if reference.trim().is_empty() {
             return Some(
@@ -151,7 +164,7 @@ impl VariationRequest {
                     .into(),
             );
         }
-        if self.student_code.trim().is_empty() {
+        if self.student().trim().is_empty() {
             return Some("Kein Code zum Prüfen.".into());
         }
         if self.task_text.trim().is_empty() {
@@ -160,13 +173,22 @@ impl VariationRequest {
         if languages::get(&self.language).is_none() {
             return Some(format!("Unbekannte Sprache: {}", self.language));
         }
-        if self.student_code.len() > MAX_INPUT_BYTES || reference.len() > MAX_INPUT_BYTES {
+        if self.student().len() > MAX_INPUT_BYTES || reference.len() > MAX_INPUT_BYTES {
             return Some("Der Code ist zu groß für den Variationstest.".into());
         }
         if let Some(Err(e)) = self.compare_mode.map(|m| m.validate()) {
             return Some(e);
         }
         None
+    }
+
+    /// The student's code: the only file of `student_files`, else
+    /// `student_code`.
+    pub fn student(&self) -> &str {
+        match self.student_files.as_slice() {
+            [only] => &only.content,
+            _ => &self.student_code,
+        }
     }
 
     fn reference(&self) -> &str {
@@ -1056,7 +1078,7 @@ async fn check_scenarios<L: Llm + Sync, E: Executor>(
                 ),
             )
         });
-        let student = substitute(&ctx.req.student_code, lang, changes);
+        let student = substitute(ctx.req.student(), lang, changes);
         let reference = substitute(ctx.req.reference(), lang, changes);
         let description = describe(changes, &student.idents);
         let replaceable = student
@@ -1181,7 +1203,7 @@ async fn check_inner<L: Llm + Sync, E: Executor>(
         reference: &reference,
     };
     let result = async {
-        if !ctx.compile(&student, &req.student_code).await?.ok {
+        if !ctx.compile(&student, req.student()).await?.ok {
             return Ok(VariationResult::skipped(
                 "Der Code lässt sich nicht übersetzen.",
             ));
@@ -1204,13 +1226,13 @@ async fn check_inner<L: Llm + Sync, E: Executor>(
 
     // Explanation only, never a decision.
     if result.state == VariationState::Failed
-        && req.student_code.chars().count() <= MAX_CODE_EXPLAIN_CHARS
+        && req.student().chars().count() <= MAX_CODE_EXPLAIN_CHARS
     {
         on_progress(AiProgress::new(Phase::Variation, "KI erklärt den Befund …"));
         let answer = ask::<L, ExplainAnswer>(
             llm,
             json_request(
-                explain_messages(&task, &req.language, &req.student_code, &result.findings),
+                explain_messages(&task, &req.language, req.student(), &result.findings),
                 explain_schema(),
                 EXPLAIN_TEMPERATURE,
             ),
@@ -1220,7 +1242,7 @@ async fn check_inner<L: Llm + Sync, E: Executor>(
         match answer {
             Err(AiError::Cancelled) => return Err(AiError::Cancelled),
             Ok(Some(a)) => {
-                if let Some((explanation, quote)) = validate_explanation(&req.student_code, &a) {
+                if let Some((explanation, quote)) = validate_explanation(req.student(), &a) {
                     result.explanation = Some(explanation);
                     result.explanation_quote = Some(quote);
                 }
@@ -1619,6 +1641,7 @@ mod tests {
             task_text: TASK.into(),
             language: "python".into(),
             student_code: student.into(),
+            student_files: Vec::new(),
             reference_solution: Some(REFERENCE.into()),
             compare_mode: None,
             output_templates: Vec::new(),
@@ -1764,6 +1787,32 @@ mod tests {
         assert_eq!(r.state, VariationState::Skipped);
         assert!(r.note.unwrap().contains("Musterlösung"));
         assert!(model.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn several_files_are_skipped_one_file_is_used() {
+        let mut req = request(MODULO);
+        req.student_code = String::new();
+        req.student_files = vec![
+            SourceFile::new("main.py", MODULO),
+            SourceFile::new("hilfe.py", "x = 1\n"),
+        ];
+        let model = scenario_model("[]", "x");
+        let (r, (opened, _)) = run_check(Some(&model), &req);
+        assert_eq!(r.state, VariationState::Skipped);
+        assert_eq!(r.note.as_deref(), Some(MULTI_FILE_SKIP));
+        assert_eq!(opened, 0);
+        assert!(model.calls.lock().unwrap().is_empty());
+        // One file counts like `studentCode`.
+        req.student_files.truncate(1);
+        assert_eq!(req.skip_reason(), None);
+        assert_eq!(req.student(), MODULO);
+        let json: VariationRequest = serde_json::from_str(
+            r#"{"taskText":"t","language":"python","studentCode":"x","tests":[]}"#,
+        )
+        .unwrap();
+        assert!(json.student_files.is_empty());
+        assert_eq!(json.student(), "x");
     }
 
     #[test]
