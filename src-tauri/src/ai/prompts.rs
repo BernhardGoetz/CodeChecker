@@ -67,8 +67,9 @@ fn language_rules(language: &str, class_name: Option<&str>, no_input: bool) -> S
 }
 
 /// Language part of a multi-file program's solution (1.2.0): every class
-/// or module in its own file, one start.
-fn multi_language_rules(language: &str, no_input: bool) -> String {
+/// or module in its own file, one start (Python: `start`, see
+/// [`super::multi_file::FileLayout::python_start`]).
+fn multi_language_rules(language: &str, no_input: bool, start: &str) -> String {
     let base = match language {
         "java" => format!(
             "Write Java 21, only the standard library. Put every class into its own file named \
@@ -81,9 +82,14 @@ fn multi_language_rules(language: &str, no_input: bool) -> String {
         _ => format!(
             "Write Python 3.12 using only the standard library. Put every module into its own \
              file; a package is a folder with an `__init__.py`. The program starts with \
-             `main.py` in the top folder, which imports the other modules (e.g. `from \
-             geometrie.punkt import Punkt`); the other modules only define classes, functions \
-             and constants. {}",
+             `{start}` in the top folder, which imports the other modules (e.g. `from \
+             geometrie.punkt import Punkt`){}; the other modules only define classes, \
+             functions and constants. {}",
+            if start == crate::runner::python::DEFAULT_START {
+                ""
+            } else {
+                " and runs its code under `if __name__ == \"__main__\":`"
+            },
             python_input_rule(no_input)
         ),
     };
@@ -919,7 +925,7 @@ pub fn multi_solution_messages(
         "Solve the programming exercise with a complete, correct program. {} Print exactly \
          the required output and nothing else (no prompts, no explanations, no extra spaces). \
          {}{NO_COMMENTS_RULE}{}",
-        multi_language_rules(language, ctx.no_input),
+        multi_language_rules(language, ctx.no_input, &layout.python_start()),
         files_rule(language),
         if ctx.no_input { STEPS_RULE } else { "" }
     );
@@ -2178,7 +2184,19 @@ public class Main {",
         assert!(user.ends_with("Packages named by the task: `bank`, `app`"));
         let m = multi_solution_messages("t", "python", &ctx, &layout);
         assert!(m[1].content.contains("`# File: geometrie/punkt.py`"));
-        assert!(m[1].content.contains("starts with `main.py`"));
+        assert!(m[1]
+            .content
+            .contains("starts with `main.py` in the top folder, which imports"));
+        let named = super::super::multi_file::expected_files(
+            "Das Hauptprogramm programm.py importiert das Modul `geometrie` (geometrie.py).",
+            "python",
+        );
+        let m2 = multi_solution_messages("t", "python", &ctx, &named);
+        assert!(m2[1].content.contains(
+            "starts with `programm.py` in the top folder, which imports the other modules (e.g. \
+             `from geometrie.punkt import Punkt`) and runs its code under `if __name__ == \
+             \"__main__\":`;"
+        ));
         assert_eq!(files_prefill("java"), "```java\n// File: ");
         assert_eq!(files_prefill("python"), "```python\n# File: ");
         let r = repair_messages_in(m, "a", "err", "python", SolutionFormat::Files);

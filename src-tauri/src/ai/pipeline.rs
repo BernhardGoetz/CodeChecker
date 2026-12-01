@@ -64,8 +64,9 @@ const STRUCTURE_MAX_TOKENS: u32 = 1024;
 /// with [`prompts::TRUNCATED_REPAIR`].
 pub const SOLUTION_MAX_TOKENS: u32 = 640;
 /// Extra tokens per further file of a multi-file solution and the upper
-/// bound (the context is `llama::ctx_size`, 12 288 tokens for 3 solutions
-/// with `--kv-unified`: prompt plus 3 answers of the bound fit).
+/// bound. The context is `llama::ctx_size`, 16 384 tokens for 3 solutions
+/// (4 slots, `--kv-unified`): also a repair round of all 3 solutions fits
+/// (per solution about 1 500 prompt + 1 600 old answer + 1 600 new answer).
 pub const SOLUTION_TOKENS_PER_FILE: u32 = 384;
 pub const SOLUTION_MAX_TOKENS_FILES: u32 = 1600;
 
@@ -1958,10 +1959,10 @@ impl<S> Attempt<S> {
         }
     }
 
-    /// Takes a solution answer; one cut off at the token limit is marked
-    /// (see [`Attempt::truncated`]).
-    fn set_answer(&mut self, r: ChatResponse) {
-        self.truncated = r.finish_reason.as_deref() == Some("length");
+    /// Takes a solution answer; `truncated`: cut off at the token limit
+    /// (see [`Attempt::truncated`], [`Run::cut_off`]).
+    fn set_answer(&mut self, r: ChatResponse, truncated: bool) {
+        self.truncated = truncated;
         self.answer = Some(r.content);
     }
 }
@@ -2168,6 +2169,14 @@ where
         }
     }
 
+    /// The solution answer was cut off at the token limit before its code
+    /// was complete. Several files run without a stop string: an answer cut
+    /// off in prose after its last closed code block is complete.
+    fn cut_off(&self, r: &ChatResponse) -> bool {
+        r.finish_reason.as_deref() == Some("length")
+            && !(self.layout.is_some() && multi_file::blocks_closed(&r.content))
+    }
+
     /// Format of the solution answers.
     fn format(&self) -> SolutionFormat {
         if self.layout.is_some() {
@@ -2198,8 +2207,15 @@ where
         let x = multi_file::extract_files(answer, self.lang)?;
         if let Some(hint) = x.start_hint.as_ref().filter(|_| !api) {
             let rule = match self.lang.id {
-                "java" => "Exactly one class must have `public static void main(String[] args)`.",
-                _ => "The program must start with `main.py` in the top folder.",
+                "java" => "Exactly one class must have `public static void main(String[] args)`."
+                    .to_string(),
+                _ => format!(
+                    "The program must start with `{}` in the top folder.",
+                    self.layout
+                        .as_ref()
+                        .map(FileLayout::python_start)
+                        .unwrap_or_default()
+                ),
             };
             return Err(format!("{} {rule} ({hint})", multi_file::NO_SINGLE_START));
         }
@@ -2517,7 +2533,8 @@ where
             };
             let done = &done;
             let checks = attempts.iter_mut().zip(answers).map(|(a, r)| async move {
-                a.set_answer(r);
+                let cut = self.cut_off(&r);
+                a.set_answer(r, cut);
                 if a.fatal.is_none() {
                     if let Err(e) = self.check_api_answer(a).await {
                         self.record_error(a, e, false);
@@ -2580,7 +2597,8 @@ where
                         };
                         match self.chat(self.solution_request(a.messages.clone())).await {
                             Ok(r) => {
-                                a.set_answer(r);
+                                let cut = self.cut_off(&r);
+                                a.set_answer(r, cut);
                                 self.shared().stats.solutions_repaired += 1;
                                 if let Err(e) = self.check_api_answer(a).await {
                                     self.record_error(a, e, false);
@@ -3326,7 +3344,8 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             let (examples, example_mode, run_inputs, templates, done) =
                 (&examples, &example_mode, &run_inputs, &templates, &done);
             let checks = attempts.iter_mut().zip(answers).map(|(a, r)| async move {
-                a.set_answer(r);
+                let cut = run.cut_off(&r);
+                a.set_answer(r, cut);
                 if a.fatal.is_none() {
                     if let Err(e) = run
                         .check_answer(a, examples, example_mode, run_inputs, templates, strict)
@@ -3422,7 +3441,8 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                             };
                             match run.chat(run.solution_request(a.messages.clone())).await {
                                 Ok(r) => {
-                                    a.set_answer(r);
+                                    let cut = run.cut_off(&r);
+                                    a.set_answer(r, cut);
                                     run.shared().stats.solutions_repaired += 1;
                                     if let Err(e) = run
                                         .check_answer(
@@ -3785,7 +3805,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                         Err(_) => return Ok(None),
                     };
                     run.shared().stats.solutions_repaired += 1;
-                    if r.finish_reason.as_deref() == Some("length") {
+                    if run.cut_off(&r) {
                         return Ok(None);
                     }
                     let Ok(program) = run.prepare(&r.content, false) else {
@@ -4052,10 +4072,18 @@ mod tests {
                 c.len() - 1
             };
             (self.answer)(req, n).map(|content| ChatResponse {
+                // `CUT_AT_LIMIT` in an answer: cut off at the token limit.
+                finish_reason: Some(
+                    if content.contains("CUT_AT_LIMIT") {
+                        "length"
+                    } else {
+                        "stop"
+                    }
+                    .into(),
+                ),
                 content,
                 completion_tokens: Some(10),
                 tokens_per_second: Some(20.0),
-                finish_reason: Some("stop".into()),
                 stopping_word: None,
                 ..ChatResponse::default()
             })
@@ -7805,5 +7833,36 @@ mod tests {
         assert_eq!(solution_max_tokens(Some(&l(2))), 1024);
         assert_eq!(solution_max_tokens(Some(&l(3))), 1408);
         assert_eq!(solution_max_tokens(Some(&l(8))), SOLUTION_MAX_TOKENS_FILES);
+    }
+
+    #[test]
+    fn multi_file_answer_cut_off_in_prose_is_complete() {
+        // Complete files, then an explanation up to the token limit: used
+        // as it is. Cut off inside a file: repaired as too long.
+        let complete = format!(
+            "{}\n\nErklärung: Die Klasse Rechner … CUT_AT_LIMIT",
+            two_files("Rechner.java", "double")
+        );
+        let cut = "```java\n// File: Rechner.java\npublic class Rechner { CUT_AT_LIMIT".to_string();
+        let llm = MockLlm::new(multi_model(vec![
+            complete.clone(),
+            cut.clone(),
+            cut,
+            two_files("Rechner.java", "double"),
+            two_files("Rechner.java", "double"),
+        ]));
+        let r = generate_with(&llm, java_req(MULTI_TASK), 3).unwrap();
+        assert_eq!(r.stats.solutions_passed, 3, "{:?}", r.confidence);
+        assert_eq!(r.stats.solutions_repaired, 2);
+        let repairs: Vec<String> = llm
+            .calls()
+            .into_iter()
+            .filter(|c| c.prefill.is_some() && c.messages.len() > 2)
+            .map(|c| c.messages[3].content.clone())
+            .collect();
+        assert_eq!(repairs.len(), 2);
+        assert!(repairs
+            .iter()
+            .all(|m| m.starts_with(prompts::TRUNCATED_REPAIR)));
     }
 }
