@@ -1114,6 +1114,110 @@ mod tests {
         );
     }
 
+    /// All prompts of single-file tasks as text (solutions, repairs, test
+    /// programs), for [`single_file_prompts_are_unchanged`].
+    fn single_file_prompt_texts() -> String {
+        const TASK: &str = "Die Startzeit ist 15 Uhr, 10 Minuten und 30 Sekunden.\nGib die \
+            Sekunden seit Mitternacht aus:\n12345678 seconds have passed since midnight.";
+        let examples = [("3\n".to_string(), "6\n".to_string())];
+        let templates = [OutputTemplate {
+            text: "12345678 seconds have passed since midnight.".into(),
+            placeholders: vec!["12345678".into()],
+        }];
+        let signatures = ["deposit(double amount)".to_string()];
+        let mut all: Vec<(String, Vec<ChatMessage>)> = Vec::new();
+        for lang in ["python", "java"] {
+            for no_input in [false, true] {
+                for (class_name, tpl) in [(None, &templates[..0]), (Some("Time"), &templates[..])] {
+                    let ctx = SolutionContext {
+                        input_format: "zwei Zahlen",
+                        output_format: "eine Zahl",
+                        examples: &examples,
+                        output_templates: tpl,
+                        class_name,
+                        no_input,
+                    };
+                    let m = solution_messages(TASK, lang, &ctx);
+                    let tag = format!("{lang} no_input={no_input} class={class_name:?}");
+                    all.push((
+                        format!("repair {tag}"),
+                        repair_messages(m.clone(), "```\nx\n```", "err", lang),
+                    ));
+                    all.push((
+                        format!("truncated {tag}"),
+                        truncated_repair_messages(m.clone(), "```\nx", lang),
+                    ));
+                    all.push((
+                        format!("no input {tag}"),
+                        no_input_repair_messages(m.clone(), "```\nx\n```", lang),
+                    ));
+                    all.push((
+                        format!("input ignored {tag}"),
+                        input_ignored_repair_messages(
+                            m.clone(),
+                            "```\nx\n```",
+                            lang,
+                            &[("1".into(), "2".into())],
+                        ),
+                    ));
+                    all.push((format!("solution {tag}"), m));
+                }
+            }
+            for ctx in [
+                ApiContext::default(),
+                ApiContext {
+                    class_name: Some("BankAccount"),
+                    signatures: &signatures,
+                },
+            ] {
+                let tag = format!("{lang} class={:?}", ctx.class_name);
+                all.push((
+                    format!("api solution {tag}"),
+                    api_solution_messages(TASK, lang, &ctx),
+                ));
+                let p = test_program_messages(TASK, lang, &ctx);
+                all.push((
+                    format!("more programs {tag}"),
+                    more_programs_messages(p.clone(), "```\nx\n```", lang),
+                ));
+                all.push((format!("test programs {tag}"), p));
+            }
+            all.push((
+                format!("prefill {lang}"),
+                vec![ChatMessage::assistant(code_prefill(lang))],
+            ));
+        }
+        let mut out = String::new();
+        for (name, messages) in all {
+            out.push_str(&format!("===== {name}\n"));
+            // A follow-up repeats its conversation: only what it adds.
+            let skip = if messages.len() > 2 { 2 } else { 0 };
+            for m in messages.into_iter().skip(skip) {
+                out.push_str(&format!("--- {:?}\n{}\n", m.role, m.content));
+            }
+        }
+        out
+    }
+
+    /// Single-file tasks keep their prompts byte for byte (1.2.0, multiple
+    /// files must not change them). `CODE_PRUEFER_BLESS=1` rewrites the
+    /// snapshot after an intended change.
+    #[test]
+    fn single_file_prompts_are_unchanged() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/ai/testdata/single_file_prompts.txt");
+        let now = single_file_prompt_texts();
+        if std::env::var("CODE_PRUEFER_BLESS").is_ok() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &now).unwrap();
+        }
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            before == now,
+            "Prompts für Einzeldatei-Aufgaben haben sich geändert"
+        );
+    }
+
     /// Issue #47: every step starts with the same system prompt and the same
     /// task text, byte for byte (llama-server takes this part from its
     /// prompt cache); only the instructions after the heading differ.
