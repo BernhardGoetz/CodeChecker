@@ -183,6 +183,22 @@ export function ResultsPanel({
           </ol>
         </>
       )}
+      {(report.files?.length ?? 0) > 1 && (
+        <p className="muted small">
+          Geprüft: {report.files?.length} Dateien
+          {report.entry && (
+            <>
+              {" "}
+              · gestartet: <code>{report.entry}</code>
+            </>
+          )}
+        </p>
+      )}
+      {report.warnings?.map((w) => (
+        <p key={w} className="note warn small">
+          {w}
+        </p>
+      ))}
       <p className="muted small">Image: {report.image}</p>
     </div>
   );

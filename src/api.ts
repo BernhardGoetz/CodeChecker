@@ -247,6 +247,39 @@ export const importTaskDocument = (token: string) =>
 export const onDocsProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("docs-progress", (e) => cb(e.payload));
 
+// --- Opening a submission: files, folder, ZIP, drag and drop (src-tauri/src/sources_import.rs) ---
+
+export type SourcePickKind = "sourceFiles" | "sourceFolder" | "sourceZip";
+
+/** A file or folder that was not imported, with the German reason. */
+export interface SkippedSource {
+  path: string;
+  reason: string;
+}
+
+export interface ImportedSources {
+  /** Language of the files (the app switches to it). */
+  language: string;
+  /** Checked files (valid paths, LF line breaks). */
+  files: SourceFile[];
+  skipped: SkippedSource[];
+  /** German notes (Windows-1252, removed common folder, renamed single file). */
+  notes: string[];
+}
+
+/** Opens the backend dialog for source files, a folder or a ZIP file; null if cancelled. */
+export const pickSources = (kind: SourcePickKind) =>
+  invoke<PickedFiles | null>("pick_files", { kind, catalogId: null });
+/** Reads the submission behind a pickSources or drop token; `language` is the selected language. */
+export const importSources = (token: string, language: string) =>
+  invoke<ImportedSources>("import_sources", { token, language });
+/** Files, folders or a ZIP dropped onto the window (token for importSources). */
+export const onSourcesDropped = (cb: (p: PickedFiles) => void): Promise<UnlistenFn> =>
+  listen<PickedFiles>("sources-dropped", (e) => cb(e.payload));
+/** true while something is dragged over the window. */
+export const onSourcesDrag = (cb: (over: boolean) => void): Promise<UnlistenFn> =>
+  listen<boolean>("sources-drag", (e) => cb(e.payload));
+
 // ---------------------------------------------------------------------------
 // Local AI (src-tauri/src/ai/)
 

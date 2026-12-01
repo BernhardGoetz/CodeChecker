@@ -624,13 +624,23 @@ mod tests {
         );
         for file in [
             "../src/api.ts",
+            "../src/App.tsx",
             "../src/components/TaskStatement.tsx",
             "../src/components/ModelSetup.tsx",
+            "../src/components/CodeEditor.tsx",
+            "../src/components/FileTabs.tsx",
         ] {
             let src = std::fs::read_to_string(root.join(file)).unwrap();
             assert!(!src.contains("plugin-dialog"), "{file}");
         }
         let api = std::fs::read_to_string(root.join("../src/api.ts")).unwrap();
         assert!(api.contains("\"import_task_document\", { token }"));
+        assert!(api.contains("\"import_sources\", { token, language }"));
+        // Opening a submission uses the backend dialog, never a webview
+        // file input (which would hand file contents to scripts).
+        for file in ["../src/App.tsx", "../src/components/CodeEditor.tsx"] {
+            let src = std::fs::read_to_string(root.join(file)).unwrap();
+            assert!(!src.contains("type=\"file\""), "{file}");
+        }
     }
 }

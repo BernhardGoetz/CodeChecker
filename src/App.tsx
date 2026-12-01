@@ -11,7 +11,12 @@ import {
   checkForUpdate,
   dockerStatus,
   getEngine,
+  importSources,
+  inspectSources,
   listLanguages,
+  onSourcesDrag,
+  onSourcesDropped,
+  pickSources,
   onEngineProgress,
   onImagesProgress,
   onProgress,
@@ -32,10 +37,13 @@ import {
   type EngineChoice,
   type ImagesReport,
   type ImportResult,
+  type ImportedSources,
   type LanguageInfo,
   type OutputTemplate,
   type Progress,
   type RunReport,
+  type SourcePickKind,
+  type SourcesInfo,
   type TestCase,
   type UpdateInfo,
   type UpdateInterval,
@@ -43,6 +51,8 @@ import {
   type VariationResult,
 } from "./api";
 import { CodeEditor } from "./components/CodeEditor";
+import { DropOverlay } from "./components/DropOverlay";
+import { Modal } from "./components/Modal";
 import { EngineNotices, EngineStatus, type EngineState } from "./components/DockerBanner";
 import { LanguageSelect } from "./components/LanguageSelect";
 import { ResultsPanel } from "./components/ResultsPanel";
@@ -55,6 +65,10 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
 import type { CheckNote } from "./components/UpdateSettings";
 import { readStored, useTheme, writeStored } from "./theme";
+import { fromFiles, hasCode, isPristine, runPayload, templateWorkspace, type Workspace } from "./workspace";
+
+/** Delay before the files are checked again after an edit (inspect_sources). */
+const INSPECT_DELAY_MS = 300;
 
 function reportText(r: ImagesReport, what: string): string | null {
   const parts: string[] = [];
@@ -93,7 +107,15 @@ export default function App() {
   const engineRef = useRef<EngineChoice | null>(null);
   const [languages, setLanguages] = useState<LanguageInfo[]>([]);
   const [languageId, setLanguageId] = useState("python");
-  const [codeByLang, setCodeByLang] = useState<Record<string, string>>({});
+  // Open files per language (in memory only, like the code before; nothing is stored).
+  const [workspaces, setWorkspaces] = useState<Record<string, Workspace>>({});
+  // inspect_sources for several files: start candidates, hints, container paths.
+  const [sourcesInfo, setSourcesInfo] = useState<SourcesInfo | null>(null);
+  // Opening a submission: running, result notes, import waiting for „Ersetzen?“, drag over the window.
+  const [importing, setImporting] = useState(false);
+  const [importNote, setImportNote] = useState<{ result: ImportedSources | null; switched: string | null; error: string | null } | null>(null);
+  const [pendingImport, setPendingImport] = useState<ImportedSources | null>(null);
+  const [dragOver, setDragOver] = useState(false);
   const [task, setTask] = useState("");
   // "Text geprüft und korrigiert": reset by an import, kept on manual edits.
   // Required before test cases are generated from the task text.
@@ -250,7 +272,7 @@ export default function App() {
     listLanguages()
       .then((langs) => {
         setLanguages(langs);
-        setCodeByLang(Object.fromEntries(langs.map((l) => [l.id, l.template])));
+        setWorkspaces(Object.fromEntries(langs.map((l) => [l.id, templateWorkspace(l)])));
       })
       .catch((e) => setError(String(e)));
     aiStatus()
@@ -323,7 +345,8 @@ export default function App() {
   };
 
   const language = languages.find((l) => l.id === languageId);
-  const code = codeByLang[languageId] ?? "";
+  const workspace = workspaces[languageId];
+  const setWorkspace = (ws: Workspace) => setWorkspaces((m) => ({ ...m, [languageId]: ws }));
   // "Prüfen" starts the engine itself if it is installed but not running.
   const canRun =
     docker !== null &&
@@ -334,7 +357,88 @@ export default function App() {
     !generating &&
     tests.length > 0 &&
     compareMode !== null &&
-    code.trim() !== "";
+    !importing &&
+    hasCode(workspace);
+
+  // Several files: check them like a run would (start candidates, hints),
+  // shortly after the last edit. One file stays exactly as before (no check).
+  const inspectFiles = workspace && workspace.files.length > 1 ? workspace.files : null;
+  useEffect(() => {
+    if (!inspectFiles) {
+      setSourcesInfo(null);
+      return;
+    }
+    let current = true;
+    const timer = window.setTimeout(() => {
+      inspectSources(languageId, inspectFiles, null)
+        .then((info) => current && setSourcesInfo(info))
+        .catch(() => current && setSourcesInfo(null));
+    }, INSPECT_DELAY_MS);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [languageId, inspectFiles]);
+  // The chosen start, if it still exists (otherwise automatic).
+  const chosenEntry =
+    workspace?.entry && sourcesInfo?.entries.includes(workspace.entry) ? workspace.entry : null;
+
+  // „Öffnen“ and drag & drop replace the open files and switch the language
+  // if needed; not while a check or the AI runs.
+  const openBlocked = running
+    ? "Bitte warten, bis die Prüfung fertig ist."
+    : generating
+      ? "Bitte warten, bis die KI fertig ist."
+      : importing
+        ? "Wird geöffnet …"
+        : null;
+  const applyImport = (r: ImportedSources) => {
+    const target = languages.find((l) => l.id === r.language);
+    setWorkspaces((m) => ({ ...m, [r.language]: fromFiles(r.files) }));
+    const switched = r.language !== languageId ? (target?.name ?? r.language) : null;
+    if (switched) setLanguageId(r.language);
+    setImportNote({ result: r, switched, error: null });
+  };
+  const importToken = async (token: string) => {
+    setImporting(true);
+    setImportNote(null);
+    try {
+      const r = await importSources(token, languageId);
+      const target = languages.find((l) => l.id === r.language);
+      if (target && !isPristine(workspaces[r.language], target)) setPendingImport(r);
+      else applyImport(r);
+    } catch (e) {
+      setImportNote({ result: null, switched: null, error: String(e) });
+    } finally {
+      setImporting(false);
+    }
+  };
+  const onOpen = async (kind: SourcePickKind) => {
+    setImportNote(null);
+    try {
+      const picked = await pickSources(kind);
+      if (picked) await importToken(picked.token);
+    } catch (e) {
+      setImportNote({ result: null, switched: null, error: String(e) });
+    }
+  };
+  // Drop events come from the backend (paths stay there, see picker.rs).
+  const dropRef = useRef<(token: string) => void>(() => undefined);
+  dropRef.current = (token: string) => {
+    if (openBlocked !== null) {
+      setImportNote({ result: null, switched: null, error: `Ablegen gerade nicht möglich: ${openBlocked}` });
+      return;
+    }
+    void importToken(token);
+  };
+  useEffect(() => {
+    const unDrop = onSourcesDropped((p) => dropRef.current(p.token));
+    const unDrag = onSourcesDrag(setDragOver);
+    return () => {
+      void unDrop.then((f) => f());
+      void unDrag.then((f) => f());
+    };
+  }, []);
 
   const onImported = (r: ImportResult) => {
     setImported(r);
@@ -447,6 +551,11 @@ export default function App() {
   // reference solution exists and the switch is on.
   const startVariation = (r: RunReport, request: Parameters<typeof checkVariations>[0]) => {
     if (!variationEnabled || !r.compileOk || r.passed < 1) return;
+    // Several files: not supported yet (the backend says the same).
+    if ((request.studentFiles?.length ?? 0) > 1) {
+      setVariation(skippedVariation("Der Variationstest ist bei mehreren Dateien noch nicht möglich."));
+      return;
+    }
     // Test programs call methods with values of their own: nothing to vary.
     if (request.tests.length === 0) {
       setVariation(skippedVariation("Bei Testprogrammen gibt es keinen Variationstest."));
@@ -480,7 +589,8 @@ export default function App() {
   };
 
   const onRun = async () => {
-    if (compareMode === null) return;
+    if (compareMode === null || !workspace) return;
+    const payload = runPayload({ ...workspace, entry: chosenEntry });
     const runId = ++runCounter.current;
     // A variation check of the previous run is outdated now.
     stopVariation();
@@ -500,7 +610,7 @@ export default function App() {
     try {
       const r = await runTests({
         language: languageId,
-        code,
+        ...payload,
         tests: testData,
         // Old field kept for the default (lines) comparison.
         trimWhitespace: compareMode.kind === "lines" ? compareMode.trim : true,
@@ -513,7 +623,8 @@ export default function App() {
       startVariation(r, {
         taskText: task,
         language: languageId,
-        studentCode: code,
+        studentCode: payload.code,
+        studentFiles: payload.files,
         referenceSolution: reference?.code ?? null,
         compareMode,
         outputTemplates,
@@ -634,15 +745,25 @@ export default function App() {
       <main>
         <CodeEditor
           language={language}
-          code={code}
+          workspace={workspace}
           theme={theme}
-          onChange={(c) => setCodeByLang((m) => ({ ...m, [languageId]: c }))}
+          onChange={setWorkspace}
+          onOpen={(kind) => void onOpen(kind)}
+          openBlocked={openBlocked}
+          info={sourcesInfo}
+          notices={
+            <ImportNotice
+              importing={importing}
+              note={importNote}
+              onDismiss={() => setImportNote(null)}
+            />
+          }
           toolbarStart={
             <LanguageSelect
               languages={languages}
               value={languageId}
               onChange={setLanguageId}
-              disabled={running || generating}
+              disabled={running || generating || importing}
             />
           }
           toolbarEnd={
@@ -767,6 +888,28 @@ export default function App() {
           </section>
         </TabPanel>
       </main>
+      {pendingImport && (
+        <Modal title="Geöffnete Dateien ersetzen?" onClose={() => setPendingImport(null)}>
+          <p>
+            {pendingImport.files.length === 1 ? "Die Datei" : `Die ${pendingImport.files.length} Dateien`} ersetzen die
+            geöffneten {languages.find((l) => l.id === pendingImport.language)?.name ?? ""}-Dateien im Editor. Änderungen,
+            die nicht gespeichert sind, gehen verloren.
+          </p>
+          <div className="row">
+            <button
+              className="primary"
+              onClick={() => {
+                applyImport(pendingImport);
+                setPendingImport(null);
+              }}
+            >
+              Ersetzen
+            </button>
+            <button onClick={() => setPendingImport(null)}>Abbrechen</button>
+          </div>
+        </Modal>
+      )}
+      {dragOver && <DropOverlay />}
       {settingsOpen && (
         <SettingsDialog
           onClose={() => setSettingsOpen(false)}
@@ -819,5 +962,60 @@ function GearIcon() {
       <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
       <circle cx="12" cy="12" r="3" />
     </svg>
+  );
+}
+
+/** Result of „Öffnen“ below the toolbar: opened files, notes, skipped files, or the error. */
+function ImportNotice({
+  importing,
+  note,
+  onDismiss,
+}: {
+  importing: boolean;
+  note: { result: ImportedSources | null; switched: string | null; error: string | null } | null;
+  onDismiss: () => void;
+}) {
+  if (importing) return <span className="note busy">Wird geöffnet …</span>;
+  if (!note) return null;
+  const dismiss = (
+    <button type="button" className="link-button" onClick={onDismiss} title="Hinweis ausblenden">
+      Ausblenden
+    </button>
+  );
+  if (note.error)
+    return (
+      <span className="note error import-note" role="alert">
+        {note.error} {dismiss}
+      </span>
+    );
+  const r = note.result;
+  if (!r) return null;
+  const n = r.files.length;
+  return (
+    <div className="note ok import-note" role="status">
+      <span>
+        {n === 1 ? "1 Datei geöffnet" : `${n} Dateien geöffnet`}
+        {note.switched && ` – Sprache auf ${note.switched} umgestellt`}. {dismiss}
+      </span>
+      {r.notes.map((t) => (
+        <span key={t} className="import-detail">
+          {t}
+        </span>
+      ))}
+      {r.skipped.length > 0 && (
+        <details>
+          <summary>
+            {r.skipped.length === 1 ? "1 Eintrag" : `${r.skipped.length} Einträge`} nicht übernommen
+          </summary>
+          <ul className="skipped-list">
+            {r.skipped.map((x, i) => (
+              <li key={i}>
+                <code>{x.path}</code> – {x.reason}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
   );
 }

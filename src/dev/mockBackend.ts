@@ -45,6 +45,31 @@ const LANGUAGES: LanguageInfo[] = [
   { id: "java", name: "Java 21", sourceFile: "<Klassenname>.java", extensions: ["java"], template: JAVA, image: "ghcr.io/bernhardgoetz/code-pruefer-java:1", runTimeoutSecs: 10 },
 ];
 
+const IMPORTED_SOURCES = {
+  language: "java",
+  files: [
+    {
+      path: "app/Main.java",
+      content:
+        "package app;\n\nimport bank.BankAccount;\n\npublic class Main {\n    public static void main(String[] args) {\n        BankAccount a = new BankAccount(\"Max\");\n        System.out.println(a.deposit(100));\n    }\n}\n",
+    },
+    {
+      path: "app/Demo.java",
+      content: "package app;\n\npublic class Demo {\n    public static void main(String[] args) {\n        System.out.println(\"Demo\");\n    }\n}\n",
+    },
+    {
+      path: "bank/BankAccount.java",
+      content:
+        "package bank;\n\npublic class BankAccount {\n    private double balance;\n    public BankAccount(String owner) {}\n    public String deposit(double amount) {\n        balance += amount;\n        return \"Your current balance is €\" + balance;\n    }\n}\n",
+    },
+  ],
+  skipped: [
+    { path: "Übung 1/notizen.txt", reason: "keine Quelltextdatei (nur .java und .py werden übernommen)" },
+    { path: "Übung 1/out/", reason: "Build- oder Systemordner – ignoriert" },
+  ],
+  notes: ["Der gemeinsame Ordner „Übung 1“ wurde entfernt; die Pfade beginnen darunter."],
+};
+
 const AI: AiStatus = {
   hardware: { totalRamBytes: 16e9, physicalCores: 8, appleSilicon: false, avx2: true, aiAvailable: true, suggestedModel: "qwen-7b", warnings: [] },
   models: [
@@ -75,8 +100,11 @@ const IMPORTED: ImportResult = {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function report(req: RunRequest): RunReport {
+  const files = req.files && req.files.length > 0 ? req.files.map((f) => f.path) : undefined;
   return {
     language: req.language,
+    files,
+    entry: files ? (req.entry ?? null) : null,
     image: LANGUAGES.find((l) => l.id === req.language)?.image ?? "",
     compile: null,
     compileOk: true,
@@ -206,9 +234,36 @@ export function installMock(): void {
         case "warm_up_ai":
           return true;
         case "pick_files":
+          if (a.kind === "sourceFiles" || a.kind === "sourceFolder" || a.kind === "sourceZip")
+            return { token: `mock-${String(a.kind)}`, fileNames: ["Übung 1"] };
           return a.kind === "taskDocument"
             ? { token: "mock-token", fileNames: ["Aufgabe-3.png"] }
             : { token: "mock-token", fileNames: ["modell-q4_k_m.gguf"] };
+        case "import_sources":
+          await sleep(200);
+          // ?import=error: the ZIP is rejected.
+          if (params.get("import") === "error")
+            throw "Die ZIP-Datei enthält einen unsicheren Pfad („../evil.py“) und wird nicht geöffnet.";
+          return IMPORTED_SOURCES;
+        case "inspect_sources": {
+          const files = (a.files as { path: string; content: string }[]) ?? [];
+          const mains = files.filter((f) => f.content.includes("static void main"));
+          const entries = mains.map((f) => {
+            const pkg = /package\s+([\w.]+)\s*;/.exec(f.content)?.[1];
+            const cls = f.path.split("/").pop()!.replace(/\.java$/, "");
+            return pkg ? `${pkg}.${cls}` : cls;
+          });
+          return {
+            entries,
+            entry: entries.length === 1 ? entries[0] : null,
+            hint:
+              entries.length > 1
+                ? `Mehrere Klassen enthalten eine main-Methode (${entries.join(", ")}). Bitte bei „Startklasse“ eine auswählen.`
+                : null,
+            warnings: [],
+            targets: files.map((f) => f.path),
+          };
+        }
         case "import_task_document":
           await sleep(200);
           return IMPORTED;

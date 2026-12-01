@@ -1,12 +1,33 @@
 import Editor from "@monaco-editor/react";
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
-import type { LanguageInfo } from "../api";
+import type { LanguageInfo, SourcePickKind, SourcesInfo } from "../api";
 import { readStored, writeStored, type Theme } from "../theme";
+import {
+  MAX_FILES,
+  activeFile,
+  addFile,
+  newFileContent,
+  pathProblem,
+  removeFile,
+  renameFile,
+  setContent,
+  type Workspace,
+} from "../workspace";
+import { FILE_PANEL_ID, FileTabs, fileTabId } from "./FileTabs";
+import { Modal } from "./Modal";
 
 interface Props {
   language: LanguageInfo | undefined;
-  code: string;
-  onChange: (code: string) => void;
+  workspace: Workspace | undefined;
+  onChange: (ws: Workspace) => void;
+  /** „Öffnen“: files, folder or ZIP (dialog and import in the caller). */
+  onOpen: (kind: SourcePickKind) => void;
+  /** Why opening is not possible right now (title), or null. */
+  openBlocked: string | null;
+  /** Result of inspect_sources for several files (start candidates, hints), or null. */
+  info: SourcesInfo | null;
+  /** Import result and other notes below the toolbar. */
+  notices?: ReactNode;
   theme: Theme;
   /** Left part of the toolbar (language selection). */
   toolbarStart?: ReactNode;
@@ -14,7 +35,6 @@ interface Props {
   toolbarEnd?: ReactNode;
 }
 
-const MAX_FILE_BYTES = 1024 * 1024;
 const HEIGHT_KEY = "code-pruefer.editorHeight";
 export const MIN_EDITOR_HEIGHT = 200;
 const STEP = 24;
@@ -44,28 +64,148 @@ function useEditorHeight() {
   return [height, setHeight] as const;
 }
 
-export function CodeEditor({ language, code, onChange, theme, toolbarStart, toolbarEnd }: Props) {
-  const fileInput = useRef<HTMLInputElement>(null);
+const OPEN_ITEMS: { kind: SourcePickKind; label: string; title: string }[] = [
+  { kind: "sourceFiles", label: "Dateien …", title: "Eine oder mehrere Quelltextdateien (.java, .py) öffnen" },
+  { kind: "sourceFolder", label: "Ordner …", title: "Den Ordner einer Abgabe mit allen Unterordnern öffnen" },
+  { kind: "sourceZip", label: "ZIP-Datei …", title: "Eine Abgabe als ZIP-Datei öffnen" },
+];
+
+/** „Öffnen ▾“ with files, folder and ZIP (menu button pattern). */
+function OpenMenu({ onOpen, blocked }: { onOpen: (kind: SourcePickKind) => void; blocked: string | null }) {
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const items = useRef<(HTMLButtonElement | null)[]>([]);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    items.current[0]?.focus();
+    const onDown = (e: MouseEvent) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+
+  const close = () => {
+    setOpen(false);
+    button.current?.focus();
+  };
+  const onMenuKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const list = items.current.filter((x): x is HTMLButtonElement => x !== null);
+    const i = list.indexOf(document.activeElement as HTMLButtonElement);
+    let next: number | null = null;
+    if (e.key === "ArrowDown") next = (i + 1) % list.length;
+    else if (e.key === "ArrowUp") next = (i - 1 + list.length) % list.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = list.length - 1;
+    else if (e.key === "Escape" || e.key === "Tab") {
+      if (e.key === "Escape") e.preventDefault();
+      close();
+      return;
+    }
+    if (next === null) return;
+    e.preventDefault();
+    list[next]?.focus();
+  };
+
+  return (
+    <div className="open-menu" ref={box}>
+      <button
+        ref={button}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={blocked !== null}
+        title={blocked ?? "Quelltext öffnen: Dateien, Ordner oder ZIP-Datei (ersetzt die geöffneten Dateien)"}
+        onClick={() => setOpen((o) => !o)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
+      >
+        Öffnen ▾
+      </button>
+      {open && (
+        <div role="menu" aria-label="Öffnen" className="menu" onKeyDown={onMenuKey}>
+          {OPEN_ITEMS.map((item, i) => (
+            <button
+              key={item.kind}
+              ref={(el) => {
+                items.current[i] = el;
+              }}
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              title={item.title}
+              onClick={() => {
+                close();
+                onOpen(item.kind);
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function CodeEditor({
+  language,
+  workspace,
+  onChange,
+  onOpen,
+  openBlocked,
+  info,
+  notices,
+  theme,
+  toolbarStart,
+  toolbarEnd,
+}: Props) {
   const box = useRef<HTMLDivElement>(null);
   const drag = useRef<{ startY: number; startH: number } | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [height, setHeight] = useEditorHeight();
-  const exts = language?.extensions ?? [];
+  // File to close after the question „… schließen?“.
+  const [closing, setClosing] = useState<string | null>(null);
+  const file = workspace ? activeFile(workspace) : undefined;
+  const files = workspace?.files ?? [];
+  const multi = files.length > 1;
 
-  const onFile = async (file: File | undefined) => {
-    setError(null);
-    if (!file) return;
-    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-    if (!exts.includes(ext)) {
-      setError(`Nur ${exts.map((e) => "." + e).join(", ")}-Dateien sind für ${language?.name} erlaubt.`);
-      return;
-    }
-    if (file.size > MAX_FILE_BYTES) {
-      setError("Datei ist zu groß (max. 1 MB).");
-      return;
-    }
-    onChange((await file.text()).replace(/\r\n?/g, "\n"));
+  const onAdd = (path: string): string | null => {
+    if (!workspace || !language) return "Keine Sprache gewählt.";
+    if (files.length >= MAX_FILES) return `Höchstens ${MAX_FILES} Dateien pro Abgabe.`;
+    const problem = pathProblem(path, language, files);
+    if (problem) return problem;
+    onChange(addFile(workspace, path, newFileContent(path, language)));
+    return null;
   };
+  const onRename = (from: string, to: string): string | null => {
+    if (!workspace || !language) return "Keine Sprache gewählt.";
+    const problem = pathProblem(to, language, files, from);
+    if (problem) return problem;
+    onChange(renameFile(workspace, from, to));
+    return null;
+  };
+  const onRemove = (path: string) => {
+    if (!workspace) return;
+    const f = files.find((x) => x.path === path);
+    if (f && f.content.trim() !== "") setClosing(path);
+    else onChange(removeFile(workspace, path));
+  };
+  const targets =
+    info && info.targets.length === files.length
+      ? Object.fromEntries(files.map((f, i) => [f.path, info.targets[i]]))
+      : undefined;
+  const startLabel = language?.id === "java" ? "Startklasse" : "Startdatei";
+  const entries = multi ? (info?.entries ?? []) : [];
+  const showStart = entries.length > 1;
+  // A chosen start that no longer exists (renamed, removed) counts as automatic.
+  const chosen = workspace?.entry && entries.includes(workspace.entry) ? workspace.entry : null;
+  const startValue = chosen ?? info?.entry ?? "";
 
   const currentHeight = () => height ?? box.current?.getBoundingClientRect().height ?? 400;
 
@@ -102,45 +242,72 @@ export function CodeEditor({ language, code, onChange, theme, toolbarStart, tool
       <div className="code-toolbar">
         <div className="toolbar-group">
           {toolbarStart}
-          <button onClick={() => fileInput.current?.click()} title="Quelltext-Datei in den Editor laden">
-            Datei hochladen …
-          </button>
-          <input
-            ref={fileInput}
-            type="file"
-            accept={exts.map((e) => "." + e).join(",")}
-            hidden
-            onChange={(e) => {
-              void onFile(e.target.files?.[0]);
-              e.target.value = "";
-            }}
-          />
-          {language && (
-            <span className="muted small hide-narrow" title="So heißt die Datei im Container">
-              {language.sourceFile}
-            </span>
+          <OpenMenu onOpen={onOpen} blocked={openBlocked} />
+          {showStart && (
+            <label className="start-select small">
+              {startLabel}:
+              <select
+                value={startValue}
+                onChange={(e) => workspace && onChange({ ...workspace, entry: e.target.value || null })}
+              >
+                {startValue === "" && <option value="">– bitte wählen –</option>}
+                {entries.map((e) => (
+                  <option key={e} value={e}>
+                    {e}
+                  </option>
+                ))}
+              </select>
+            </label>
           )}
         </div>
         <div className="toolbar-group end">{toolbarEnd}</div>
       </div>
-      {(language?.id === "java" || error) && (
-        <div className="code-notes small">
-          {language?.id === "java" && (
-            <span className="muted">
-              Hinweis: Der Klassenname ist frei wählbar (z. B. wie in der Aufgabe verlangt); gestartet wird die
-              Klasse mit <code>public static void main(String[] args)</code>.
-            </span>
-          )}
-          {error && <span className="note error">{error}</span>}
-        </div>
+      <div className="code-notes small">
+        {language?.id === "java" && (
+          <span className="muted">
+            Hinweis: Der Klassenname ist frei wählbar; gestartet wird die Klasse mit{" "}
+            <code>public static void main(String[] args)</code>. Mehrere Dateien und Packages sind möglich
+            (Unterordner über den Namen, z. B. <code>bank/Konto.java</code>).
+          </span>
+        )}
+        {language?.id === "python" && multi && (
+          <span className="muted">
+            Mehrere Dateien: Module und Packages wie im Projektordner (z. B. <code>geometrie/punkt.py</code>);
+            gestartet wird <code>main.py</code> bzw. die gewählte Startdatei.
+          </span>
+        )}
+        {/* With several candidates the hint asks for a choice; once chosen it is gone. */}
+        {multi && info?.hint && !(chosen && entries.length > 1) && <span className="note warn">{info.hint}</span>}
+        {multi && info?.warnings.map((w) => <span key={w} className="note warn">{w}</span>)}
+        {notices}
+      </div>
+      {workspace && (
+        <FileTabs
+          files={files}
+          active={file?.path ?? ""}
+          onSelect={(path) => onChange({ ...workspace, active: path })}
+          onAdd={onAdd}
+          onRename={onRename}
+          onRemove={onRemove}
+          targets={targets}
+        />
       )}
-      <div className="editor" id="code-editor" ref={box} style={height === null ? undefined : { height }}>
+      <div
+        className="editor"
+        id={FILE_PANEL_ID}
+        ref={box}
+        role="tabpanel"
+        aria-labelledby={file ? fileTabId(file.path) : undefined}
+        style={height === null ? undefined : { height }}
+      >
         <Editor
           height="100%"
+          // One model per file: each keeps its own undo history.
+          path={file ? `inmemory://${language?.id ?? "code"}/${file.path}` : undefined}
           language={language?.id ?? "plaintext"}
-          value={code}
+          value={file?.content ?? ""}
           theme={theme === "dark" ? "cp-dark" : "cp-light"}
-          onChange={(v) => onChange(v ?? "")}
+          onChange={(v) => workspace && file && onChange(setContent(workspace, file.path, v ?? ""))}
           options={{
             minimap: { enabled: false },
             fontSize: 14,
@@ -177,6 +344,25 @@ export function CodeEditor({ language, code, onChange, theme, toolbarStart, tool
       >
         <span className="resizer-grip" aria-hidden="true" />
       </div>
+      {closing !== null && workspace && (
+        <Modal title="Datei schließen?" onClose={() => setClosing(null)}>
+          <p>
+            „{closing}“ wird geschlossen; der Inhalt geht verloren (Dateien auf der Festplatte bleiben unverändert).
+          </p>
+          <div className="row">
+            <button
+              className="primary"
+              onClick={() => {
+                onChange(removeFile(workspace, closing));
+                setClosing(null);
+              }}
+            >
+              Datei schließen
+            </button>
+            <button onClick={() => setClosing(null)}>Abbrechen</button>
+          </div>
+        </Modal>
+      )}
     </section>
   );
 }
