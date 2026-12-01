@@ -276,7 +276,9 @@ pub struct Stats {
     pub solution_tokens: Vec<u64>,
     /// Solution answers cut off at the token limit (`finish_reason`
     /// "length", first round and repairs). They are not compiled but
-    /// repaired with [`prompts::TRUNCATED_REPAIR`].
+    /// repaired with [`prompts::TRUNCATED_REPAIR`] – except multi-file
+    /// answers cut off in prose after complete files (see `Run::cut_off`),
+    /// which are counted here too.
     pub solutions_truncated: usize,
     /// The task asks for several files (see [`super::multi_file`]): the
     /// solutions were written and checked as files.
@@ -2171,10 +2173,15 @@ where
 
     /// The solution answer was cut off at the token limit before its code
     /// was complete. Several files run without a stop string: an answer cut
-    /// off in prose after its last closed code block is complete.
-    fn cut_off(&self, r: &ChatResponse) -> bool {
+    /// off in prose after its last closed code block is complete – if its
+    /// files can be read and (`api`: not needed) have a start; else the
+    /// rest of the files is probably missing.
+    fn cut_off(&self, r: &ChatResponse, api: bool) -> bool {
         r.finish_reason.as_deref() == Some("length")
-            && !(self.layout.is_some() && multi_file::blocks_closed(&r.content))
+            && !(self.layout.is_some()
+                && multi_file::blocks_closed(&r.content)
+                && multi_file::extract_files(&r.content, self.lang)
+                    .is_ok_and(|x| api || x.start_hint.is_none()))
     }
 
     /// Format of the solution answers.
@@ -2214,7 +2221,7 @@ where
                     self.layout
                         .as_ref()
                         .map(FileLayout::python_start)
-                        .unwrap_or_default()
+                        .unwrap_or_else(|| runner::python::DEFAULT_START.to_string())
                 ),
             };
             return Err(format!("{} {rule} ({hint})", multi_file::NO_SINGLE_START));
@@ -2533,7 +2540,7 @@ where
             };
             let done = &done;
             let checks = attempts.iter_mut().zip(answers).map(|(a, r)| async move {
-                let cut = self.cut_off(&r);
+                let cut = self.cut_off(&r, true);
                 a.set_answer(r, cut);
                 if a.fatal.is_none() {
                     if let Err(e) = self.check_api_answer(a).await {
@@ -2597,7 +2604,7 @@ where
                         };
                         match self.chat(self.solution_request(a.messages.clone())).await {
                             Ok(r) => {
-                                let cut = self.cut_off(&r);
+                                let cut = self.cut_off(&r, true);
                                 a.set_answer(r, cut);
                                 self.shared().stats.solutions_repaired += 1;
                                 if let Err(e) = self.check_api_answer(a).await {
@@ -3344,7 +3351,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             let (examples, example_mode, run_inputs, templates, done) =
                 (&examples, &example_mode, &run_inputs, &templates, &done);
             let checks = attempts.iter_mut().zip(answers).map(|(a, r)| async move {
-                let cut = run.cut_off(&r);
+                let cut = run.cut_off(&r, false);
                 a.set_answer(r, cut);
                 if a.fatal.is_none() {
                     if let Err(e) = run
@@ -3441,7 +3448,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                             };
                             match run.chat(run.solution_request(a.messages.clone())).await {
                                 Ok(r) => {
-                                    let cut = run.cut_off(&r);
+                                    let cut = run.cut_off(&r, false);
                                     a.set_answer(r, cut);
                                     run.shared().stats.solutions_repaired += 1;
                                     if let Err(e) = run
@@ -3805,7 +3812,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                         Err(_) => return Ok(None),
                     };
                     run.shared().stats.solutions_repaired += 1;
-                    if run.cut_off(&r) {
+                    if run.cut_off(&r, false) {
                         return Ok(None);
                     }
                     let Ok(program) = run.prepare(&r.content, false) else {
@@ -7861,6 +7868,29 @@ mod tests {
             .map(|c| c.messages[3].content.clone())
             .collect();
         assert_eq!(repairs.len(), 2);
+        assert!(repairs
+            .iter()
+            .all(|m| m.starts_with(prompts::TRUNCATED_REPAIR)));
+    }
+
+    #[test]
+    fn multi_file_answer_cut_off_between_files_is_truncated() {
+        // One closed file, then prose up to the limit: Main is missing, so
+        // the answer counts as cut off (repaired as too long).
+        let half = "```java\n// File: Rechner.java\npublic class Rechner { }\n```\nNun die Klasse Main: CUT_AT_LIMIT".to_string();
+        let llm = MockLlm::new(multi_model(vec![
+            half.clone(),
+            half,
+            two_files("Rechner.java", "double"),
+        ]));
+        let r = generate_with(&llm, java_req(MULTI_TASK), 3).unwrap();
+        let repairs: Vec<String> = llm
+            .calls()
+            .into_iter()
+            .filter(|c| c.prefill.is_some() && c.messages.len() > 2)
+            .map(|c| c.messages[3].content.clone())
+            .collect();
+        assert_eq!(repairs.len(), 2, "{:?}", r.confidence);
         assert!(repairs
             .iter()
             .all(|m| m.starts_with(prompts::TRUNCATED_REPAIR)));

@@ -1565,6 +1565,7 @@ mod tests {
             packages: vec!["bank".into()],
             units: vec!["Konto".into()],
             own_files: true,
+            start_file: None,
         };
         let files = SolutionFormat::Files;
         for lang in ["python", "java"] {
