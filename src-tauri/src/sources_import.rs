@@ -245,6 +245,27 @@ fn read_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Like [`read_limited`] for a file found while walking a folder: the
+/// entry may have been replaced since it was checked, so a link is not
+/// followed (Unix: `O_NOFOLLOW`) and only a regular file is read (a FIFO
+/// would block, a device never end).
+fn read_walked_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("keine normale Datei"));
+    }
+    let mut data = Vec::new();
+    file.take(limit).read_to_end(&mut data)?;
+    Ok(data)
+}
+
 fn display_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -260,6 +281,9 @@ fn is_link(meta: &fs::Metadata) -> bool {
 
 /// Reads `dir` recursively; paths get `prefix` (empty or ending in `/`).
 fn walk(col: &mut Collector, dir: &Path, prefix: &str, depth: usize) -> Result<(), String> {
+    // Never more entries than the remaining budget plus one (a huge folder
+    // is not listed completely before the limit applies).
+    let budget = MAX_ENTRIES.saturating_sub(col.examined) + 1;
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(|e| {
             format!(
@@ -267,6 +291,7 @@ fn walk(col: &mut Collector, dir: &Path, prefix: &str, depth: usize) -> Result<(
                 display_name(dir)
             )
         })?
+        .take(budget)
         .filter_map(|e| match e {
             Ok(e) => Some(e),
             Err(e) => {
@@ -306,7 +331,9 @@ fn walk(col: &mut Collector, dir: &Path, prefix: &str, depth: usize) -> Result<(
             walk(col, &entry.path(), &format!("{rel}/"), depth + 1)?;
         } else if meta.is_file() {
             let path = entry.path();
-            take_file(col, &rel, meta.len(), |limit| read_limited(&path, limit))?;
+            take_file(col, &rel, meta.len(), |limit| {
+                read_walked_file(&path, limit)
+            })?;
         } else if !is_system_name(&name) {
             col.skip(rel, "keine normale Datei – ignoriert");
         }
@@ -1211,6 +1238,24 @@ mod tests {
         assert_eq!(paths(&r), ["main.py"]);
         let skipped: Vec<&str> = r.skipped.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(skipped, ["draussen", "geheim.py"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walked_files_must_still_be_regular_files() {
+        let t = TempDir::new("fifo");
+        let target = t.file("echt.py", b"X = 1\n");
+        std::os::unix::fs::symlink(&target, t.0.join("link.py")).unwrap();
+        // A link (e.g. swapped in after the check) is not followed.
+        assert!(read_walked_file(&t.0.join("link.py"), 100).is_err());
+        assert_eq!(read_walked_file(&target, 100).unwrap(), b"X = 1\n");
+        // A FIFO neither blocks nor is read.
+        let fifo = t.0.join("pipe.py");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_walked_file(&fifo, 100).is_err());
+        let r = import(PickKind::SourceFolder, std::slice::from_ref(&t.0), "python").unwrap();
+        assert_eq!(paths(&r), ["echt.py"]);
     }
 
     #[test]
