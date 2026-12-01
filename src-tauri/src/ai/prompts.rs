@@ -22,36 +22,70 @@ pub const MAX_INPUTS: usize = 10;
 /// Longest input/output format description of the structure step.
 pub const MAX_FORMAT_CHARS: usize = 300;
 
+/// How a Java solution reads its input (or that it reads none).
+fn java_input_rule(no_input: bool) -> &'static str {
+    if no_input {
+        "The program reads no input: never use `java.util.Scanner`, \
+         `java.io.BufferedReader` or System.in."
+    } else {
+        "Read the input with `java.util.Scanner` or `java.io.BufferedReader` from \
+         System.in. Never print a prompt before reading input (no \
+         `System.out.print(\"Zahl eingeben: \")`) – prompts would end up in the output."
+    }
+}
+
+/// How a Python solution reads its input (or that it reads none).
+fn python_input_rule(no_input: bool) -> &'static str {
+    if no_input {
+        "The program reads no input: never call `input()` and never read `sys.stdin`."
+    } else {
+        "Read the input from standard input (`input()` or `sys.stdin`). Never pass a prompt \
+         string to `input()` – prompts would end up in the output."
+    }
+}
+
 /// `class_name`: Java class named by the task ([`class_name_from_task`]),
 /// else `Main`. `no_input`: the task reads no input (fixed values).
 fn language_rules(language: &str, class_name: Option<&str>, no_input: bool) -> String {
     let base = match language {
         "java" => {
             let class = class_name.unwrap_or(crate::runner::java::DEFAULT_CLASS);
-            let input = if no_input {
-                "The program reads no input: never use `java.util.Scanner`, \
-                 `java.io.BufferedReader` or System.in."
-            } else {
-                "Read the input with `java.util.Scanner` or `java.io.BufferedReader` from \
-                 System.in. Never print a prompt before reading input (no \
-                 `System.out.print(\"Zahl eingeben: \")`) – prompts would end up in the output."
-            };
             format!(
                 "Write Java 21. Put everything into `public class {class}` with \
                  `public static void main(String[] args)` (the file is {class}.java), no \
                  package declaration, no other class with a main method, only the standard \
-                 library. {input}"
+                 library. {}",
+                java_input_rule(no_input)
             )
         }
-        _ => if no_input {
-            "Write Python 3.12 using only the standard library. The program reads no input: \
-             never call `input()` and never read `sys.stdin`."
-        } else {
-            "Write Python 3.12 using only the standard library. Read the input from \
-             standard input (`input()` or `sys.stdin`). Never pass a prompt string to \
-             `input()` – prompts would end up in the output."
-        }
-        .to_string(),
+        _ => format!(
+            "Write Python 3.12 using only the standard library. {}",
+            python_input_rule(no_input)
+        ),
+    };
+    format!("{base} {FIXED_VALUES_RULE}")
+}
+
+/// Language part of a multi-file program's solution (1.2.0): every class
+/// or module in its own file, one start.
+fn multi_language_rules(language: &str, no_input: bool) -> String {
+    let base = match language {
+        "java" => format!(
+            "Write Java 21, only the standard library. Put every class into its own file named \
+             after the class (`public class Punkt` in `Punkt.java`). A class in a package lies \
+             in the package's folder and starts with its package declaration (`package bank;` \
+             in `bank/Konto.java`); classes of other packages are imported. Exactly one class \
+             has `public static void main(String[] args)`. {}",
+            java_input_rule(no_input)
+        ),
+        _ => format!(
+            "Write Python 3.12 using only the standard library. Put every module into its own \
+             file; a package is a folder with an `__init__.py`. The program starts with \
+             `main.py` in the top folder, which imports the other modules (e.g. `from \
+             geometrie.punkt import Punkt`); the other modules only define classes, functions \
+             and constants. {}",
+            python_input_rule(no_input)
+        ),
     };
     format!("{base} {FIXED_VALUES_RULE}")
 }
@@ -374,6 +408,13 @@ pub fn solution_messages(
         // (KI-Benchmark 1.1.1, „parken“).
         if ctx.no_input { STEPS_RULE } else { "" }
     );
+    push_solution_context(&mut user, task_text, ctx);
+    task_messages(task_text, &user)
+}
+
+/// The context of a solution prompt after its rules (input/output format,
+/// examples, templates), the same for one and for several files.
+fn push_solution_context(user: &mut String, task_text: &str, ctx: &SolutionContext) {
     let rules = user.len();
     if ctx.no_input {
         user.push_str(&format!("\n\n{NO_INPUT_NOTE}"));
@@ -385,7 +426,7 @@ pub fn solution_messages(
         user.push_str(&format!("\n\nInput format: {}", ctx.input_format.trim()));
     }
     if !ctx.output_format.trim().is_empty() {
-        let sep = context_separator(&user, rules);
+        let sep = context_separator(user, rules);
         user.push_str(&format!("{sep}Output format: {}", ctx.output_format.trim()));
     }
     for (i, (input, output)) in ctx.examples.iter().enumerate() {
@@ -430,7 +471,6 @@ pub fn solution_messages(
             }
         }
     }
-    task_messages(task_text, &user)
 }
 
 /// Part of every solution prompt: code only, no comments and no
@@ -609,13 +649,57 @@ pub fn code_prefill(language: &str) -> String {
 /// Generation stops at the closing fence: nothing after the code.
 pub const CODE_STOP: &str = "\n```";
 
+/// How a solution answer is written: one code block (every task until
+/// 1.1.2 and every single-file task) or one code block per file (a task
+/// asking for several files, see [`super::multi_file`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SolutionFormat {
+    #[default]
+    Single,
+    Files,
+}
+
+/// The answer sentence of a follow-up: `what` is „complete corrected
+/// program“ or „complete program“.
+fn answer_sentence(format: SolutionFormat, language: &str, what: &str) -> String {
+    match format {
+        SolutionFormat::Single => format!(
+            "Answer with the {what} in exactly one ```{} code block.",
+            fence(language)
+        ),
+        SolutionFormat::Files => format!(
+            "Answer with all files of the {what}, one ```{} code block per file, each starting \
+             with its `{} File:` line.",
+            fence(language),
+            comment_marker(language)
+        ),
+    }
+}
+
 /// Follow-up after a failed compile: the previous answer plus the
 /// compiler message (truncated).
 pub fn repair_messages(
+    conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    compiler_output: &str,
+    language: &str,
+) -> Vec<ChatMessage> {
+    repair_messages_in(
+        conversation,
+        previous_answer,
+        compiler_output,
+        language,
+        SolutionFormat::Single,
+    )
+}
+
+/// [`repair_messages`] for an answer in `format`.
+pub fn repair_messages_in(
     mut conversation: Vec<ChatMessage>,
     previous_answer: &str,
     compiler_output: &str,
     language: &str,
+    format: SolutionFormat,
 ) -> Vec<ChatMessage> {
     let mut errors: String = compiler_output.chars().take(2000).collect();
     if errors.trim().is_empty() {
@@ -623,10 +707,9 @@ pub fn repair_messages(
     }
     conversation.push(ChatMessage::assistant(previous_answer));
     conversation.push(ChatMessage::user(format!(
-        "The program does not compile:\n```\n{}\n```\nFix the error. Answer with the complete \
-         corrected program in exactly one ```{} code block.",
+        "The program does not compile:\n```\n{}\n```\nFix the error. {}",
         errors.trim_end(),
-        fence(language)
+        answer_sentence(format, language, "complete corrected program")
     )));
     conversation
 }
@@ -639,14 +722,29 @@ was complete. Write the program shorter: no comments, no explanations, no unused
 /// Follow-up after a solution answer was cut off at the token limit: the
 /// cut-off answer plus [`TRUNCATED_REPAIR`] (it was not compiled).
 pub fn truncated_repair_messages(
-    mut conversation: Vec<ChatMessage>,
+    conversation: Vec<ChatMessage>,
     previous_answer: &str,
     language: &str,
 ) -> Vec<ChatMessage> {
+    truncated_repair_messages_in(
+        conversation,
+        previous_answer,
+        language,
+        SolutionFormat::Single,
+    )
+}
+
+/// [`truncated_repair_messages`] for an answer in `format`.
+pub fn truncated_repair_messages_in(
+    mut conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    language: &str,
+    format: SolutionFormat,
+) -> Vec<ChatMessage> {
     conversation.push(ChatMessage::assistant(previous_answer));
     conversation.push(ChatMessage::user(format!(
-        "{TRUNCATED_REPAIR} Answer with the complete program in exactly one ```{} code block.",
-        fence(language)
+        "{TRUNCATED_REPAIR} {}",
+        answer_sentence(format, language, "complete program")
     )));
     conversation
 }
@@ -664,15 +762,29 @@ values given in the task as constants in the code and remove every read from sta
 
 /// Follow-up after a solution read input although the task reads none.
 pub fn no_input_repair_messages(
-    mut conversation: Vec<ChatMessage>,
+    conversation: Vec<ChatMessage>,
     previous_answer: &str,
     language: &str,
 ) -> Vec<ChatMessage> {
+    no_input_repair_messages_in(
+        conversation,
+        previous_answer,
+        language,
+        SolutionFormat::Single,
+    )
+}
+
+/// [`no_input_repair_messages`] for an answer in `format`.
+pub fn no_input_repair_messages_in(
+    mut conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    language: &str,
+    format: SolutionFormat,
+) -> Vec<ChatMessage> {
     conversation.push(ChatMessage::assistant(previous_answer));
     conversation.push(ChatMessage::user(format!(
-        "{NO_INPUT_REPAIR} Answer with the complete corrected program in exactly one ```{} \
-         code block.",
-        fence(language)
+        "{NO_INPUT_REPAIR} {}",
+        answer_sentence(format, language, "complete corrected program")
     )));
     conversation
 }
@@ -688,10 +800,27 @@ example values.";
 /// Follow-up after a solution printed the same for different inputs;
 /// `samples`: inputs with the program's output (shown to the model).
 pub fn input_ignored_repair_messages(
+    conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    language: &str,
+    samples: &[(String, String)],
+) -> Vec<ChatMessage> {
+    input_ignored_repair_messages_in(
+        conversation,
+        previous_answer,
+        language,
+        samples,
+        SolutionFormat::Single,
+    )
+}
+
+/// [`input_ignored_repair_messages`] for an answer in `format`.
+pub fn input_ignored_repair_messages_in(
     mut conversation: Vec<ChatMessage>,
     previous_answer: &str,
     language: &str,
     samples: &[(String, String)],
+    format: SolutionFormat,
 ) -> Vec<ChatMessage> {
     conversation.push(ChatMessage::assistant(previous_answer));
     let mut text = INPUT_IGNORED_REPAIR.to_string();
@@ -703,11 +832,100 @@ pub fn input_ignored_repair_messages(
         ));
     }
     text.push_str(&format!(
-        "\n\nAnswer with the complete corrected program in exactly one ```{} code block.",
-        fence(language)
+        "\n\n{}",
+        answer_sentence(format, language, "complete corrected program")
     ));
     conversation.push(ChatMessage::user(text));
     conversation
+}
+
+// --- Several files (1.2.0) ---------------------------------------------------
+
+/// Comment marker of the file header line.
+fn comment_marker(language: &str) -> &'static str {
+    match language {
+        "java" => "//",
+        _ => "#",
+    }
+}
+
+/// Answer format of a multi-file solution (see [`super::multi_file::extract_files`]).
+pub fn files_rule(language: &str) -> String {
+    let example = match language {
+        "java" => "// File: bank/Konto.java",
+        _ => "# File: geometrie/punkt.py",
+    };
+    format!(
+        "The solution consists of several files. Answer with one ```{} code block per file and \
+         nothing else. The first line of every code block is a comment with the file's path, \
+         e.g. `{example}` (this header line does not count as a comment); paths are \
+         relative, with `/` between folders and only letters, digits, `_`, `-` and `.`.",
+        fence(language)
+    )
+}
+
+/// Start of a multi-file answer: the model continues with the first path.
+pub fn files_prefill(language: &str) -> String {
+    format!(
+        "```{}\n{} File: ",
+        fence(language),
+        comment_marker(language)
+    )
+}
+
+/// What the task names about its files, as context lines (after the rules).
+fn push_layout(user: &mut String, language: &str, layout: &super::multi_file::FileLayout) {
+    let list = |names: &[String]| {
+        names
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines: Vec<String> = Vec::new();
+    if !layout.files.is_empty() {
+        lines.push(format!("Files named by the task: {}", list(&layout.files)));
+    }
+    if !layout.packages.is_empty() {
+        lines.push(format!(
+            "Packages named by the task: {}",
+            list(&layout.packages)
+        ));
+    }
+    if !layout.units.is_empty() {
+        lines.push(match language {
+            "java" => format!(
+                "Classes that go into files of their own: {}",
+                list(&layout.units)
+            ),
+            _ => format!("Modules named by the task: {}", list(&layout.units)),
+        });
+    }
+    if !lines.is_empty() {
+        user.push_str(&format!("\n\n{}", lines.join("\n")));
+    }
+}
+
+/// Messages of a solution for a program task that asks for several files
+/// (same shared prefix as every step; context as in [`solution_messages`],
+/// plus what the task names about the files).
+pub fn multi_solution_messages(
+    task_text: &str,
+    language: &str,
+    ctx: &SolutionContext,
+    layout: &super::multi_file::FileLayout,
+) -> Vec<ChatMessage> {
+    let mut user = format!(
+        "Solve the programming exercise with a complete, correct program. {} Print exactly \
+         the required output and nothing else (no prompts, no explanations, no extra spaces). \
+         {}{NO_COMMENTS_RULE}{}",
+        multi_language_rules(language, ctx.no_input),
+        files_rule(language),
+        if ctx.no_input { STEPS_RULE } else { "" }
+    );
+    push_solution_context(&mut user, task_text, ctx);
+    push_layout(&mut user, language, layout);
+    task_messages(task_text, &user)
 }
 
 // --- Step 5: test inputs ----------------------------------------------------
@@ -872,6 +1090,42 @@ pub fn api_solution_messages(
         fence(language)
     );
     api_context_lines(&mut user, ctx);
+    task_messages(task_text, &user)
+}
+
+/// Language part of a multi-file class or method solution (1.2.0).
+fn api_multi_language_rules(language: &str) -> &'static str {
+    match language {
+        "java" => {
+            "Write Java 21, only the standard library. Put every class into its own file named \
+             after the class (`public class Student` in `Student.java`); a class in a package \
+             lies in the package's folder and starts with its package declaration, and classes \
+             of other packages are imported."
+        }
+        _ => {
+            "Write Python 3.12 using only the standard library. Put every module into its own \
+             file (a package is a folder with an `__init__.py`) and define the classes and \
+             functions at module level with exactly the names from the task. No code at module \
+             level besides the definitions and imports."
+        }
+    }
+}
+
+/// Messages of a class or method solution that asks for several files
+/// (same shared prefix as every step).
+pub fn api_multi_solution_messages(
+    task_text: &str,
+    language: &str,
+    ctx: &ApiContext,
+    layout: &super::multi_file::FileLayout,
+) -> Vec<ChatMessage> {
+    let mut user = format!(
+        "{API_SOLUTION_RULES} {} {}{NO_COMMENTS_RULE}",
+        api_multi_language_rules(language),
+        files_rule(language)
+    );
+    api_context_lines(&mut user, ctx);
+    push_layout(&mut user, language, layout);
     task_messages(task_text, &user)
 }
 
@@ -1298,6 +1552,50 @@ mod tests {
                 ));
                 steps.push(("test programs", p));
             }
+        }
+        // Several files (1.2.0): solutions, their repairs, class solutions.
+        let layout = super::super::multi_file::FileLayout {
+            files: vec!["bank/Konto.java".into()],
+            packages: vec!["bank".into()],
+            units: vec!["Konto".into()],
+            own_files: true,
+        };
+        let files = SolutionFormat::Files;
+        for lang in ["python", "java"] {
+            for no_input in [false, true] {
+                let ctx = SolutionContext {
+                    input_format: "zwei Zahlen",
+                    output_format: "eine Zahl",
+                    examples: &examples,
+                    output_templates: &[],
+                    class_name: None,
+                    no_input,
+                };
+                let m = multi_solution_messages(task, lang, &ctx, &layout);
+                steps.push((
+                    "files repair",
+                    repair_messages_in(m.clone(), "```\nx\n```", "err", lang, files),
+                ));
+                steps.push((
+                    "files truncated",
+                    truncated_repair_messages_in(m.clone(), "```\nx", lang, files),
+                ));
+                steps.push((
+                    "files no input",
+                    no_input_repair_messages_in(m.clone(), "```\nx\n```", lang, files),
+                ));
+                steps.push((
+                    "files input ignored",
+                    input_ignored_repair_messages_in(m.clone(), "```\nx\n```", lang, &[], files),
+                ));
+                steps.push(("files solution", m));
+            }
+            let m = api_multi_solution_messages(task, lang, &ApiContext::default(), &layout);
+            steps.push((
+                "api files repair",
+                repair_messages_in(m.clone(), "```\nx\n```", "err", lang, files),
+            ));
+            steps.push(("api files solution", m));
         }
         for (name, m) in &steps {
             assert_eq!(m[0].role, Role::System, "{name}");
@@ -1853,5 +2151,45 @@ public class Main {",
             .unwrap()
             .iter()
             .any(|r| r == "inputConstraints"));
+    }
+
+    #[test]
+    fn multi_file_prompts() {
+        let layout = super::super::multi_file::expected_files(
+            "Legen Sie die Klasse Konto im Paket `bank` an und die Klasse Main im Paket `app`.",
+            "java",
+        );
+        let ctx = SolutionContext {
+            input_format: "Buchungen",
+            output_format: "Kontostand",
+            examples: &[],
+            output_templates: &[],
+            class_name: None,
+            no_input: false,
+        };
+        let m = multi_solution_messages("t", "java", &ctx, &layout);
+        let user = &m[1].content;
+        assert!(user.contains("one ```java code block per file"));
+        assert!(user.contains("`// File: bank/Konto.java`"));
+        assert!(user.contains("Exactly one class has `public static void main"));
+        assert!(!user.contains("no package declaration"));
+        assert!(user.contains(NO_COMMENTS_RULE));
+        assert!(user.contains("\n\nInput format: Buchungen\nOutput format: Kontostand"));
+        assert!(user.ends_with("Packages named by the task: `bank`, `app`"));
+        let m = multi_solution_messages("t", "python", &ctx, &layout);
+        assert!(m[1].content.contains("`# File: geometrie/punkt.py`"));
+        assert!(m[1].content.contains("starts with `main.py`"));
+        assert_eq!(files_prefill("java"), "```java\n// File: ");
+        assert_eq!(files_prefill("python"), "```python\n# File: ");
+        let r = repair_messages_in(m, "a", "err", "python", SolutionFormat::Files);
+        assert!(r[3].content.ends_with(
+            "Answer with all files of the complete corrected program, one ```python code block \
+             per file, each starting with its `# File:` line."
+        ));
+        let m = api_multi_solution_messages("t", "java", &ApiContext::default(), &layout);
+        assert!(m[1]
+            .content
+            .starts_with(&format!("{}{API_SOLUTION_RULES}", shared_prefix("t"))));
+        assert!(m[1].content.contains("Put every class into its own file"));
     }
 }
