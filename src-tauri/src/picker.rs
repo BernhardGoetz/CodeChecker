@@ -26,6 +26,25 @@ pub enum PickKind {
     Model,
     /// One or more `.gguf` files for a catalog entry (all parts).
     ModelParts,
+    /// One or more source files of a submission (`.java`, `.py`).
+    SourceFiles,
+    /// The folder of a submission (read recursively, see `sources_import`).
+    SourceFolder,
+    /// A ZIP file with a submission (read in memory only).
+    SourceZip,
+    /// Files, folders or a ZIP dropped onto the window. Only the backend
+    /// creates such selections (from the window's drag-and-drop event).
+    Dropped,
+}
+
+impl PickKind {
+    /// Selections of these kinds are submissions (`import_sources`).
+    pub const SOURCES: [PickKind; 4] = [
+        PickKind::SourceFiles,
+        PickKind::SourceFolder,
+        PickKind::SourceZip,
+        PickKind::Dropped,
+    ];
 }
 
 /// Answer of the dialog command.
@@ -130,7 +149,8 @@ pub fn selection(token: &str, kinds: &[PickKind]) -> Result<Selection, String> {
         .get(token, kinds, Instant::now())
 }
 
-/// Dialog title and filter for `kind`; `model_name` for model parts.
+/// Dialog title and filter for `kind`; `model_name` for model parts. A
+/// folder dialog has no filter (empty list).
 pub fn dialog_spec(
     kind: PickKind,
     model_name: Option<&str>,
@@ -154,6 +174,17 @@ pub fn dialog_spec(
             "KI-Modell (GGUF)",
             vec!["gguf"],
         ),
+        PickKind::SourceFiles => (
+            "Quelltext-Dateien öffnen".into(),
+            "Quelltext (Java, Python)",
+            crate::runner::languages::LANGUAGES
+                .iter()
+                .flat_map(|l| l.extensions.iter().copied())
+                .collect(),
+        ),
+        PickKind::SourceFolder => ("Ordner der Abgabe öffnen".into(), "", Vec::new()),
+        PickKind::SourceZip => ("ZIP-Datei öffnen".into(), "ZIP-Archiv", vec!["zip"]),
+        PickKind::Dropped => ("Abgabe öffnen".into(), "", Vec::new()),
     }
 }
 
@@ -221,5 +252,31 @@ mod tests {
         assert_eq!(ext, ["gguf"]);
         let json = serde_json::to_string(&PickKind::ModelParts).unwrap();
         assert_eq!(json, "\"modelParts\"");
+    }
+
+    #[test]
+    fn source_dialogs() {
+        let (title, _, ext) = dialog_spec(PickKind::SourceFiles, None);
+        assert_eq!(title, "Quelltext-Dateien öffnen");
+        assert_eq!(ext, ["py", "java"]);
+        let (_, _, ext) = dialog_spec(PickKind::SourceFolder, None);
+        assert!(ext.is_empty());
+        let (_, _, ext) = dialog_spec(PickKind::SourceZip, None);
+        assert_eq!(ext, ["zip"]);
+        for (kind, name) in [
+            (PickKind::SourceFiles, "\"sourceFiles\""),
+            (PickKind::SourceFolder, "\"sourceFolder\""),
+            (PickKind::SourceZip, "\"sourceZip\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), name);
+        }
+        // A source token is not accepted by other imports and vice versa.
+        let mut store = Store::new();
+        let t0 = Instant::now();
+        store.insert("s".into(), sel(PickKind::SourceZip, &["/a.zip"]), t0);
+        assert!(store.get("s", &PickKind::SOURCES, t0).is_ok());
+        assert!(store.get("s", &[PickKind::TaskDocument], t0).is_err());
+        store.insert("d".into(), sel(PickKind::TaskDocument, &["/a.pdf"]), t0);
+        assert!(store.get("d", &PickKind::SOURCES, t0).is_err());
     }
 }

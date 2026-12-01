@@ -8,6 +8,7 @@ pub mod engine;
 pub mod picker;
 pub mod proc_guard;
 pub mod runner;
+pub mod sources_import;
 
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, RunEvent, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -30,6 +31,12 @@ pub const OCR_FIX_EVENT: &str = "ocr-fix-progress";
 pub const VARIATION_EVENT: &str = "variation-progress";
 /// Event name for model download/import progress.
 pub const MODELS_EVENT: &str = "models-progress";
+/// Event name for files, folders or a ZIP dropped onto the window (payload:
+/// [`picker::Picked`], the token is for `import_sources`).
+pub const SOURCES_DROPPED_EVENT: &str = "sources-dropped";
+/// Event name while something is dragged over the window (payload: `true`
+/// on enter, `false` on leave or drop).
+pub const SOURCES_DRAG_EVENT: &str = "sources-drag";
 
 #[tauri::command]
 async fn docker_status() -> docker_detect::DockerStatus {
@@ -153,23 +160,28 @@ async fn pick_files(
         }
         _ => None,
     };
+    if kind == picker::PickKind::Dropped {
+        return Err("Diese Auswahl entsteht nur durch Ziehen ins Fenster.".into());
+    }
     let (title, filter, extensions) =
         picker::dialog_spec(kind, catalog_id.as_ref().map(|m| m.name.as_str()));
-    let dialog = app
-        .dialog()
-        .file()
-        .set_parent(&window)
-        .set_title(title)
-        .add_filter(filter, &extensions);
+    let mut dialog = app.dialog().file().set_parent(&window).set_title(title);
+    if !extensions.is_empty() {
+        dialog = dialog.add_filter(filter, &extensions);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    if kind == picker::PickKind::ModelParts {
-        dialog.pick_files(move |files| {
-            let _ = tx.send(files);
-        });
-    } else {
-        dialog.pick_file(move |file| {
+    match kind {
+        picker::PickKind::ModelParts | picker::PickKind::SourceFiles => {
+            dialog.pick_files(move |files| {
+                let _ = tx.send(files);
+            })
+        }
+        picker::PickKind::SourceFolder => dialog.pick_folder(move |dir| {
+            let _ = tx.send(dir.map(|d| vec![d]));
+        }),
+        _ => dialog.pick_file(move |file| {
             let _ = tx.send(file.map(|f| vec![f]));
-        });
+        }),
     }
     let Some(files) = rx.await.map_err(|e| e.to_string())? else {
         return Ok(None);
@@ -213,6 +225,51 @@ async fn import_task_document(
     })
     .await
     .map_err(|e| docs::DocsError::Invalid(format!("Interner Fehler beim Import: {e}")))?
+}
+
+/// Imports a submission (files, folder, ZIP or dropped items) chosen with
+/// `pick_files` or dropped onto the window; `language` is the language
+/// selected in the app (the files' language wins). Reads files, so on a
+/// blocking thread. See `sources_import.rs`.
+#[tauri::command]
+async fn import_sources(
+    token: String,
+    language: String,
+) -> Result<sources_import::ImportedSources, String> {
+    let selection = picker::selection(&token, &picker::PickKind::SOURCES)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        sources_import::import(selection.kind, &selection.paths, &language)
+    })
+    .await
+    .map_err(|e| format!("Interner Fehler beim Import: {e}"))?
+}
+
+/// Files, folders or a ZIP dropped onto the window: the paths come from
+/// the operating system (not from the webview) and are kept behind a
+/// token like a dialog selection; the webview gets the token and the names.
+fn on_drag_drop(window: &tauri::Window, event: &tauri::DragDropEvent) {
+    match event {
+        tauri::DragDropEvent::Enter { .. } => {
+            let _ = window.emit(SOURCES_DRAG_EVENT, true);
+        }
+        tauri::DragDropEvent::Leave => {
+            let _ = window.emit(SOURCES_DRAG_EVENT, false);
+        }
+        tauri::DragDropEvent::Drop { paths, .. } => {
+            let _ = window.emit(SOURCES_DRAG_EVENT, false);
+            if paths.is_empty() {
+                return;
+            }
+            if let Ok(picked) = picker::remember(picker::Selection {
+                kind: picker::PickKind::Dropped,
+                catalog_id: None,
+                paths: paths.clone(),
+            }) {
+                let _ = window.emit(SOURCES_DROPPED_EVENT, picked);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Hardware, models (catalog and imported), selection and whether the AI
@@ -442,6 +499,11 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(drop) = event {
+                on_drag_drop(window, drop);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             docker_status,
             get_engine,
@@ -454,6 +516,7 @@ pub fn run() {
             update_images,
             pick_files,
             import_task_document,
+            import_sources,
             ai_status,
             download_model,
             import_model,
