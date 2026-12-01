@@ -54,7 +54,9 @@ cargo test --test ki_bench -- --ignored --nocapture
 Weitere Variablen: `KI_BENCH_RUNS` (Läufe je Aufgabe, Standard 3),
 `KI_BENCH_SEED` (erster Seed, Standard 1), `KI_BENCH_TASKS`
 (z. B. `time,py-summe`), `KI_BENCH_SOLUTIONS` (Standard 3),
-`KI_BENCH_TIMEOUT_S` (je Lauf, Standard 3600). Läufe, die schon in der
+`KI_BENCH_TIMEOUT_S` (je Lauf, Standard 3600), `KI_BENCH_TASKS_DIR` (Ordner mit
+Aufgabendateien statt `tasks/`, z. B. für einen kurzen Versuch mit einer eigenen
+Aufgabe). Läufe, die schon in der
 Ergebnisdatei stehen (gleiche Aufgabe und Seed), werden übersprungen; ein
 abgebrochener Benchmark setzt also einfach fort. Auf einer CPU mit 4 Kernen
 dauert ein Lauf einige Minuten, alle 11 Aufgaben × 3 Seeds einige Stunden;
