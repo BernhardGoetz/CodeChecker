@@ -526,8 +526,9 @@ mod tests {
         ));
     }
 
-    /// Every task text of the KI-Benchmark: only bankaccount and backwards
-    /// are class/method tasks; every program task stays a program task.
+    /// Every task text of the KI-Benchmark: only bankaccount, py-bankkonto,
+    /// java-klassen-mehrdatei and backwards are class/method tasks; every
+    /// program task stays a program task.
     #[test]
     fn benchmark_tasks_keep_their_kind() {
         let dir =
@@ -543,7 +544,9 @@ mod tests {
             let name = task["name"].as_str().unwrap();
             let kind = api_task_kind(task["text"].as_str().unwrap());
             let expected = match name {
-                "bankaccount" => Some(ApiKind::ClassOnly),
+                "bankaccount" | "py-bankkonto" | "java-klassen-mehrdatei" => {
+                    Some(ApiKind::ClassOnly)
+                }
                 "backwards" => Some(ApiKind::MethodDemo),
                 _ => None,
             };

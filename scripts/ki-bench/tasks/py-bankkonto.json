@@ -1,0 +1,25 @@
+{
+  "name": "py-bankkonto",
+  "language": "python",
+  "kind": "api_test",
+  "text": "Bankkonto\n\nSchreiben Sie die Klasse Bankkonto. Ein Bankkonto hat einen Inhaber (Attribut inhaber) und einen Kontostand (Attribut kontostand, am Anfang 0). Der Konstruktor erhält den Namen des Inhabers. Die Beträge sind ganze Zahlen.\n\nImplementieren Sie die folgenden Methoden:\n- einzahlen(betrag): Ist der Betrag größer als 0, wird er zum Kontostand addiert und der Text „Neuer Kontostand: <kontostand>“ zurückgegeben, sonst der Text „Ungültiger Betrag“.\n- abheben(betrag): Ist der Betrag nicht größer als 0, wird „Ungültiger Betrag“ zurückgegeben. Ist der Betrag größer als der Kontostand, wird nichts abgehoben und „Nicht genug Guthaben“ zurückgegeben. Sonst wird der Betrag abgezogen und „Neuer Kontostand: <kontostand>“ zurückgegeben.\n- get_kontostand(): gibt den Kontostand zurück.",
+  "reference": "Klasse Bankkonto ohne Konsolen-Ein-/Ausgabe (siehe reference_files). Erwartet: Testprogramme, die erwarteten Ausgaben werden gegen reference_files geprüft.",
+  "reference_files": {
+    "bankkonto.py": "class Bankkonto:\n    def __init__(self, inhaber):\n        self.inhaber = inhaber\n        self.kontostand = 0\n\n    def einzahlen(self, betrag):\n        if betrag <= 0:\n            return \"Ungültiger Betrag\"\n        self.kontostand += betrag\n        return f\"Neuer Kontostand: {self.kontostand}\"\n\n    def abheben(self, betrag):\n        if betrag <= 0:\n            return \"Ungültiger Betrag\"\n        if betrag > self.kontostand:\n            return \"Nicht genug Guthaben\"\n        self.kontostand -= betrag\n        return f\"Neuer Kontostand: {self.kontostand}\"\n\n    def get_kontostand(self):\n        return self.kontostand\n"
+  },
+  "note": "Neu in 1.2.0-e2 (P5): Klassen-Aufgabe in Python (Gegenstück zu bankaccount).",
+  "checks": [
+    {
+      "program": "k = Bankkonto(\"Anna\")\nprint(k.einzahlen(100))\nprint(k.abheben(30))\nprint(k.get_kontostand())\n",
+      "expected": "Neuer Kontostand: 100\nNeuer Kontostand: 70\n70\n"
+    },
+    {
+      "program": "k = Bankkonto(\"Ben\")\nprint(k.einzahlen(0))\nprint(k.einzahlen(-5))\nprint(k.abheben(10))\nprint(k.abheben(-1))\nprint(k.inhaber, k.kontostand)\n",
+      "expected": "Ungültiger Betrag\nUngültiger Betrag\nNicht genug Guthaben\nUngültiger Betrag\nBen 0\n"
+    },
+    {
+      "program": "k = Bankkonto(\"Cem\")\nk.einzahlen(50)\nprint(k.abheben(50))\nprint(k.abheben(1))\n",
+      "expected": "Neuer Kontostand: 0\nNicht genug Guthaben\n"
+    }
+  ]
+}

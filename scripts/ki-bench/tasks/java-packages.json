@@ -1,0 +1,32 @@
+{
+  "name": "java-packages",
+  "language": "java",
+  "kind": "program",
+  "multi_file": true,
+  "text": "Kontobuchungen mit Paketen\n\nDie Klasse Konto liegt im Paket `bank` (Datei bank/Konto.java). Sie speichert einen Kontostand (ganze Zahl, am Anfang 0) und hat die Methoden einzahlen(int betrag), abheben(int betrag) und getKontostand(). Eine Abhebung, die den Kontostand unter 0 bringen würde, wird nicht ausgeführt. Die Klasse Main im Paket `app` (Datei app/Main.java) importiert bank.Konto. Sie liest zuerst die Anzahl n der Buchungen und dann n Zeilen der Form „E 100“ (Einzahlung) oder „A 30“ (Abhebung). Am Ende gibt sie den Kontostand aus.\n\nBeispiel\nEingabe:\n3\nE 100\nA 30\nA 100\nAusgabe:\n70",
+  "reference": "import sys\nd = sys.stdin.read().split()\nn = int(d[0])\ns = 0\nfor i in range(n):\n    t, b = d[1 + 2 * i], int(d[2 + 2 * i])\n    if t == 'E':\n        s += b\n    elif s - b >= 0:\n        s -= b\nprint(s)\n",
+  "note": "Neu in 1.2.0-e2 (P5): zwei Pakete (bank, app) mit import; Start voll qualifiziert (app.Main). Text wie der Smoke-Test aus P4, ergänzt um getKontostand() und den import.",
+  "solution_start": "app.Main",
+  "solution_files": {
+    "bank/Konto.java": "package bank;\n\npublic class Konto {\n    private int kontostand = 0;\n\n    public void einzahlen(int betrag) {\n        kontostand += betrag;\n    }\n\n    public void abheben(int betrag) {\n        if (kontostand - betrag >= 0) {\n            kontostand -= betrag;\n        }\n    }\n\n    public int getKontostand() {\n        return kontostand;\n    }\n}\n",
+    "app/Main.java": "package app;\n\nimport bank.Konto;\nimport java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        int n = sc.nextInt();\n        Konto k = new Konto();\n        for (int i = 0; i < n; i++) {\n            String art = sc.next();\n            int betrag = sc.nextInt();\n            if (art.equals(\"E\")) {\n                k.einzahlen(betrag);\n            } else {\n                k.abheben(betrag);\n            }\n        }\n        System.out.println(k.getKontostand());\n    }\n}\n"
+  },
+  "checks": [
+    {
+      "input": "3\nE 100\nA 30\nA 100\n",
+      "expected": "70\n"
+    },
+    {
+      "input": "1\nA 5\n",
+      "expected": "0\n"
+    },
+    {
+      "input": "4\nE 10\nA 10\nE 7\nA 3\n",
+      "expected": "4\n"
+    },
+    {
+      "input": "0\n",
+      "expected": "0\n"
+    }
+  ]
+}

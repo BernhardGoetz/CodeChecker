@@ -746,6 +746,34 @@ mod tests {
         }
     }
 
+    /// The multi-file tasks of the KI-Benchmark (1.2.0-e2) are recognised
+    /// in their language, with at least the files of the reference.
+    #[test]
+    fn multi_file_benchmark_tasks_are_recognised() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ki-bench/tasks");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let task: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            if task["multi_file"].as_bool() != Some(true) {
+                continue;
+            }
+            let lang = task["language"].as_str().unwrap();
+            let l = expected_files(task["text"].as_str().unwrap(), lang);
+            assert!(l.is_multi(), "{}: {l:?}", task["name"]);
+            if let Some(files) = task["reference_files"].as_object() {
+                assert!(l.file_count() >= files.len(), "{}: {l:?}", task["name"]);
+            }
+            seen += 1;
+        }
+        assert!(seen >= 5, "{seen}");
+    }
+
     #[test]
     fn negations_are_whole_words() {
         // „Bewohner“ contains „ohne“, but negates nothing.

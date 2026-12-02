@@ -1,0 +1,28 @@
+{
+  "name": "java-klassen-mehrdatei",
+  "language": "java",
+  "kind": "api_test",
+  "multi_file": true,
+  "text": "Kursverwaltung\n\nImplementieren Sie die folgenden drei Klassen, jede Klasse in einer eigenen Datei (Student.java, Kurs.java, Notenliste.java).\n\na) Die Klasse Student hat die Attribute String name und int matrikelnummer, einen Konstruktor Student(String name, int matrikelnummer) und die Getter getName() und getMatrikelnummer().\nb) Die Klasse Kurs hat die Attribute String titel und int maxTeilnehmer und speichert die angemeldeten Studenten. Konstruktor: Kurs(String titel, int maxTeilnehmer). Methoden:\n- getTitel() gibt den Titel zurück.\n- boolean anmelden(Student s) meldet den Studenten an und gibt true zurück. Ist der Kurs voll oder ist schon ein Student mit derselben Matrikelnummer angemeldet, wird niemand angemeldet und false zurückgegeben.\n- int anzahlTeilnehmer() gibt die Zahl der angemeldeten Studenten zurück.\nc) Die Klasse Notenliste speichert Noten (ganze Zahlen). Methoden:\n- boolean eintragen(int note) trägt die Note ein, wenn sie zwischen 1 und 5 liegt, und gibt true zurück; sonst wird nichts eingetragen und false zurückgegeben.\n- int anzahl() gibt die Zahl der eingetragenen Noten zurück.\n- int besteNote() gibt die kleinste eingetragene Note zurück, bei einer leeren Liste 0.\n- int anzahlBestanden() gibt zurück, wie viele Noten 4 oder besser sind.",
+  "reference": "Klassen Student, Kurs und Notenliste ohne Konsolen-Ein-/Ausgabe (siehe reference_files). Erwartet: Testprogramme (CodePrueferTest), die erwarteten Ausgaben werden gegen reference_files geprüft.",
+  "reference_files": {
+    "Student.java": "public class Student {\n    private String name;\n    private int matrikelnummer;\n\n    public Student(String name, int matrikelnummer) {\n        this.name = name;\n        this.matrikelnummer = matrikelnummer;\n    }\n\n    public String getName() {\n        return name;\n    }\n\n    public int getMatrikelnummer() {\n        return matrikelnummer;\n    }\n}\n",
+    "Kurs.java": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class Kurs {\n    private String titel;\n    private int maxTeilnehmer;\n    private List<Student> teilnehmer = new ArrayList<>();\n\n    public Kurs(String titel, int maxTeilnehmer) {\n        this.titel = titel;\n        this.maxTeilnehmer = maxTeilnehmer;\n    }\n\n    public String getTitel() {\n        return titel;\n    }\n\n    public boolean anmelden(Student s) {\n        if (teilnehmer.size() >= maxTeilnehmer) {\n            return false;\n        }\n        for (Student t : teilnehmer) {\n            if (t.getMatrikelnummer() == s.getMatrikelnummer()) {\n                return false;\n            }\n        }\n        teilnehmer.add(s);\n        return true;\n    }\n\n    public int anzahlTeilnehmer() {\n        return teilnehmer.size();\n    }\n}\n",
+    "Notenliste.java": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class Notenliste {\n    private List<Integer> noten = new ArrayList<>();\n\n    public boolean eintragen(int note) {\n        if (note < 1 || note > 5) {\n            return false;\n        }\n        noten.add(note);\n        return true;\n    }\n\n    public int anzahl() {\n        return noten.size();\n    }\n\n    public int besteNote() {\n        int beste = 0;\n        for (int n : noten) {\n            if (beste == 0 || n < beste) {\n                beste = n;\n            }\n        }\n        return beste;\n    }\n\n    public int anzahlBestanden() {\n        int k = 0;\n        for (int n : noten) {\n            if (n <= 4) {\n                k++;\n            }\n        }\n        return k;\n    }\n}\n"
+  },
+  "note": "Neu in 1.2.0-e2 (P5): Klassen-Aufgabe mit drei Klassen in eigenen Dateien; Testprogramme laufen gegen die Mehrdatei-Referenz.",
+  "checks": [
+    {
+      "program": "Kurs k = new Kurs(\"Java\", 2);\nSystem.out.println(k.getTitel());\nSystem.out.println(k.anmelden(new Student(\"Anna\", 1)));\nSystem.out.println(k.anmelden(new Student(\"Ben\", 1)));\nSystem.out.println(k.anmelden(new Student(\"Cem\", 2)));\nSystem.out.println(k.anmelden(new Student(\"Dana\", 3)));\nSystem.out.println(k.anzahlTeilnehmer());\n",
+      "expected": "Java\ntrue\nfalse\ntrue\nfalse\n2\n"
+    },
+    {
+      "program": "Notenliste n = new Notenliste();\nSystem.out.println(n.besteNote());\nSystem.out.println(n.eintragen(0));\nSystem.out.println(n.eintragen(6));\nSystem.out.println(n.eintragen(5));\nSystem.out.println(n.eintragen(2));\nSystem.out.println(n.eintragen(4));\nSystem.out.println(n.anzahl());\nSystem.out.println(n.besteNote());\nSystem.out.println(n.anzahlBestanden());\n",
+      "expected": "0\nfalse\nfalse\ntrue\ntrue\ntrue\n3\n2\n2\n"
+    },
+    {
+      "program": "public class CodePrueferTest {\n    public static void main(String[] args) {\n        Student s = new Student(\"Eva\", 42);\n        System.out.println(s.getName() + \" \" + s.getMatrikelnummer());\n    }\n}\n",
+      "expected": "Eva 42\n"
+    }
+  ]
+}
