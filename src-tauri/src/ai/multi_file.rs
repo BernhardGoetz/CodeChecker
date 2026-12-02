@@ -241,7 +241,8 @@ fn bare_word(w: &str) -> (&str, bool) {
     let quoted = w.trim_start_matches(['(', '[']).starts_with(QUOTES);
     let b = w.trim_matches(|c: char| QUOTES.contains(&c) || "()[],;:!?{}<>".contains(c));
     let b = b.strip_suffix('.').unwrap_or(b);
-    let b = b.trim_matches(|c: char| QUOTES.contains(&c));
+    // „(Datei Notenliste.java).“: the bracket before the full stop.
+    let b = b.trim_matches(|c: char| QUOTES.contains(&c) || "()[],;:!?{}<>".contains(c));
     (b, quoted)
 }
 
@@ -448,6 +449,37 @@ with a comment line naming its file.";
 pub const NO_FILES: &str = "No code block found in the answer.";
 
 /// Repair message (English) for a program without a single start.
+/// The files the task names (`layout.files`) that a solution lacks: a
+/// file counts as present with the same path or in a folder of its own
+/// (`Main.java` as `app/Main.java`), ignoring case. Only file names written
+/// in the task count – class and module names may be guesses – and no
+/// `__init__.py`. Pure.
+pub fn missing_files(layout: &FileLayout, files: &[SourceFile]) -> Vec<String> {
+    layout
+        .files
+        .iter()
+        // An empty `__init__.py` is optional (namespace package).
+        .filter(|want| !want.ends_with("__init__.py"))
+        .filter(|want| {
+            let want = want.to_lowercase();
+            !files.iter().any(|f| {
+                let p = f.path.to_lowercase();
+                p == want || p.ends_with(&format!("/{want}")) || want.ends_with(&format!("/{p}"))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// English repair reason for [`missing_files`].
+pub fn missing_files_reason(missing: &[String]) -> String {
+    format!(
+        "The task asks for these files, but the answer does not contain them: {}. Write every \
+         requested file, one code block per file.",
+        missing.join(", ")
+    )
+}
+
 pub const NO_SINGLE_START: &str = "The files do not form one program with a single start.";
 
 /// Path in a header line: `// File: bank/Konto.java`, `# file: a/b.py`,
@@ -772,6 +804,41 @@ mod tests {
             seen += 1;
         }
         assert!(seen >= 5, "{seen}");
+    }
+
+    /// Regression 1.2.0-e2: „(Datei Notenliste.java).“ was not read, and
+    /// answers without some of the named files were accepted.
+    #[test]
+    fn named_files_must_all_be_there() {
+        let l = expected_files(
+            "Jede Klasse in einer eigenen Datei (Student.java, Kurs.java, Notenliste.java).",
+            "java",
+        );
+        assert_eq!(l.files, ["Student.java", "Kurs.java", "Notenliste.java"]);
+        let f = |p: &str| SourceFile::new(p, "");
+        assert_eq!(
+            missing_files(&l, &[f("Student.java"), f("kurs.java")]),
+            ["Notenliste.java"]
+        );
+        assert!(missing_files(
+            &l,
+            &[f("Student.java"), f("Kurs.java"), f("Notenliste.java")]
+        )
+        .is_empty());
+        // A folder of its own counts, and so does a shorter path.
+        let l = expected_files(
+            "Die Klasse Main (Datei app/Main.java) und Konto.java.",
+            "java",
+        );
+        assert!(missing_files(&l, &[f("app/Main.java"), f("bank/Konto.java")]).is_empty());
+        assert_eq!(missing_files(&l, &[f("Main.java")]), ["Konto.java"]);
+        // `__init__.py` is optional (namespace package).
+        let l = expected_files(
+            "Das Package geometrie (geometrie/__init__.py, geometrie/punkt.py) und main.py.",
+            "python",
+        );
+        assert!(missing_files(&l, &[f("geometrie/punkt.py"), f("main.py")]).is_empty());
+        assert!(missing_files_reason(&["Kurs.java".into()]).contains("Kurs.java"));
     }
 
     #[test]

@@ -1249,6 +1249,26 @@ pub fn drop_contradicted_templates(
     (kept, dropped)
 }
 
+/// The templates together must describe a verified example of the sheet:
+/// if an example's output does not fit them (e.g. one line of the output
+/// has no template, because the model's template for it was discarded),
+/// the verbatim input/output pair wins and all templates are dropped –
+/// otherwise every correct solution would fail the example. Returns the
+/// kept templates and the number dropped.
+pub fn drop_incomplete_templates(
+    templates: Vec<OutputTemplate>,
+    examples: &[Example],
+) -> (Vec<OutputTemplate>, usize) {
+    if examples
+        .iter()
+        .any(|e| template::check_output(&templates, &e.output).is_some())
+    {
+        let n = templates.len();
+        return (Vec::new(), n);
+    }
+    (templates, 0)
+}
+
 /// Whether the task reads input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputNeed {
@@ -2212,6 +2232,12 @@ where
             };
         }
         let x = multi_file::extract_files(answer, self.lang)?;
+        if let Some(layout) = self.layout.as_ref() {
+            let missing = multi_file::missing_files(layout, &x.files);
+            if !missing.is_empty() {
+                return Err(multi_file::missing_files_reason(&missing));
+            }
+        }
         if let Some(hint) = x.start_hint.as_ref().filter(|_| !api) {
             let rule = match self.lang.id {
                 "java" => "Exactly one class must have `public static void main(String[] args)`."
@@ -3193,12 +3219,13 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             drop_contradicted_templates(report.templates, &report.from_model, &declared, &examples);
         // Templates never become examples or tests.
         let (examples, template_examples) = drop_template_examples(examples, &templates);
+        let (templates, incomplete) = drop_incomplete_templates(templates, &examples);
         {
             let mut s = run.shared();
             s.stats.examples_found = examples.len();
             s.stats.examples_discarded = discarded + template_examples;
             s.stats.templates_found = templates.len();
-            s.stats.templates_discarded = report.discarded + contradicted;
+            s.stats.templates_discarded = report.discarded + contradicted + incomplete;
             s.stats.templates_merged = report.merged;
             s.stats.phase_ms.structure = ms(phase.elapsed());
         }
@@ -6271,6 +6298,39 @@ mod tests {
             "{:?}",
             r.confidence
         );
+    }
+
+    /// Regression 1.2.0-e2 (`java-warenkorb-mehrdatei`): the template of the
+    /// third output line („Zu zahlen: <Betrag nach dem Gutschein>“) was
+    /// discarded (placeholder with spaces), the other two stayed – every
+    /// correct solution then failed the sheet's example. A verified example
+    /// that does not fit the templates drops them all.
+    #[test]
+    fn templates_contradicting_an_example_are_dropped() {
+        let t = |text: &str, p: &str| OutputTemplate {
+            text: text.into(),
+            placeholders: vec![p.into()],
+        };
+        let templates = vec![
+            t("Artikel: <Anzahl>", "<Anzahl>"),
+            t("Summe: <Summe>", "<Summe>"),
+        ];
+        let ex = |output: &str| Example {
+            input: "2\nBrot 250 2\nMilch 119 3\n300".into(),
+            output: output.into(),
+        };
+        let (kept, dropped) = drop_incomplete_templates(
+            templates.clone(),
+            &[ex("Artikel: 5\nSumme: 857\nZu zahlen: 557")],
+        );
+        assert!(kept.is_empty());
+        assert_eq!(dropped, 2);
+        // An example the templates describe keeps them; so does no example.
+        let (kept, dropped) =
+            drop_incomplete_templates(templates.clone(), &[ex("Artikel: 5\nSumme: 857")]);
+        assert_eq!((kept.len(), dropped), (2, 0));
+        let (kept, dropped) = drop_incomplete_templates(templates, &[]);
+        assert_eq!((kept.len(), dropped), (2, 0));
     }
 
     fn no_input_structure() -> String {
