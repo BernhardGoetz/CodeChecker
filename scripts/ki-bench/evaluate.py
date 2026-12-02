@@ -35,9 +35,17 @@ einer davon passt. Kategorien wie bei Programm-Aufgaben; ohne Docker
 "ungeprüft". Ältere Läufe (ohne Feld "taskKind") werden mit "previous_kind"
 der Aufgabe bewertet, damit alte Ergebnisdateien unverändert auswerten.
 
+Selbstprüfung der Aufgaben (--check-tasks): "checks" einer Aufgabe nennt
+Eingaben mit erwarteter Ausgabe (Programm-Aufgaben) bzw. Testprogramme mit
+erwarteter Ausgabe (api_test). Geprüft werden die Referenz ("reference" bzw.
+"reference_files") und, falls vorhanden, die Musterlösung aus mehreren Dateien
+"solution_files" (Start "solution_start": Java-Klasse voll qualifiziert,
+Python-Datei) im Runner-Image.
+
 Aufruf (nur Standardbibliothek):
   python3 -I scripts/ki-bench/evaluate.py ERGEBNIS.jsonl [...]
   python3 -I scripts/ki-bench/evaluate.py --compare vorher.jsonl nachher.jsonl
+  python3 -I scripts/ki-bench/evaluate.py --check-tasks
   Optionen: --tasks VERZEICHNIS, --details (abweichende Tests zeigen)
 """
 
@@ -272,6 +280,107 @@ class ApiReference:
             shutil.rmtree(root, ignore_errors=True)
 
 
+SOLUTION_SCRIPT = r"""
+cd /work && cp -r /src/sol/. /work/ || exit 3
+if [ "$LANG_ID" = java ]; then
+  find /work -name '*.java' > /tmp/files
+  javac -J-Xmx256m -encoding UTF-8 -d /work @/tmp/files 2>/tmp/err || { echo "@@SOL_FAIL $(base64 -w0 /tmp/err)"; exit 0; }
+fi
+for f in /src/in/*; do
+  n=$(basename "$f")
+  if [ "$LANG_ID" = java ]; then
+    timeout 10 java -Xmx256m -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp /work "$START" <"$f" >/tmp/out 2>/tmp/err
+  else
+    timeout 10 python -u "$START" <"$f" >/tmp/out 2>/tmp/err
+  fi
+  echo "@@T $n run $? $(base64 -w0 /tmp/out)"
+done
+"""
+
+
+def run_solution(task, inputs):
+    """Führt die Musterlösung aus mehreren Dateien ("solution_files") im
+    Runner-Image mit jeder Eingabe aus: Liste von (Exit-Code, Ausgabe)."""
+    language = task["language"]
+    root = tempfile.mkdtemp(prefix="ki-bench-sol-")
+    try:
+        for rel, content in task["solution_files"].items():
+            path = os.path.join(root, "sol", rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+        os.makedirs(os.path.join(root, "in"))
+        for i, stdin in enumerate(inputs):
+            with open(os.path.join(root, "in", f"i{i + 1}"), "w", encoding="utf-8") as f:
+                f.write(stdin)
+        for dirpath, dirnames, filenames in os.walk(root):
+            os.chmod(dirpath, 0o755)
+            for fn in filenames:
+                os.chmod(os.path.join(dirpath, fn), 0o644)
+        cmd = ["docker", "run", "--rm", "--network", "none", "--read-only",
+               "--tmpfs", "/work:rw,size=64m,mode=1777", "--tmpfs", "/tmp:rw,size=16m,mode=1777",
+               "--user", "1000:1000", "--memory", "512m", "--pids-limit", "64", "-w", "/work",
+               "-v", f"{root}:/src:ro", "-e", f"LANG_ID={language}",
+               "-e", f"START={task['solution_start']}", ApiReference.image(language),
+               "sh", "-c", SOLUTION_SCRIPT]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        results = {}
+        for line in p.stdout.splitlines():
+            if line.startswith("@@SOL_FAIL"):
+                err = base64.b64decode(line.split(" ", 1)[1] if " " in line else "").decode()
+                raise RuntimeError(f"Musterlösung von {task['name']} übersetzt nicht: {err}")
+            if line.startswith("@@T "):
+                parts = line.split(" ")
+                data = base64.b64decode(parts[4] if len(parts) > 4 else "").decode("utf-8", "replace")
+                results[parts[1]] = (int(parts[3]), data)
+        return [results.get(f"i{i + 1}", (None, f"kein Ergebnis (Docker: {p.stderr.strip()[:200]})"))
+                for i in range(len(inputs))]
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def check_tasks(tasks, ref, api):
+    """Prüft die Referenzen der Aufgaben gegen ihre "checks"; Rückgabe: Zahl der Fehler."""
+    errors = 0
+    for name, task in tasks.items():
+        checks = task.get("checks")
+        if not checks:
+            continue
+        kind = task.get("kind")
+        problems = []
+        if kind == "api_test":
+            if not api.docker_ok():
+                print(f"- {name}: ungeprüft (kein Docker)")
+                continue
+            programs = [c["program"] for c in checks]
+            for c, per_variant in zip(checks, api.outputs(name, programs)):
+                for v, (k, code, out) in enumerate(per_variant):
+                    if k != "run" or code != 0 or normalize(out) != normalize(c["expected"]):
+                        problems.append(f"Referenz {v}, Testprogramm {c['program']!r}: {k} {code} {out!r}")
+        else:
+            for c in checks:
+                code, out = ref.output(name, c["input"])
+                if code != 0 or normalize(out) != normalize(c["expected"]):
+                    problems.append(f"reference, Eingabe {c['input']!r}: Exit {code}, {out!r}")
+            if task.get("solution_files"):
+                if not api.docker_ok():
+                    problems.append("solution_files ungeprüft (kein Docker)")
+                else:
+                    outs = run_solution(task, [c["input"] for c in checks])
+                    for c, (code, out) in zip(checks, outs):
+                        if code != 0 or normalize(out) != normalize(c["expected"]):
+                            problems.append(f"solution_files, Eingabe {c['input']!r}: Exit {code}, {out!r}")
+        extra = f" + {len(task['solution_files'])} Dateien" if task.get("solution_files") else ""
+        if problems:
+            errors += len(problems)
+            print(f"- {name}: FEHLER")
+            for pr in problems:
+                print(f"    {pr}")
+        else:
+            print(f"- {name}: {len(checks)} Prüfungen bestanden ({kind}{extra})")
+    return errors
+
+
 def task_kind(run, task):
     """Art der Aufgabe für diesen Lauf (ältere Läufe: previous_kind)."""
     if task is None:
@@ -457,12 +566,18 @@ def main():
     ap.add_argument("--compare", nargs=2, metavar=("VORHER", "NACHHER"))
     ap.add_argument("--tasks", default=os.path.join(HERE, "tasks"))
     ap.add_argument("--details", action="store_true", help="abweichende Tests anzeigen")
+    ap.add_argument("--check-tasks", action="store_true",
+                    help="Referenzen der Aufgaben gegen ihre \"checks\" prüfen")
     args = ap.parse_args()
-    if not args.files and not args.compare:
-        ap.error("JSONL-Datei(en) oder --compare angeben")
+    if not args.files and not args.compare and not args.check_tasks:
+        ap.error("JSONL-Datei(en), --compare oder --check-tasks angeben")
     tasks = load_tasks(args.tasks)
     ref = Reference(tasks)
     api = ApiReference(tasks)
+    if args.check_tasks:
+        print("\n## Selbstprüfung der Aufgaben\n")
+        if check_tasks(tasks, ref, api):
+            sys.exit(1)
     for path in args.files:
         runs = load_runs(path)
         print_table(label_of(path, runs), summarize(runs, tasks, ref, args.details, api),
