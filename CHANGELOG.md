@@ -65,6 +65,13 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   zur Reparatur an die KI zurück. Testprogramme für Klassen-Aufgaben laufen auch gegen
   Lösungen aus mehreren Dateien. Die Musterlösung zeigt jede Datei mit ihrem Pfad; der
   Variationstest ist bei mehreren Dateien noch nicht möglich und wird übersprungen.
+- KI-Benchmark (für die Entwicklung): sechs neue Aufgaben für Abgaben aus mehreren
+  Dateien und Klassen-Aufgaben – mehrere Klassen mit `Main` im Default-Package, Java-Pakete
+  mit `import`, ein Python-Modul neben `main.py`, ein Python-Package, drei Klassen in
+  eigenen Dateien mit Testprogrammen und eine Python-Klasse `Bankkonto` mit
+  Testprogrammen. Jede Aufgabe hat Prüfungen ihrer Referenz (`checks`), die
+  `evaluate.py --check-tasks` ausführt, bei Programm-Aufgaben auch mit einer Musterlösung
+  aus mehreren Dateien im Runner-Image.
 - Neuer Prüfstatus „Testprogramm passt nicht zum Code“ mit verständlicher Meldung, z. B.
   „Methode deposit(int) fehlt in BankAccount oder hat eine andere Signatur.“, „Klasse
   Konto nicht gefunden“ oder „Konstruktor BankAccount(String) … hat andere Parameter“.
@@ -88,6 +95,16 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 - „Datei hochladen …“ heißt jetzt „Öffnen“ (Dateiauswahl im Hintergrundprozess wie beim
   Aufgabenblatt). Eine einzelne Datei wird geprüft wie bisher (gleiche Dateinamen und
   Befehle); der Variationstest wird bei mehreren Dateien mit Hinweis übersprungen.
+- KI: Passt ein wörtlich gefundenes Beispiel des Aufgabenblatts nicht zu den erkannten
+  Ausgabevorlagen (etwa weil die Vorlage einer Zeile wie „Zu zahlen: <Betrag nach dem
+  Gutschein>“ wegen der Leerzeichen im Platzhalter verworfen wurde), verwirft die KI die
+  Vorlagen und prüft die Lösungen nur am Beispiel. Vorher fiel dort jede richtige
+  Musterlösung durch, und es entstanden keine Testfälle.
+- KI: Fehlt einer Musterlösung aus mehreren Dateien eine Datei, die der Aufgabentext
+  nennt (z. B. `Notenliste.java`), geht sie mit diesem Hinweis zur Reparatur an die KI
+  zurück, statt mit den vorhandenen Dateien weiterzulaufen; eine leere `__init__.py`
+  bleibt optional. Dateinamen in Klammern am Satzende („(… Notenliste.java).“) werden
+  jetzt erkannt.
 - KI-Benchmark: Aufgabenart `api_test` mit Referenzklassen (`reference_files`);
   `evaluate.py` führt die erzeugten Testprogramme im Runner-Image gegen die Referenz
   aus. `bankaccount` und `backwards` sind jetzt `api_test`; ältere Ergebnisdateien

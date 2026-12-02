@@ -27,6 +27,22 @@ Prompts und Pipeline vorher/nachher verglichen werden können.
   Pflicht, ohne Docker zählt der Lauf als `ungeprüft`. Läufe aus Versionen vor
   1.2.0 (ohne Feld `taskKind`) werden nach `previous_kind` bewertet, damit
   alte Ergebnisdateien unverändert auswerten.
+- Aufgaben für mehrere Dateien (ab 1.2.0-e2, `"multi_file": true`):
+  `java-warenkorb-mehrdatei` (drei Klassen + `Main` im Default-Package, jede in
+  einer eigenen Datei), `java-packages` (`bank/Konto.java` und `app/Main.java`
+  mit `import`), `py-module` (Modul neben `main.py`), `py-package` (Package mit
+  `__init__.py` und zwei Modulen) als `program`, dazu `java-klassen-mehrdatei`
+  (drei Klassen in eigenen Dateien) und `py-bankkonto` als `api_test`. Bei
+  Programm-Aufgaben bleibt `reference` das Python-Programm; `solution_files`
+  (mit `solution_start`, Java voll qualifiziert, Python Startdatei) ist eine
+  Musterlösung aus mehreren Dateien, mit der sich die Aufgabe selbst prüfen
+  lässt. Freigegebene Schwelle: mindestens Gelb und korrekt in 2 von 3 Seeds.
+- `checks` (optional): Prüfungen der Referenzen – Eingabe und erwartete
+  Ausgabe (`program`) bzw. Testprogramm und erwartete Ausgabe (`api_test`).
+  `python3 -I scripts/ki-bench/evaluate.py --check-tasks` führt sie aus
+  (Referenz, Referenz-Varianten und `solution_files` im Runner-Image) und
+  endet bei einer Abweichung mit Exit-Code 1. Neue Aufgaben damit prüfen,
+  bevor sie gemessen werden.
 - `src-tauri/tests/ki_bench.rs`: der Lauf (`#[ignore]`), schreibt je Lauf
   eine JSON-Zeile nach `src-tauri/target/ki-bench/<label>.jsonl`.
 - `evaluate.py`: prüft die erzeugten Tests gegen die Referenzen.
@@ -59,7 +75,7 @@ Aufgabendateien statt `tasks/`, z. B. für einen kurzen Versuch mit einer eigene
 Aufgabe). Läufe, die schon in der
 Ergebnisdatei stehen (gleiche Aufgabe und Seed), werden übersprungen; ein
 abgebrochener Benchmark setzt also einfach fort. Auf einer CPU mit 4 Kernen
-dauert ein Lauf einige Minuten, alle 11 Aufgaben × 3 Seeds einige Stunden;
+dauert ein Lauf einige Minuten, alle 17 Aufgaben × 3 Seeds einige Stunden (Mehrdatei-Aufgaben dauern länger);
 am besten mit `nohup … > bench.log 2>&1 &` starten.
 
 Die Seeds machen die Anfragen wiederholbar, aber nicht bitgenau: parallele
