@@ -969,6 +969,10 @@ impl Sandbox {
         let config = ExecConfig {
             cmd: Some(vec!["sh".into(), "-c".into(), "kill -9 -1".into()]),
             user: Some(SANDBOX_USER.to_string()),
+            // Podman refuses an exec without any attached stream („must
+            // provide at least one stream to attach to“); Docker accepts it.
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
             ..Default::default()
         };
         if let Ok(created) = self.docker.create_exec(&self.id, config).await {
