@@ -370,15 +370,19 @@ const SAMPLES: &[Sample] = &[
 async fn pipeline_on_sample_tasks() {
     setup_images();
     let cancel = CancellationToken::new();
-    let solutions: usize = std::env::var("CODE_PRUEFER_TEST_SOLUTIONS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
+    // At most three (llama slots and sandbox containers, see
+    // llama::MAX_PARALLEL_REQUESTS and docker::MAX_SANDBOXES).
+    let solutions: usize = llama::server_slots(
+        std::env::var("CODE_PRUEFER_TEST_SOLUTIONS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3),
+    );
     // As in the app: one slot per solution (they are requested together
-    // with "n") plus one for the inputs.
+    // with "n"), at most three; the inputs wait for a free slot.
     let endpoint = llama::ensure_running(
         &model(),
-        solutions + 1,
+        llama::server_slots(solutions),
         ChatTemplate::FromModel,
         &cancel,
         |m| eprintln!("{m}"),

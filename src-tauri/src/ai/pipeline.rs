@@ -4152,7 +4152,7 @@ pub async fn run(
     // Start value of the remaining time: the speeds of the last run of this
     // model, else conservative defaults.
     let settings = Settings {
-        solutions: model.solutions as usize,
+        solutions: super::llama::server_slots(model.solutions as usize),
         repair_rounds: 1,
         speeds: Some(super::models::load_speeds(&model.id).unwrap_or_else(eta::default_speeds)),
     };

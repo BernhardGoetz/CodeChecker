@@ -206,7 +206,7 @@ async fn ki_bench() {
     let label = env("KI_BENCH_LABEL").unwrap_or_else(|| "bench".into());
     let runs: u64 = env_num("KI_BENCH_RUNS", 3);
     let first_seed: u64 = env_num("KI_BENCH_SEED", 1);
-    let solutions: usize = env_num("KI_BENCH_SOLUTIONS", 3);
+    let solutions: usize = llama::server_slots(env_num("KI_BENCH_SOLUTIONS", 3));
     let timeout = Duration::from_secs(env_num("KI_BENCH_TIMEOUT_S", 3600));
     let tasks = load_tasks();
     assert!(!tasks.is_empty(), "keine Aufgaben gefunden");
@@ -247,7 +247,7 @@ async fn ki_bench() {
             // runs with the same model and slots).
             let endpoint = llama::ensure_running(
                 &model,
-                solutions + 1,
+                llama::server_slots(solutions),
                 ChatTemplate::FromModel,
                 &server_cancel,
                 |m| eprintln!("  [Modell] {m}"),
