@@ -72,7 +72,7 @@ Code-Prüfer – Hinweise zu Drittanbieter-Software / Third-party notices
 
 7. Podman (nur Windows-Installer, Ordner "podman")
    Offizieller Podman-Installer für Windows
-   "podman-installer-windows-amd64.msi", Version 5.8.6, unverändert und
+   "podman-installer-windows-amd64.msi", Version 6.2.1, unverändert und
    mit der Signatur des Podman-Projekts (SHA-256 gepinnt in
    scripts/fetch-podman-installer.sh), https://podman.io/
    Quelle: https://github.com/podman-container-tools/podman (früher

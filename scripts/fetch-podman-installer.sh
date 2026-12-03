@@ -6,19 +6,22 @@
 #
 #   scripts/fetch-podman-installer.sh [Zielordner]
 #
-# Podman 5.8 statt 6.x: Podman 6.0 unterstützt Windows 10 nicht mehr
-# (Release-Notes 6.0.0), der Code-Prüfer schon. Der Installer wird von der App
+# Podman >= 6.2: Nur Maschinen, die Podman ab 6.2 anlegt, bekommen unter
+# WSL >= 2.9/3.x die cgroup-Controller (memory, pids, cpu), die die Sandbox
+# braucht (Release-Notes 6.2.0: natives systemd in der WSL-Maschine; Podman
+# #29966/#29749). Podman 6 setzt Windows 11 voraus (6.0 hat Windows 10
+# gestrichen) und WSL >= 2.5.1. Der Installer wird von der App
 # bzw. dem NSIS-Installer still für den aktuellen Benutzer installiert
 # (msiexec /quiet MSIINSTALLPERUSER=1 MACHINE_PROVIDER=wsl, dokumentiert in
-# Podmans build_windows.md, Tag v5.8.6, Abschnitt „Test the Windows installer“).
+# Podmans build_windows.md, Tag v6.2.1, Abschnitt „Test the Windows installer“).
 # Der Zielordner (Standard: src-tauri/resources/podman) wird geleert.
 set -euo pipefail
 
 # Muss zu PODMAN_VERSION und MSI_SHA256 in src-tauri/src/podman_setup.rs
 # passen (Unit-Test).
-version="5.8.6"
+version="6.2.1"
 asset="podman-installer-windows-amd64.msi"
-sha256="40ae91d07cb0a56fb71fe62badbbeeaa6683b4db4c8dfd1f824e95cd77f7261b"
+sha256="f53a29fccb6ff1ae999c293c20f340bdc13f7dfb1e6359fe7e67e7d2da5fa23c"
 # containers/podman leitet seit 2026 auf podman-container-tools/podman um.
 base="https://github.com/podman-container-tools/podman/releases/download/v${version}"
 license_url="https://raw.githubusercontent.com/podman-container-tools/podman/v${version}/LICENSE"

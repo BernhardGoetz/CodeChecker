@@ -14,7 +14,7 @@
 ; installation.
 ;
 ; Silent MSI installation as documented by Podman (build_windows.md at tag
-; v5.8.6, section "Test the Windows installer"):
+; v6.2.1, section "Test the Windows installer"):
 ;   msiexec /package <msi> /l*v <log> /quiet MSIINSTALLPERUSER=1 MACHINE_PROVIDER=wsl
 ; msiexec is started via its absolute path in the system folder.
 ;

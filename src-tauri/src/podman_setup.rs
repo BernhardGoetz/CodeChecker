@@ -3,11 +3,14 @@
 //!
 //! The installer is the official MSI of the Podman release pinned here (and
 //! in `scripts/fetch-podman-installer.sh`, checked by a test). It lies in the
-//! resource folder `podman/` of Windows release builds. Podman 5.8 is used
-//! on purpose: Podman 6.0 dropped Windows 10, which the Code-Prüfer supports.
+//! resource folder `podman/` of Windows release builds. Podman 6.2 or newer
+//! on purpose: only machines created by Podman >= 6.2 get cgroup controllers
+//! (memory, pids, cpu) on WSL >= 2.9/3.x (native systemd in the WSL machine,
+//! release notes 6.2.0; Podman issues #29966/#29749). Podman 6 needs Windows 11
+//! (6.0 removed Windows 10 support) and WSL >= 2.5.1.
 //!
 //! Silent installation as documented by Podman (`build_windows.md` at tag
-//! v5.8.6, section „Test the Windows installer“):
+//! v6.2.1, section „Test the Windows installer“):
 //! `msiexec /package <msi> /l*v <log> /quiet MSIINSTALLPERUSER=1 MACHINE_PROVIDER=wsl`
 //! – a per-user installation (`%LOCALAPPDATA%\Programs\Podman`) that needs
 //! no administrator rights.
@@ -20,11 +23,27 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Podman release of the bundled installer.
-pub const PODMAN_VERSION: &str = "5.8.6";
+pub const PODMAN_VERSION: &str = "6.2.1";
+/// Oldest Podman whose new WSL machines get the cgroup controllers on WSL
+/// >= 2.9/3.x (see module docs); older ones are upgraded by the repair.
+pub const MIN_PODMAN: (u32, u32, u32) = (6, 2, 0);
+
+/// Version from `podman --version` („podman version 5.8.6“, also
+/// „podman.exe version 6.2.1-dev“). Pure, unit-tested.
+pub fn parse_podman_version(output: &str) -> Option<(u32, u32, u32)> {
+    let v = output.split_whitespace().last()?;
+    let mut parts = v.split(['.', '-', '+']).map(|p| p.parse::<u32>().ok());
+    Some((
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ))
+}
+
 /// File name in the resource folder [`RESOURCE_DIR`].
 pub const MSI_FILE: &str = "podman-installer-windows-amd64.msi";
 /// SHA-256 of [`MSI_FILE`] (from the release's `shasums`).
-pub const MSI_SHA256: &str = "40ae91d07cb0a56fb71fe62badbbeeaa6683b4db4c8dfd1f824e95cd77f7261b";
+pub const MSI_SHA256: &str = "f53a29fccb6ff1ae999c293c20f340bdc13f7dfb1e6359fe7e67e7d2da5fa23c";
 /// Resource folder of the installer.
 pub const RESOURCE_DIR: &str = "podman";
 
@@ -45,6 +64,24 @@ static INSTALLING: AtomicBool = AtomicBool::new(false);
 /// Sets the app's resource folder (called once at app start).
 pub fn init(resource_dir: PathBuf) {
     let _ = RESOURCES.set(resource_dir);
+}
+
+/// Whether `podman` lies in the per-user installation folder
+/// `%LOCALAPPDATA%\Programs\Podman` (where the bundled MSI installs to).
+pub fn is_per_user_install(podman: &Path) -> bool {
+    std::env::var_os("LOCALAPPDATA").is_some_and(|local| {
+        let dir = PathBuf::from(local).join("Programs").join("Podman");
+        podman.parent().is_some_and(|p| same_dir(p, &dir))
+    })
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .to_lowercase()
+        .trim_end_matches(['\\', '/'])
+        == b.to_string_lossy()
+            .to_lowercase()
+            .trim_end_matches(['\\', '/'])
 }
 
 /// The bundled installer, if this build has one (Windows release builds).
@@ -113,12 +150,23 @@ fn system32(program: &str) -> PathBuf {
 /// is the checked one) and runs msiexec quietly for the current user. The
 /// MSI log stays in `work_dir` (`podman-install.log`).
 pub async fn install(work_dir: &Path) -> Result<Installed, String> {
+    install_inner(work_dir, false).await
+}
+
+/// Like [`install`], but also over an older Podman (upgrade by the MSI),
+/// used by the repair when the installed Podman is older than
+/// [`MIN_PODMAN`].
+pub async fn upgrade(work_dir: &Path) -> Result<Installed, String> {
+    install_inner(work_dir, true).await
+}
+
+async fn install_inner(work_dir: &Path, upgrade: bool) -> Result<Installed, String> {
     let msi = bundled_installer().ok_or_else(|| {
         "Diese Version des Code-Prüfers enthält keinen Podman-Installer. Bitte Podman von \
          https://podman.io/ installieren."
             .to_string()
     })?;
-    if crate::engine::podman_path().is_some() {
+    if !upgrade && crate::engine::podman_path().is_some() {
         return Ok(Installed::Done);
     }
     if INSTALLING.swap(true, Ordering::SeqCst) {
@@ -184,7 +232,7 @@ async fn run_msiexec(_msi: &Path, _log: &Path) -> Result<Installed, String> {
 }
 
 /// Lines of `wsl --status` that mean WSL2 cannot run machines (the same
-/// texts Podman checks in `pkg/machine/wsl/wutil`, v5.8.6).
+/// texts Podman checks in `pkg/machine/wsl/wutil`, unchanged in v6.2.1).
 const WSL_NOT_READY: &[&str] = &[
     "kernel file is not found",
     "The Windows Subsystem for Linux is not installed",
@@ -251,6 +299,36 @@ pub async fn wsl_missing() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_user_folder_is_compared_without_case_and_trailing_slash() {
+        assert!(same_dir(
+            Path::new(r"C:\Users\Nutzer\AppData\Local\Programs\Podman\"),
+            Path::new(r"c:\users\nutzer\appdata\local\programs\podman"),
+        ));
+        assert!(!same_dir(
+            Path::new(r"C:\Program Files\RedHat\Podman"),
+            Path::new(r"C:\Users\Nutzer\AppData\Local\Programs\Podman"),
+        ));
+    }
+
+    #[test]
+    fn podman_versions_are_parsed() {
+        assert_eq!(
+            parse_podman_version("podman version 5.8.6\n"),
+            Some((5, 8, 6))
+        );
+        assert_eq!(
+            parse_podman_version("podman.exe version 6.2.1-dev"),
+            Some((6, 2, 1))
+        );
+        assert_eq!(parse_podman_version("podman version 6.2"), Some((6, 2, 0)));
+        assert_eq!(parse_podman_version("kaputt"), None);
+        assert!(parse_podman_version("podman version 5.8.6").unwrap() < MIN_PODMAN);
+        assert!(parse_podman_version("podman version 6.2.1").unwrap() >= MIN_PODMAN);
+        // The bundled Podman itself is new enough.
+        assert!(parse_podman_version(PODMAN_VERSION).unwrap() >= MIN_PODMAN);
+    }
 
     #[test]
     fn msiexec_arguments_are_the_documented_ones() {
