@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Exportiert die Runner-Images als gzip-komprimierte `docker save`-Archive,
-# die Release-Builds im Installationspaket mitliefern
+# Exportiert die Runner-Images als gzip-komprimierte Archive im
+# Docker-Archive-Format (`podman save --format docker-archive`), die
+# Release-Builds im Installationspaket mitliefern
 # (src-tauri/tauri.release.conf.json -> <Ressourcenordner>/images/).
 #
 #   scripts/export-image-archives.sh <amd64|arm64> [Zielordner]
 #
 # Umgebungsvariablen:
-#   MODE=build (Standard)  Images lokal aus images/<sprache> bauen
+#   MODE=build (Standard)  Images lokal aus images/<sprache> bauen (podman build)
 #   MODE=pull              das veröffentlichte Image per Digest von GHCR holen
 #                          (Release-Workflow: identische Digests wie online);
 #                          benötigt IMAGE_DIGEST und genau eine Sprache
 #   IMAGE_DIGEST=sha256:…  Digest (Manifest-Liste) des gepushten Images; je
 #                          Plattform wird das zugehörige Manifest per Digest
-#                          gezogen (benötigt docker buildx)
+#                          gezogen (benötigt skopeo)
 #   LANGUAGES="python java"
 #   IMAGE_REGISTRY=ghcr.io/<owner>  (Standard: IMAGE_REGISTRY aus languages.rs)
 #
@@ -61,8 +62,12 @@ command -v jq >/dev/null || {
   echo "jq wird benötigt." >&2
   exit 1
 }
-if [ "$mode" = pull ] && ! docker buildx version >/dev/null 2>&1; then
-  echo "MODE=pull benötigt docker buildx (imagetools)." >&2
+command -v podman >/dev/null || {
+  echo "podman wird benötigt." >&2
+  exit 1
+}
+if [ "$mode" = pull ] && ! command -v skopeo >/dev/null; then
+  echo "MODE=pull benötigt skopeo." >&2
   exit 1
 fi
 
@@ -74,9 +79,9 @@ sha256_of() {
   fi
 }
 
-# Image-IDs, unter denen eine Engine das Archiv führt: Manifest-Digest
-# (Docker mit containerd-Image-Store) bzw. Config-Digest (klassischer
-# Docker-Store, Podman).
+# Image-IDs, unter denen eine Engine das Archiv führt: Config-Digest
+# (Podman, klassischer Docker-Store) bzw. Manifest-Digest aus einer
+# index.json (OCI-Layout; ältere Archive aus Docker mit containerd-Store).
 image_ids_of() {
   {
     tar -xzOf "$1" index.json 2>/dev/null | jq -r '.manifests[].digest' || true
@@ -91,7 +96,7 @@ image_ids_of() {
 # ein einzelnes Manifest, wird er unverändert genutzt.
 platform_digest() {
   local raw pd
-  raw="$(docker buildx imagetools inspect --raw "$1")" || return 1
+  raw="$(skopeo inspect --raw "docker://$1")" || return 1
   if ! jq -e '.manifests | type == "array"' >/dev/null <<<"$raw"; then
     printf '%s\n' "${1##*@}"
     return
@@ -120,21 +125,23 @@ for lang in $languages; do
   file="$out/code-pruefer-$lang-$arch.tar.gz"
   echo "==> $ref ($arch) -> $file"
   if [ "$mode" = pull ]; then
-    # Pull per Plattform-Digest statt per Index-Digest: Der klassische
-    # Docker-Image-Store hält je Referenz nur eine Plattformvariante, ein
-    # zweiter Pull von <repo>@<Index-Digest> für die andere Plattform
-    # scheitert mit "cannot overwrite digest" (moby/moby#43188).
+    # Pull per Plattform-Digest statt per Index-Digest: So landet genau
+    # das Manifest der gewünschten Architektur im Store, und das Archiv
+    # enthält dieselbe Config wie das Image auf GHCR.
     pdigest="$(platform_digest "$repo@$digest" "$arch")"
-    docker pull --platform "linux/$arch" "$repo@$pdigest"
-    docker tag "$repo@$pdigest" "$ref"
+    podman pull --platform "linux/$arch" "$repo@$pdigest"
+    podman tag "$repo@$pdigest" "$ref"
   else
-    docker build --platform "linux/$arch" -t "$ref" "$root/images/$lang"
+    podman build --platform "linux/$arch" -t "$ref" "$root/images/$lang"
   fi
-  docker save --platform "linux/$arch" "$ref" | gzip -6 > "$file.tmp"
+  # docker-archive (manifest.json mit RepoTags) laden Podman und Docker;
+  # das Standardformat von `podman save` ist ebenfalls docker-archive, es
+  # wird hier ausdrücklich gesetzt.
+  podman save --format docker-archive "$ref" | gzip -6 > "$file.tmp"
   if [ "$mode" = pull ]; then
     # Referenzen dieser Plattform wieder entfernen, damit die nächste
     # Plattform (gleiche Engine) nicht mit ihnen kollidiert.
-    docker image rm "$ref" "$repo@$pdigest" >/dev/null 2>&1 || true
+    podman image rm "$ref" "$repo@$pdigest" >/dev/null 2>&1 || true
   fi
   # Plausibilitätsprüfung: Archiv lesbar und mit der erwarteten Referenz.
   tar -xzOf "$file.tmp" manifest.json | grep -q "\"$ref\"" || {
