@@ -13,7 +13,7 @@ Dieses Programm ist für Schülerinnen, Schüler und Studierende gedacht (und f�
 
 ## About (English summary)
 
-Code-Prüfer is a free desktop application for Windows and macOS that checks programming exercises (Python and Java) locally against test cases: each program runs in an isolated Docker or Podman container without network access, and no code ever leaves the computer. Optional AI features use a local model (llama.cpp) to suggest test cases. The project is open source under the [MIT License](LICENSE); see the [Code signing policy](#code-signing-policy) ([`docs/CODE_SIGNING_POLICY.md`](docs/CODE_SIGNING_POLICY.md)) for what is signed, the team roles and the privacy policy.
+Code-Prüfer is a free desktop application for Windows and macOS that checks programming exercises (Python and Java) locally against test cases: each program runs in an isolated Podman container without network access, and no code ever leaves the computer. Optional AI features use a local model (llama.cpp) to suggest test cases. The project is open source under the [MIT License](LICENSE); see the [Code signing policy](#code-signing-policy) ([`docs/CODE_SIGNING_POLICY.md`](docs/CODE_SIGNING_POLICY.md)) for what is signed, the team roles and the privacy policy.
 
 ---
 
@@ -62,9 +62,9 @@ Die KI ist nur eine Hilfe. Ob dein Code richtig ist, entscheidet immer das **tat
 |---|---|
 | **Betriebssystem** | **Windows**: ein aktuelles Windows 10 oder 11 (64 Bit). Der Code-Prüfer nutzt zum Lesen von Bildern und PDF-Dateien Funktionen, die Windows selbst mitbringt (`Windows.Media.Ocr` für die Texterkennung und `Windows.Data.Pdf` für PDF-Seiten). Dein Windows muss diese Funktionen haben; eine bestimmte Build-Nummer ist im Programm nicht festgelegt. **macOS**: ebenfalls aktuell. Dort nutzt das Programm die Apple-Funktionen *Vision* (Texterkennung) und *PDFKit* (PDF-Seiten). Es gibt Installationsdateien für Apple Silicon und Intel-Macs. |
 | **Prozessor** | Muss **Virtualisierung** unterstützen (nur Windows, siehe Abschnitt 3). Fast alle Prozessoren der letzten Jahre können das. |
-| **Container-Programm** | **Docker Desktop** (empfohlen) oder **Podman**. Unter Windows kann der Installer des Code-Prüfers die gewählte Engine für dich installieren. |
-| **Arbeitsspeicher (RAM)** | Mindestens **8 GB**, bzw. so viel, dass dein Betriebssystem auch mit Docker/Podman im Hintergrund noch flüssig läuft. Für die **KI-Funktionen** brauchst du mindestens **12 GB** (z. B. 16 GB), siehe unten. Mit weniger zeigt die App, dass die KI auf diesem Rechner nicht verfügbar ist; das Prüfen ohne KI funktioniert weiter. |
-| **Speicherplatz** | Etwa **10 GB** frei (Code-Prüfer mit den Java-/Python-Umgebungen, Docker Desktop bzw. Podman und das KI-Modell mit ca. 4,4 GB). |
+| **Container-Programm** | **Podman** (Open Source). Unter Windows bringt der Installer des Code-Prüfers Podman mit und installiert es auf Wunsch für dich – ohne Administratorrechte. Docker Desktop wird ab Version 1.2.0 nicht mehr unterstützt. |
+| **Arbeitsspeicher (RAM)** | Mindestens **8 GB**, bzw. so viel, dass dein Betriebssystem auch mit Podman im Hintergrund noch flüssig läuft. Für die **KI-Funktionen** brauchst du mindestens **12 GB** (z. B. 16 GB), siehe unten. Mit weniger zeigt die App, dass die KI auf diesem Rechner nicht verfügbar ist; das Prüfen ohne KI funktioniert weiter. |
+| **Speicherplatz** | Etwa **10 GB** frei (Code-Prüfer mit den Java-/Python-Umgebungen, Podman mit seiner Podman-Maschine und das KI-Modell mit ca. 4,4 GB). |
 | **Internet** | Nur zum Installieren, zum Herunterladen des KI-Modells und für Updates. Zum Prüfen von Code brauchst du **kein** Internet. |
 
 **Welches KI-Modell braucht die App?**
@@ -85,12 +85,12 @@ Hat dein Prozessor kein sogenanntes *AVX2* (eine Rechenfunktion), warnt dich die
 Zuerst ein paar Begriffe, damit du weißt, wozu das alles nötig ist:
 
 - **Container:** Eine Art „Mini-Computer im Computer“. Er ist von deinem echten Windows (bzw. macOS) streng abgetrennt. Der Code-Prüfer startet dein Programm *darin*. Dein Programm kann so nichts auf deinem Rechner kaputt machen und hat kein Internet.
-- **Container-Engine:** Das Programm, das solche Container verwaltet und startet. Der Code-Prüfer unterstützt zwei: **Docker Desktop** (empfohlen, die Voreinstellung) und **Podman**.
-- **Virtualisierung:** Eine Fähigkeit deines Prozessors, „virtuelle“ Computer zu betreiben. Docker und Podman brauchen sie. Sie kann im Windows oder im **BIOS/UEFI** (dem Grundprogramm deines Computers, das vor Windows startet) ausgeschaltet sein.
-- **WSL 2:** „Windows-Subsystem für Linux, Version 2“. Eine Windows-Funktion, auf der Docker Desktop und Podman unter Windows aufbauen.
+- **Container-Engine:** Das Programm, das solche Container verwaltet und startet. Der Code-Prüfer nutzt **Podman** (Open Source, Apache-2.0). Docker Desktop wird ab Version 1.2.0 nicht mehr unterstützt.
+- **Virtualisierung:** Eine Fähigkeit deines Prozessors, „virtuelle“ Computer zu betreiben. Podman braucht sie. Sie kann im Windows oder im **BIOS/UEFI** (dem Grundprogramm deines Computers, das vor Windows startet) ausgeschaltet sein.
+- **WSL 2:** „Windows-Subsystem für Linux, Version 2“. Eine Windows-Funktion, auf der Podman unter Windows aufbaut.
 - **Admin-Rechte:** Für einige Schritte brauchst du Administratorrechte. Auf einem Schulrechner darfst du das vielleicht nicht – frag dann deine IT-Betreuung.
 
-**Gute Nachricht:** Du musst Docker oder Podman **nicht vorher selbst installieren**. Der Installer des Code-Prüfers übernimmt das auf Wunsch für dich (Windows, siehe Schritt 1).
+**Gute Nachricht:** Du musst Podman **nicht vorher selbst installieren**. Der Windows-Installer des Code-Prüfers bringt die offizielle Podman-Version mit und installiert sie auf Wunsch für dich (siehe Schritt 1).
 
 ### Windows
 
@@ -104,46 +104,38 @@ Zuerst ein paar Begriffe, damit du weißt, wozu das alles nötig ist:
    - Klicke auf **„Weitere Informationen“**.
    - Dann erscheint der Knopf **„Trotzdem ausführen“**. Klicke darauf.
    - Mach das bitte **nur**, wenn du die Datei selbst von der oben genannten GitHub-Seite geladen hast.
-6. Der Installer ist auf Deutsch. Du siehst eine Seite **„Container-Engine“**. Wähle:
-   - **Docker Desktop (empfohlen)** – die Voreinstellung. Kostenlos für private Nutzung und Bildung; lies die Lizenzbedingungen bitte selbst.
-   - **Podman** – eine Open-Source-Alternative. Die „Podman-Maschine“ wird erst beim ersten Start des Code-Prüfers eingerichtet.
-
-   Beide brauchen unter Windows WSL 2. Die Engine kann später in der App umgestellt werden.
-7. Klicke dich durch den Installer. **Ist die gewählte Engine noch nicht installiert**, fragt dich der Installer am Ende, ob er sie jetzt automatisch installieren soll (über *winget*, den Windows-Paketmanager). Antworte mit **„Ja“**:
-   - Windows fragt nach **Administratorrechten**. Die Installation kann einige Minuten dauern und einen **Neustart** erfordern. Starte den Computer neu, wenn Windows das verlangt.
-   - Steht *winget* auf deinem Rechner nicht zur Verfügung, oder schlägt die Installation fehl, kann der Installer stattdessen die offizielle Download-Seite öffnen (<https://www.docker.com/products/docker-desktop/> bzw. <https://podman.io/>). Dann installierst du die Engine von Hand. Der Code-Prüfer selbst wird trotzdem installiert.
-   - Bei „Nein“ wird nichts installiert, du kannst die Engine später selbst nachholen.
-   - Läuft der Installer „still“ oder „passiv“ (z. B. bei einem Update aus der App), wird nichts gefragt und nichts nachinstalliert.
+6. Der Installer ist auf Deutsch. **Ist Podman noch nicht installiert**, siehst du eine Seite **„Podman“** mit dem Häkchen **„Podman jetzt installieren (empfohlen)“**. Lass es gesetzt:
+   - Der Installer installiert die mitgelieferte, offizielle Podman-Version (Open Source, Apache-2.0) **für deinen Windows-Benutzer**. Dafür sind **keine Administratorrechte** nötig, Windows fragt also nicht nach.
+   - Die Installation kann einige Minuten dauern. Verlangt Windows danach einen **Neustart**, starte den Computer neu.
+   - Schlägt die Installation fehl, wird der Code-Prüfer trotzdem installiert. Du kannst Podman später in der App über **„Podman installieren“** nachholen oder von <https://podman.io/> selbst installieren.
+   - Ohne Häkchen wird nichts installiert.
+   - Läuft der Installer „still“ oder „passiv“ (z. B. bei einem Update aus der App), wird nichts gefragt und nichts installiert.
+   - **Docker Desktop** wird nicht mehr gebraucht. Ist es installiert, bleibt es unverändert; du kannst es selbst deinstallieren, wenn du es sonst nicht nutzt.
+7. Podman braucht unter Windows **WSL 2** (siehe Begriffe oben). Fehlt WSL 2, zeigt der Code-Prüfer beim ersten Start einen Hinweis (siehe Schritt 2).
 
 Der Code-Prüfer wird für deinen Windows-Benutzer installiert.
 
 #### Schritt 2: Was beim ersten Start passiert
 
-Starte den **Code-Prüfer**. Er sucht die gewählte Engine und **startet sie selbst** (Docker Desktop bzw. Podman), wenn sie nicht läuft; dabei wartet er bis zu zwei Minuten. Es kann beim allerersten Mal trotzdem Handarbeit nötig sein:
-
-**Docker Desktop (erster Start):**
-
-1. Falls Docker Desktop nicht von selbst aufgeht: Starte es über das Startmenü.
-2. Beim ersten Start musst du die **Lizenzbedingungen akzeptieren**.
-3. Eine **Anmeldung (Konto) kannst du überspringen** (z. B. mit „Skip“ oder „Continue without signing in“).
-4. Warte, bis in Docker Desktop **„Engine running“** (grünes Symbol) steht. Das kann beim ersten Mal eine Weile dauern.
-5. **Test, ob alles klappt** (optional): Öffne PowerShell und tippe:
-
-   ```powershell
-   docker run hello-world
-   ```
-
-   Wenn alles stimmt, erscheint unter anderem **„Hello from Docker!“**. (Dafür braucht der Rechner einmalig Internet.)
-6. Zurück im Code-Prüfer: oben muss **„Docker Desktop … läuft“** stehen (sonst „Erneut prüfen“ klicken).
-
-**Podman (erster Start):**
+Starte den **Code-Prüfer**. Er sucht Podman und **startet es selbst**, wenn es nicht läuft; dabei wartet er bis zu zwei Minuten.
 
 - Gibt es noch keine „Podman-Maschine“ (eine kleine virtuelle Linux-Umgebung, in der Podman arbeitet), richtet der Code-Prüfer sie **einmalig selbst ein** (`podman machine init`) und startet sie dann (`podman machine start`). Dabei wird ein Image heruntergeladen – das braucht **Internet** und kann **einige Minuten** dauern (einige hundert MB).
-- Unter Windows braucht Podman WSL 2. Schlägt die Einrichtung fehl, nennt die App dasselbe: In einer **PowerShell als Administrator** `wsl --install` ausführen, danach neu starten.
+- Vorher prüft der Code-Prüfer, ob **WSL 2** bereit ist. Fehlt es, richtet er nichts ein und zeigt stattdessen den Hinweis: In einer **PowerShell als Administrator** `wsl --install` ausführen, danach **neu starten** (siehe Fix 3 unten).
+- Ist Podman nicht installiert, zeigt die App oben **„Podman ist nicht installiert“** und den Knopf **„Podman installieren“**. Er installiert die mitgelieferte Podman-Version für deinen Benutzer (ohne Administratorrechte, einige Minuten).
+- Hast du bisher **Docker Desktop** mit dem Code-Prüfer genutzt, erscheint einmalig der Hinweis **„Ab 1.2.0 nutzt der Code-Prüfer Podman.“** – mit dem Knopf „Podman installieren“, falls Podman fehlt, und „Verstanden“. Die Prüf-Umgebungen werden danach in Podman neu geladen (ohne Internet). Docker Desktop wird nicht verändert.
+- Zurück im Code-Prüfer: oben muss **„Podman … läuft“** stehen (sonst „Erneut prüfen“ klicken).
 
-**Wenn Docker/Podman nicht starten – Fehlersuche in dieser Reihenfolge:**
+**Test, ob Podman klappt** (optional, braucht einmalig Internet): Öffne PowerShell und tippe
 
-Typisch beim ersten Start von Docker Desktop: Es zeigt eine Meldung wie **„Virtualization support not detected“** (sinngemäß: Virtualisierung ist nicht aktiv) und blendet einen Befehl für die Eingabeaufforderung (CMD) ein.
+```powershell
+podman run --rm quay.io/podman/hello
+```
+
+Es erscheint unter anderem **„Hello Podman World“**.
+
+**Wenn Podman nicht startet – Fehlersuche in dieser Reihenfolge:**
+
+Typisch beim ersten Start: Die Einrichtung der Podman-Maschine scheitert mit einer Meldung zu **WSL** oder zur **Virtualisierung** (sinngemäß: Virtualisierung ist nicht aktiv).
 
 **Fix 1 – Windows-Hypervisor einschalten (zuerst versuchen):**
 
@@ -153,7 +145,7 @@ Typisch beim ersten Start von Docker Desktop: Es zeigt eine Meldung wie **„Vir
    ```bat
    bcdedit /set hypervisorlaunchtype auto
    ```
-3. **Starte den Computer neu**, danach Docker Desktop erneut starten.
+3. **Starte den Computer neu**, danach den Code-Prüfer erneut starten.
 
 
 **Fix 2 – Virtualisierung im BIOS/UEFI einschalten (Rückfallebene):** Der Befehl aus Fix 1 schaltet nur den Hypervisor **in Windows** ein. Ist die **Hardware-Virtualisierung im BIOS/UEFI ausgeschaltet**, hilft der Befehl allein **nicht**. Dann musst du sie dort aktivieren:
@@ -196,24 +188,24 @@ Tipp: Jedes BIOS sieht anders aus. Suche im Internet nach *„Virtualisierung ak
 
 `wsl --install` schaltet auch die nötigen Windows-Funktionen ein, vor allem **„Virtual Machine Platform“** und das „Windows-Subsystem für Linux“. Von Hand geht das so: Start → `optionalfeatures` eintippen → diese beiden Häkchen setzen → neu starten.
 
-**Typische Fehlermeldungen** (der genaue Wortlaut kann je nach Docker-Version abweichen):
+**Typische Fehlermeldungen** (der genaue Wortlaut kann je nach Podman- und Windows-Version abweichen):
 
 | Meldung | Lösung |
 |---|---|
-| **„Virtualization support not detected“** (oder: „Hardware assisted virtualization … must be enabled in the BIOS“) | Fix 1, danach Fix 2 (BIOS/UEFI). |
-| **„WSL 2 installation is incomplete“** oder „WSL needs updating“ | Fix 3: `wsl --install` und `wsl --update`, neu starten. |
-| Docker Desktop hängt bei „Starting the Docker Engine …“ | Geduld (mehrere Minuten). Sonst: Docker Desktop beenden, Computer neu starten, Docker Desktop erneut starten, `wsl --update` ausführen. |
-| „Access denied“ / „Zugriff verweigert“ (in Docker oder im Code-Prüfer) | Dein Windows-Benutzer muss Mitglied der Gruppe **„docker-users“** sein (ein Administrator kann das unter *Computerverwaltung → Lokale Benutzer und Gruppen → Gruppen → docker-users* einstellen). Danach abmelden und neu anmelden. |
-| Die Engine lässt sich gar nicht installieren | Schulrechner sind oft gesperrt. Frag deine IT-Betreuung, ob Docker Desktop bzw. Podman erlaubt ist. |
+| Meldung zur **Virtualisierung** (z. B. „Virtualization support not detected“, „Please enable the Virtual Machine Platform Windows feature and ensure virtualization is enabled in the BIOS“) | Fix 1, danach Fix 2 (BIOS/UEFI). |
+| Hinweis des Code-Prüfers **„WSL2 ist nicht eingerichtet …“** bzw. **„Podman benötigt unter Windows WSL2 …“**, „WSL needs updating“ oder „The Windows Subsystem for Linux is not installed“ | Fix 3: `wsl --install` und `wsl --update`, neu starten. |
+| Der Start der Podman-Maschine dauert sehr lange oder bricht ab | Geduld (beim ersten Mal mehrere Minuten). Sonst: Code-Prüfer beenden, Computer neu starten, `wsl --update` ausführen, Code-Prüfer erneut starten. |
+| „Podman konnte nicht installiert werden (msiexec-Code …)“ | Code 1618: Eine andere Installation läuft gerade – warten und erneut „Podman installieren“ klicken. Andere Codes: das genannte Protokoll ansehen oder Podman von <https://podman.io/> selbst installieren. |
+| Podman lässt sich gar nicht installieren | Schulrechner sind oft gesperrt. Frag deine IT-Betreuung, ob Podman erlaubt ist. |
 
 ### macOS
 
 Es gibt Installationsdateien für **Apple Silicon** (`…_aarch64.dmg`) und **Intel-Macs** (`…_x64.dmg`) auf der [Releases-Seite](https://github.com/BernhardGoetz/CodeChecker/releases). Einen BIOS-Schritt gibt es auf dem Mac nicht.
 
-1. **Container-Engine installieren:** Hier installiert **der Code-Prüfer nichts nach** (der Engine-Auswahl-Schritt gehört zum Windows-Installer). Installiere vorher **Docker Desktop für Mac** (<https://www.docker.com/products/docker-desktop/>) oder **Podman** (<https://podman.io/>). Docker Desktop erwartet die App unter `/Applications/Docker.app`.
+1. **Podman installieren:** Auf dem Mac installiert **der Code-Prüfer Podman nicht selbst**. Installiere vorher Podman mit dem offiziellen Installer (`.pkg`) von <https://podman.io/>. Docker Desktop wird ab Version 1.2.0 nicht mehr unterstützt.
 2. **Code-Prüfer installieren:** DMG öffnen und „Code-Prüfer“ in den Ordner „Programme“ ziehen.
 3. **Erster Start:** Die Mac-Version ist noch **nicht signiert**; macOS blockiert den ersten Start. Meldung schließen, dann **Systemeinstellungen** → **„Datenschutz und Sicherheit“** öffnen, nach unten scrollen und bei „Code-Prüfer“ auf **„Dennoch öffnen“** klicken, danach bestätigen (so beschreibt es [Apple](https://support.apple.com/de-de/102445)). Der früher übliche Weg per Rechtsklick → „Öffnen“ funktioniert nur noch bis macOS 14; seit macOS 15 gilt der Weg über die Systemeinstellungen. Für Fortgeschrittene geht es auch im Terminal: `xattr -dr com.apple.quarantine "/Applications/Code-Prüfer.app"`. Schritt für Schritt erklärt: [`docs/WARNUNG_BEIM_INSTALLIEREN.md`](docs/WARNUNG_BEIM_INSTALLIEREN.md#4-macos-schritt-für-schritt).
-4. **Engine:** Der Code-Prüfer startet Docker Desktop bzw. Podman beim Start selbst. Docker Desktop: beim ersten Start Lizenzbedingungen akzeptieren, warten bis „Engine running“. Podman: Die „Podman-Maschine“ wird beim ersten Start einmalig eingerichtet (`podman machine init`, Internet nötig, einige Minuten); den `podman`-Befehl findet die App auch unter `/opt/podman/bin`, `/opt/homebrew/bin` und `/usr/local/bin`.
+4. **Podman:** Der Code-Prüfer startet Podman beim Start selbst. Die „Podman-Maschine“ wird beim ersten Start einmalig eingerichtet (`podman machine init`, Internet nötig, einige Minuten); den `podman`-Befehl findet die App auch unter `/opt/podman/bin`, `/opt/homebrew/bin` und `/usr/local/bin`.
 
 
 ### Linux
@@ -224,21 +216,21 @@ Für Linux gibt es keine fertigen Installer. Es gibt auch keine Texterkennung un
 
 ## 4. Erster Start
 
-Starte den **Code-Prüfer** über das Startmenü. Oben im Fenster siehst du ein kleines Statuslämpchen mit Text zur **Container-Engine** (Docker Desktop oder Podman, je nachdem, was du gewählt hast).
+Starte den **Code-Prüfer** über das Startmenü. Oben im Fenster siehst du ein kleines Statuslämpchen mit Text zur **Container-Engine** (Podman).
 
 ### Die Engine wird erkannt
 
-Der Code-Prüfer sucht beim Start selbst nach der gewählten Engine (Einzelheiten zum allerersten Start stehen in Abschnitt 3, Schritt 2):
+Der Code-Prüfer sucht beim Start selbst nach Podman (Einzelheiten zum allerersten Start stehen in Abschnitt 3, Schritt 2):
 
-- **„Docker Desktop … läuft“** (grünes Lämpchen): Alles gut.
-- **„Docker Desktop ist nicht gestartet“** (bzw. „Podman …“, gelb): Der Code-Prüfer versucht, die Engine **von selbst zu starten** und wartet bis zu zwei Minuten. Du kannst auch oben auf **„Docker Desktop starten“** (bzw. „Podman starten“) klicken oder sie selbst öffnen und dann **„Erneut prüfen“** drücken.
-- **„Keine Container-Engine gefunden“** (rot): Die Engine ist nicht installiert (oder der Code-Prüfer findet sie nicht). Unter der Kopfzeile erscheint ein Hinweis mit Download-Link. → Installiere Docker Desktop oder Podman (siehe [Abschnitt 3](#3-installation-schritt-für-schritt)); unter Windows geht das über den Installer des Code-Prüfers.
+- **„Podman … läuft“** (grünes Lämpchen): Alles gut.
+- **„Podman ist nicht gestartet“** (gelb): Der Code-Prüfer versucht, Podman **von selbst zu starten** und wartet bis zu zwei Minuten. Du kannst auch oben auf **„Podman starten“** klicken und dann **„Erneut prüfen“** drücken.
+- **„Podman ist nicht installiert“** (rot): Unter der Kopfzeile erscheint ein Hinweis. Unter Windows installiert der Knopf **„Podman installieren“** die mitgelieferte Podman-Version für deinen Benutzer (ohne Administratorrechte); auf dem Mac führt ein Link zu <https://podman.io/>. Siehe [Abschnitt 3](#3-installation-schritt-für-schritt).
 
 ### Die Prüf-Umgebungen für Python und Java
 
-Der Code-Prüfer bringt „Bauanleitungen“ für die Container (sogenannte **Images**) für Python und Java gleich im Installationspaket mit. Beim ersten Start mit laufendem Docker lädt er sie automatisch in Docker. Dafür brauchst du **kein Internet**. Der Fortschritt steht neben dem Knopf „Prüfen“. Solange das läuft, ist „Prüfen“ kurz gesperrt.
+Der Code-Prüfer bringt „Bauanleitungen“ für die Container (sogenannte **Images**) für Python und Java gleich im Installationspaket mit. Beim ersten Start mit laufendem Podman lädt er sie automatisch in Podman. Dafür brauchst du **kein Internet**. Der Fortschritt steht neben dem Knopf „Prüfen“. Solange das läuft, ist „Prüfen“ kurz gesperrt.
 
-Damit nach Updates kein Speicherplatz verloren geht, **löscht der Code-Prüfer alte Prüf-Umgebungen automatisch** (in Docker und Podman): Er behält die Images der aktuellen und der vorherigen Version und entfernt ältere Versionen im Hintergrund, nachdem die aktuellen Images bereitstehen. Images neuerer Versionen, selbst gebaute Images und Images anderer Programme rührt er nicht an; ein Image, das gerade von einem Container benutzt wird, bleibt ebenfalls stehen.
+Damit nach Updates kein Speicherplatz verloren geht, **löscht der Code-Prüfer alte Prüf-Umgebungen automatisch** (in Podman): Er behält die Images der aktuellen und der vorherigen Version und entfernt ältere Versionen im Hintergrund, nachdem die aktuellen Images bereitstehen. Images neuerer Versionen, selbst gebaute Images und Images anderer Programme rührt er nicht an; ein Image, das gerade von einem Container benutzt wird, bleibt ebenfalls stehen.
 
 ### KI-Modell einrichten (freiwillig)
 
@@ -263,7 +255,7 @@ Ab jetzt läuft die KI ohne Internet. Der Download kommt von `huggingface.co` (e
 flowchart TD
     A["Du schreibst Code<br/>(Python oder Java)"] --> B["Du legst Testfälle an:<br/>Eingabe + erwartete Ausgabe"]
     B --> C["Du klickst auf 'Prüfen'"]
-    C --> D["Der Code-Prüfer startet<br/>einen frischen Container in Docker"]
+    C --> D["Der Code-Prüfer startet<br/>einen frischen Container in Podman"]
     D --> E["Code wird in den Container kopiert<br/>und ggf. übersetzt (Java) bzw. auf Syntax geprüft (Python)"]
     E --> F["Für jeden Testfall:<br/>Programm starten, Eingabe senden,<br/>Ausgabe auffangen"]
     F --> G["Ausgabe mit der Erwartung vergleichen<br/>(nach dem gewählten Vergleichsmodus)"]
@@ -276,7 +268,7 @@ flowchart TD
 
 **Code, Eingabe und Ausgabe.** Die Programme lesen ihre Eingaben von der **Standardeingabe** („stdin“, bei Python z. B. `input()`) und schreiben ihre Ergebnisse auf die **Standardausgabe** („stdout“, bei Python z. B. `print()`). Genau das testet der Code-Prüfer: Eingabe rein, Ausgabe raus, vergleichen.
 
-**Docker-Container als Sicherheitsraum.** Jede Prüfung bekommt einen **frischen Container**, der danach immer gelöscht wird. Darin gilt:
+**Podman-Container als Sicherheitsraum.** Jede Prüfung bekommt einen **frischen Container**, der danach immer gelöscht wird. Darin gilt:
 - **kein Netzwerk** und das Dateisystem kann nicht verändert werden (nur ein kleiner Arbeitsbereich im Arbeitsspeicher),
 - nur 512 MB Arbeitsspeicher, 1 Prozessorkern und höchstens 64 Prozesse,
 - **Zeitlimit pro Test:** Python 5 Sekunden, Java 8 Sekunden (Kompilieren: 30 Sekunden). Eine Endlosschleife wird also abgebrochen.
@@ -351,7 +343,7 @@ Er ist ein starker Hinweis, aber kein Beweis (die Musterlösung ist ja selbst vo
 
 So sieht ein typischer Ablauf aus. Das Fenster hat oben den **Code-Editor** mit dem Knopf **„Prüfen“** und darunter drei Reiter: **Aufgabe**, **Testfälle**, **Ergebnis**.
 
-1. **Docker prüfen:** Oben rechts muss stehen, dass Docker läuft (grünes Lämpchen). Wenn nicht, siehe [Erster Start](#4-erster-start).
+1. **Podman prüfen:** Oben rechts muss stehen, dass Podman läuft (grünes Lämpchen). Wenn nicht, siehe [Erster Start](#4-erster-start).
 2. **Sprache wählen:** Links über dem Editor wählst du **Python** oder **Java**. Im Editor steht schon ein kleines Beispielprogramm, das du überschreiben kannst. Bei Java darf die Klasse beliebig heißen; sie braucht eine `main`-Methode.
 3. **Code eingeben** – oder eine Datei (`.py` bzw. `.java`) in den Editor laden.
 4. **Aufgabe eintragen (optional, nötig für die KI):** Im Tab **„Aufgabe“** den Text einfügen oder mit **„Aufgabe hochladen …“** laden. Den Text kontrollieren, ggf. korrigieren und **„Text geprüft und korrigiert“** anhaken.
@@ -362,17 +354,17 @@ So sieht ein typischer Ablauf aus. Das Fenster hat oben den **Code-Editor** mit 
 9. **Code verbessern und erneut prüfen.**
 10. Ist der **Variationstest** an, läuft er nach dem Ergebnis automatisch (wenn die Voraussetzungen erfüllt sind). Du siehst „Prüfe mit veränderten Werten …“ und kannst abbrechen.
 
-**Einstellungen (Zahnrad oben rechts):** Farbschema (hell, dunkel, System), Container-Engine (Docker oder Podman) mit **„Images aktualisieren“**, KI-Modell verwalten, Updates.
+**Einstellungen (Zahnrad oben rechts):** Farbschema (hell, dunkel, System), Container-Engine (Podman, ggf. mit „Podman installieren“) mit **„Images aktualisieren“**, KI-Modell verwalten, Updates.
 
 ---
 
 ## 7. Häufige Probleme und Lösungen
 
-**„Keine laufende Container-Engine gefunden“ / „Docker Desktop ist installiert, aber nicht gestartet“**
-Docker Desktop öffnen und warten, bis „Engine running“ dasteht. Dann im Code-Prüfer **„Erneut prüfen“** klicken. Die Meldung nennt zu jedem Verbindungsversuch einen Grund – der hilft bei der Suche. Bei „Zugriff verweigert“: Mitglied der Windows-Gruppe `docker-users` werden (siehe Abschnitt 3, Tabelle „Typische Fehlermeldungen“).
+**„Podman ist nicht installiert“ / „Podman ist nicht gestartet“**
+Nicht installiert: unter Windows **„Podman installieren“** klicken, auf dem Mac den Installer von <https://podman.io/> nutzen. Nicht gestartet: **„Podman starten“** bzw. **„Erneut prüfen“** klicken. Die Meldung nennt zu jedem Verbindungsversuch einen Grund – der hilft bei der Suche. Läuft auf dem Rechner eine andere Container-Engine (z. B. Docker Desktop), wird sie nicht benutzt; der Code-Prüfer arbeitet nur mit Podman.
 
-**Docker startet nicht („Virtualization support not detected“, „WSL 2 installation is incomplete“)**
-Siehe [Abschnitt 3](#3-installation-schritt-für-schritt), „Wenn Docker/Podman nicht starten“: zuerst `bcdedit /set hypervisorlaunchtype auto` (CMD als Administrator, danach neu starten), dann ggf. Virtualisierung im BIOS/UEFI einschalten, dann `wsl --install` und `wsl --update`.
+**Podman startet nicht (Hinweis zu WSL 2 oder zur Virtualisierung)**
+Siehe [Abschnitt 3](#3-installation-schritt-für-schritt), „Wenn Podman nicht startet“: zuerst `bcdedit /set hypervisorlaunchtype auto` (CMD als Administrator, danach neu starten), dann ggf. Virtualisierung im BIOS/UEFI einschalten, dann `wsl --install` und `wsl --update`.
 
 **„Das Runner-Image für … ist nicht vorhanden“**
 Die Prüf-Umgebung konnte nicht geladen werden. Internet prüfen und unter *Zahnrad → Container-Engine* auf **„Images aktualisieren“** klicken – oder den Code-Prüfer neu installieren.
@@ -384,7 +376,7 @@ Dein Programm wartet vielleicht auf mehr Eingaben, als der Testfall liefert. Die
 Oft ist es ein unsichtbarer Unterschied: ein Leerzeichen am Zeilenende oder ein Zeilenumbruch am Ende. Schau auf die Symbole `·` und `⏎` im Ergebnis. Probiere ggf. den Vergleichsmodus **„Wörter (Leerraum egal)“**.
 
 **„Testfälle mit KI erzeugen“ ist ausgegraut**
-Fahre mit der Maus darüber oder lies den Hinweis daneben. Meistens fehlt eines davon: Aufgabentext nicht als geprüft markiert, kein KI-Modell eingerichtet, eine Prüfung läuft noch, Docker startet gerade, die Prüf-Umgebungen werden noch vorbereitet.
+Fahre mit der Maus darüber oder lies den Hinweis daneben. Meistens fehlt eines davon: Aufgabentext nicht als geprüft markiert, kein KI-Modell eingerichtet, eine Prüfung läuft noch, Podman startet gerade, die Prüf-Umgebungen werden noch vorbereitet.
 
 **Die KI-Konfidenz ist Gelb oder Rot**
 Lege Testfälle von Hand an oder prüfe die vorgeschlagenen erwarteten Ausgaben. Oft hilft ein klarerer Aufgabentext mit Beispielen.
@@ -417,7 +409,7 @@ Der Code-Prüfer speichert Code, Aufgaben und Testfälle nicht. Kopiere deinen C
 
 ## 8. Bekannte Einschränkungen und Pläne
 
-- Nur **Python** und **Java**. Die Prüf-Umgebungen enthalten Python 3.15 bzw. Java 24 (Eclipse Temurin), siehe `images/python/Dockerfile` und `images/java/Dockerfile`. Java-Code braucht genau eine Klasse mit `public static void main(String[] args)` (Name frei wählbar).
+- Nur **Python** und **Java**. Die Prüf-Umgebungen enthalten Python 3.15 bzw. Java 25 (Eclipse Temurin), siehe `images/python/Dockerfile` und `images/java/Dockerfile`. Java-Code braucht genau eine Klasse mit `public static void main(String[] args)` (Name frei wählbar).
 - Aufgaben und Testfälle werden nicht gespeichert (siehe Abschnitt 5, „Was wird gespeichert?“).
 - Verglichen wird nur die Standardausgabe (Zeilen, Wörter oder Zahlen mit Toleranz, optional gegen eine Ausgabevorlage).
 - Ausgabevorlagen erkennt nur die KI; von Hand lässt sich keine Vorlage anlegen. Die Vorlagenprüfung gilt für alle Testfälle, auch für Randfälle mit anderer Ausgabe – dann „Vorlage nicht verwenden“.
@@ -425,7 +417,7 @@ Der Code-Prüfer speichert Code, Aufgaben und Testfälle nicht. Kopiere deinen C
 - Die Programme sind noch nicht signiert: Windows (SmartScreen) und macOS (Gatekeeper) warnen beim ersten Start. Der Antrag auf kostenlose Windows-Signatur bei der SignPath Foundation wurde im November 2026 abgelehnt (Projekt noch zu neu), eine erneute Bewerbung ist geplant (siehe [Code signing policy](#code-signing-policy)); macOS-Signatur und Notarisierung fehlen noch. Wie du trotzdem sicher installierst: [`docs/WARNUNG_BEIM_INSTALLIEREN.md`](docs/WARNUNG_BEIM_INSTALLIEREN.md).
 - Die portable Windows-Version aktualisiert sich nicht selbst.
 - Der Installer ist groß, weil er die Prüf-Umgebungen enthält (Windows-Installer von Version 1.0.1: rund 200 MB).
-- Es wird eine Container-Engine (Docker Desktop oder Podman) gebraucht; der Windows-Installer kann sie über *winget* nachinstallieren.
+- Es wird **Podman** gebraucht; der Windows-Installer bringt es mit und installiert es auf Wunsch für den aktuellen Benutzer. Docker Desktop wird ab 1.2.0 nicht mehr unterstützt.
 - Texterkennung gibt es nur unter Windows und macOS.
 
 **Geplant für spätere Versionen:** weitere Programmiersprachen (C/C++/C#/JavaScript), ein signierter Aufgabenkatalog und die macOS-Signatur.
@@ -436,8 +428,8 @@ Der Code-Prüfer speichert Code, Aufgaben und Testfälle nicht. Kopiere deinen C
 
 - Dein **Code, deine Aufgaben und Testfälle verlassen deinen Rechner nie.**
 - Es gibt **keine Benutzerkonten, keine Telemetrie** (Nutzungsdaten-Sammlung) und **keine Absturzberichte**.
-- Das Programm nutzt das Internet nur für: den einmaligen Download des KI-Modells (`huggingface.co`), das Nachladen der Prüf-Umgebungen aus dem Internet (`ghcr.io`, nur falls nötig), die Suche nach Updates (`github.com`, abschaltbar), bei Podman das einmalige Einrichten der Podman-Maschine (Podman lädt dabei ein Image herunter) und – nur auf Nachfrage im Installer – die Installation von Docker Desktop bzw. Podman über *winget*.
-- Docker Desktop selbst ist ein Programm eines anderen Herstellers und kann nach seinen eigenen Einstellungen Verbindungen aufbauen.
+- Das Programm nutzt das Internet nur für: den einmaligen Download des KI-Modells (`huggingface.co`), das Nachladen der Prüf-Umgebungen aus dem Internet (`ghcr.io`, nur falls nötig), die Suche nach Updates (`github.com`, abschaltbar), das einmalige Einrichten der Podman-Maschine (Podman lädt dabei ein Image herunter). Die Installation von Podman unter Windows braucht kein Internet: Der Installer ist im Paket enthalten.
+- Podman selbst ist ein Programm eines anderen Projekts und kann nach seinen eigenen Einstellungen Verbindungen aufbauen.
 - Die verbindliche (englische) Fassung steht im Abschnitt „Privacy policy“ der [Code signing policy](docs/CODE_SIGNING_POLICY.md).
 
 ---
@@ -474,4 +466,4 @@ Gleichzeitig in docs/CODE_SIGNING_POLICY.md den Status von "beantragt" auf "gene
 | Reviewer | [Bernhard Götz](https://github.com/BernhardGoetz) |
 | Approver (gibt jeden Signaturauftrag frei) | [Bernhard Götz](https://github.com/BernhardGoetz) |
 
-**Datenschutz (Privacy policy):** Die App arbeitet lokal, hat keine Konten, keine Telemetrie und sendet weder Code noch Aufgaben oder Testfälle an Dritte. Netzwerkverbindungen gibt es nur für den optionalen Modell-Download (`huggingface.co`), das Laden der Prüf-Umgebungen (`ghcr.io`, über Docker/Podman), die abschaltbare Update-Suche (`github.com`), bei Podman das einmalige Einrichten der Podman-Maschine und auf Nachfrage im Installer die Installation einer Container-Engine über *winget*. Einzelheiten stehen in [Abschnitt 9](#9-datenschutz-in-kürze) und in der [Policy](docs/CODE_SIGNING_POLICY.md).
+**Datenschutz (Privacy policy):** Die App arbeitet lokal, hat keine Konten, keine Telemetrie und sendet weder Code noch Aufgaben oder Testfälle an Dritte. Netzwerkverbindungen gibt es nur für den optionalen Modell-Download (`huggingface.co`), das Laden der Prüf-Umgebungen (`ghcr.io`, über Podman), die abschaltbare Update-Suche (`github.com`) und das einmalige Einrichten der Podman-Maschine. Einzelheiten stehen in [Abschnitt 9](#9-datenschutz-in-kürze) und in der [Policy](docs/CODE_SIGNING_POLICY.md).

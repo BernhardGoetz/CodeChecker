@@ -2,7 +2,7 @@
 
 Dieses Dokument richtet sich an alle, die den Code-Prüfer **weiterentwickeln, bauen oder veröffentlichen** wollen. Wer das Programm nur **benutzen** will, liest die [`README.md`](README.md).
 
-Der Code-Prüfer ist eine Desktop-App (Windows und macOS) auf Basis von **Tauri 2**: Das Frontend ist in **React/TypeScript** geschrieben, das Backend in **Rust**. Programme von Studierenden laufen in abgeschotteten **Docker-/Podman-Containern**. Optional erzeugt ein **lokales KI-Modell** (llama.cpp) Testfälle.
+Der Code-Prüfer ist eine Desktop-App (Windows und macOS) auf Basis von **Tauri 2**: Das Frontend ist in **React/TypeScript** geschrieben, das Backend in **Rust**. Programme von Studierenden laufen in abgeschotteten **Podman-Containern** (ab 1.2.0 nur noch Podman; die App spricht dessen Docker-kompatible API an). Optional erzeugt ein **lokales KI-Modell** (llama.cpp) Testfälle.
 
 Repository: <https://github.com/BernhardGoetz/CodeChecker>
 Lizenz: MIT (siehe [`LICENSE`](LICENSE)).
@@ -46,10 +46,10 @@ Lizenz: MIT (siehe [`LICENSE`](LICENSE)).
 │            Testfälle, OCR-Korrektur, Variationstest                               │
 │  docs/     Import von Aufgabenblättern (DOCX, PDF, Bild), systemeigene OCR,       │
 │            Hilfsprozess mit Limits                                                │
-│  engine.rs / docker_detect.rs   Engine-Auswahl, Erkennung, automatischer Start    │
+│  engine.rs / docker_detect.rs   Podman: Erkennung, Migration, automat. Start      │
 │  app_update.rs                  App-Updater (tauri-plugin-updater)                │
 └───────────────┬───────────────────────────┬──────────────────────────────────────┘
-                │ Docker-/Podman-API         │ HTTP auf 127.0.0.1
+                │ Podman-API (Docker-komp.)  │ HTTP auf 127.0.0.1
         ┌───────▼────────┐          ┌────────▼─────────┐
         │ Container je   │          │ llama-server     │
         │ Prüfung        │          │ (llama.cpp)      │
@@ -60,7 +60,7 @@ Lizenz: MIT (siehe [`LICENSE`](LICENSE)).
 **Frontend** (`src/`): `App.tsx` hält den Zustand (Code je Sprache, Aufgabentext, Testfälle, Vergleichsmodus, Engine-/KI-/Update-Status). `src/api.ts` enthält die typisierten Aufrufe der Tauri-Commands und Events. Die Komponenten liegen in `src/components/`.
 
 **Runner** (`src-tauri/src/runner/`): Jede Prüfung startet einen frischen Container, schreibt den Quellcode hinein, kompiliert (falls nötig) und führt den Code pro Testfall einmal mit der Eingabe als stdin aus. Danach wird der Container immer gelöscht.
-- `docker.rs`: Verbindung (Docker/Podman, Sockets, Named Pipes, `DOCKER_HOST`), Image-Pull/-Load, gehärteter Container.
+- `docker.rs` (interner Name): Verbindung zu Podman (Sockets, Named Pipes, `CONTAINER_HOST`/`DOCKER_HOST`), Produktprüfung über `/version` (nur Podman wird akzeptiert), Image-Pull/-Load, gehärteter Container.
 - `images.rs`: Image-Auflösung (siehe Abschnitt 6); `cleanup.rs`: automatisches Löschen veralteter Runner-Images (ebenda).
 - `languages.rs`: datengetriebene Sprachtabelle.
 - `java.rs`: Einstiegspunkt von Java-Code (Klasse mit `main`, `public`-Klasse für den Dateinamen, `package`).
@@ -89,9 +89,9 @@ Lizenz: MIT (siehe [`LICENSE`](LICENSE)).
 
 **Docs** (`src-tauri/src/docs/`): Import von Aufgabenblättern. `docx.rs` (Text aus `word/document.xml`), `pdf.rs` (Textebene, Scan-Erkennung), `pdf_guard.rs` (Prüfung auf Dekompressionsbomben), `layout.rs` (Zeilen und Einrückung aus OCR-Wortboxen), `ocr/` (Windows: `Windows.Media.Ocr` und `Windows.Data.Pdf`; macOS: Vision und PDFKit; `prepare.rs`: Bildvorbereitung), `worker.rs` (begrenzter Hilfsprozess: dieselbe Exe mit verstecktem Argument; Windows: Job-Objekt). Unter Linux gibt es keine OCR.
 
-**Tauri-Commands** (`src-tauri/src/lib.rs`): `docker_status`, `get_engine`, `set_engine`, `start_engine`, `list_languages`, `run_tests`, `prepare_images`, `update_images`, `pick_files`, `import_task_document`, `ai_status`, `download_model`, `import_model`, `delete_model`, `select_model`, `generate_tests`, `warm_up_ai`, `suggest_ocr_fixes`, `check_variations`, `cancel_variations`, `cancel_ai`, `update_info`, `set_update_interval`, `check_for_update`, `install_update`.
+**Tauri-Commands** (`src-tauri/src/lib.rs`): `docker_status`, `get_engine`, `acknowledge_engine_notice`, `install_podman`, `start_engine`, `inspect_sources`, `import_sources`, `list_languages`, `run_tests`, `prepare_images`, `update_images`, `pick_files`, `import_task_document`, `ai_status`, `download_model`, `import_model`, `delete_model`, `select_model`, `generate_tests`, `warm_up_ai`, `suggest_ocr_fixes`, `check_variations`, `cancel_variations`, `cancel_ai`, `update_info`, `set_update_interval`, `check_for_update`, `install_update`.
 
-**Berechtigungen der Oberfläche** (`src-tauri/capabilities/default.json`): Das Frontend darf nur drei URLs im Browser öffnen (Docker-Desktop-Seite, podman.io, die GitHub-Release-Seite). Dateiauswahldialoge öffnet das Backend (`pick_files`); die WebView bekommt nur ein Token. Ein Test in `lib.rs` gleicht die URLs mit den Literalen in `DockerBanner.tsx` ab.
+**Berechtigungen der Oberfläche** (`src-tauri/capabilities/default.json`): Das Frontend darf nur zwei URLs im Browser öffnen (podman.io und die GitHub-Release-Seite). Dateiauswahldialoge öffnet das Backend (`pick_files`); die WebView bekommt nur ein Token. Ein Test in `lib.rs` gleicht die URLs mit den Literalen in `DockerBanner.tsx` ab.
 
 ## 2. Projektstruktur
 
@@ -124,10 +124,11 @@ src-tauri/src/
   docs/worker.rs         Begrenzter Hilfsprozess für den Dokumentenimport
   docs/ocr/              Systemeigene Texterkennung: win.rs, mac.rs, prepare.rs
   docker_detect.rs       Erkennung: nicht installiert / nicht gestartet / ok
-  engine.rs              Engine-Auswahl (Datei/Registry), Start, Podman-Pipe
+  engine.rs              Podman: Migration von „docker“ (Datei/Registry), Start, Pipe/Socket
+  podman_setup.rs        Mitgelieferter Podman-Installer (MSI), WSL2-Prüfung
   app_update.rs          App-Updater (tauri-plugin-updater): Intervall, Suche, Installation
   runner/mod.rs          Ablauf einer Prüfung, Bewertung der Testfälle
-  runner/docker.rs       Engine-Verbindung, Image-Pull/-Load, gehärteter Container
+  runner/docker.rs       Podman-Verbindung, Produktprüfung, Image-Pull/-Load, Container
   runner/images.rs       Image-Auflösung: vorhanden → Archiv → GHCR → :dev
   runner/cleanup.rs      Automatisches Löschen veralteter Runner-Images
   runner/languages.rs    Sprachtabelle (Image, Dateiname, Befehle, Zeitlimits)
@@ -174,7 +175,7 @@ Skripte in `scripts/`:
   - Linux (so installiert es die CI): `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev build-essential pkg-config libssl-dev`
   - Windows: WebView2 (unter Windows 11 vorhanden) und die Microsoft C++ Build Tools.
   - macOS: Xcode Command Line Tools.
-- **Docker oder Podman** zum Ausführen der Prüfungen und für die Integrationstests.
+- **Podman** zum Ausführen der Prüfungen und für die Integrationstests (unter Linux den API-Dienst starten, z. B. `podman system service --time=0 unix:///run/podman/podman.sock &` und `CONTAINER_HOST` darauf setzen; rootless: `$XDG_RUNTIME_DIR/podman/podman.sock`).
 - Für Installer-Cross-Builds unter Linux zusätzlich: `mingw-w64`, `nsis`, `unzip`, `jq` und das Rust-Target `x86_64-pc-windows-gnu`.
 
 ## 4. Lokal bauen und starten
@@ -202,7 +203,7 @@ Gestaltung (Tokens, Farben hell/dunkel, Bausteine, Layout): [`docs/design/DESIGN
 
 ## 5. Mock-Backend für die Frontend-Entwicklung
 
-Die Oberfläche lässt sich im Browser entwickeln, ohne Tauri, Docker oder KI. Das Backend wird dann von `src/dev/mockBackend.ts` simuliert. Es wird nur im Entwicklungsmodus geladen (`import.meta.env.DEV`) und ist nicht Teil von Produktions-Builds.
+Die Oberfläche lässt sich im Browser entwickeln, ohne Tauri, Podman oder KI. Das Backend wird dann von `src/dev/mockBackend.ts` simuliert. Es wird nur im Entwicklungsmodus geladen (`import.meta.env.DEV`) und ist nicht Teil von Produktions-Builds.
 
 ```sh
 VITE_MOCK=1 npm run dev    # dann http://localhost:1420/ im Browser öffnen
@@ -220,8 +221,8 @@ Unter Windows (PowerShell) wird die Umgebungsvariable anders gesetzt, z. B. `$en
 Die Images stehen in `images/python/Dockerfile` und `images/java/Dockerfile`. Basis-Images sind per Digest gepinnt (Updates über Dependabot).
 
 ```sh
-docker build -t code-pruefer-python:dev images/python
-docker build -t code-pruefer-java:dev images/java
+podman build -t code-pruefer-python:dev images/python
+podman build -t code-pruefer-java:dev images/java
 
 # App mit den lokalen Images starten (Umgebungsvariablen und :dev gelten nur in Debug-Builds)
 CODE_PRUEFER_PYTHON_IMAGE=code-pruefer-python:dev \
@@ -240,7 +241,7 @@ npm run tauri dev
 
 Release-Builds beachten weder die Umgebungsvariablen noch `:dev`-Images.
 
-**Automatisches Aufräumen alter Images** (`runner/cleanup.rs`): Nach `prepare_images` (App-Start) und `update_images` („Images aktualisieren“) entfernt die App, wenn der Bericht keine Fehler enthält, im Hintergrund veraltete Tags der eigenen Repositories `ghcr.io/bernhardgoetz/code-pruefer-<sprache>` in der verbundenen Engine (Docker oder Podman). Die Auswahl trifft die reine, unit-getestete Funktion `images_to_remove`, je Sprache und nur, wenn der Tag der aktuellen Version vorhanden ist:
+**Automatisches Aufräumen alter Images** (`runner/cleanup.rs`): Nach `prepare_images` (App-Start) und `update_images` („Images aktualisieren“) entfernt die App, wenn der Bericht keine Fehler enthält, im Hintergrund veraltete Tags der eigenen Repositories `ghcr.io/bernhardgoetz/code-pruefer-<sprache>` in der verbundenen Engine (Podman). Die Auswahl trifft die reine, unit-getestete Funktion `images_to_remove`, je Sprache und nur, wenn der Tag der aktuellen Version vorhanden ist:
 
 - behalten: die aktuelle Version, die **Vorgängerversion** (die höchste vorhandene Release-Version `x.y.z` unterhalb der aktuellen, nicht zwingend „aktuelle minus 1“), alle höheren Versionen, `dev`/`edge`/`latest`, nicht als SemVer lesbare Tags und (nur Debug-Builds) die Overrides aus `CODE_PRUEFER_*_IMAGE`;
 - gelöscht: Release-Tags unterhalb der Vorgängerversion und Pre-Release-Tags (`x.y.z-qas.N`), deren `x.y.z` unterhalb der Vorgängerversion liegt; die QAS-Tags der aktuellen und der vorigen Version bleiben;
@@ -275,10 +276,10 @@ cd src-tauri && CODE_PRUEFER_LLAMA_SERVER=/tmp/llama/llama-server \
 
 **Unit-Tests:** `cd src-tauri && cargo test`
 
-**Integrationstests** (mit `#[ignore]` markiert, brauchen Docker bzw. KI):
+**Integrationstests** (mit `#[ignore]` markiert, brauchen Podman bzw. KI; `CONTAINER_CLI` wählt das Kommandozeilenprogramm, Standard `podman`):
 
 ```sh
-# Docker + lokal gebaute :dev-Images (siehe Abschnitt 6)
+# Podman-API-Dienst + lokal gebaute :dev-Images (siehe Abschnitt 6)
 cd src-tauri && cargo test -- --ignored --test-threads=1
 # oder einzeln:
 cd src-tauri && cargo test --test docker_integration -- --ignored --test-threads=1
@@ -293,9 +294,9 @@ cd src-tauri && cargo test --test ai_integration -- --ignored --nocapture --test
 
 **CI** (`.github/workflows/ci.yml`, bei Push auf `main`/`qas`, bei Pull Requests und manuell):
 - Job `frontend`: `npm ci`, `npm run build` (Typecheck + Build)
-- Job `rust`: Tauri-Systemabhängigkeiten, `npm ci && npm run build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, Runner-Images lokal bauen, danach `docker_integration` und `image_bundle` mit `--ignored`
+- Job `rust`: Tauri-Systemabhängigkeiten, `npm ci && npm run build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, Podman-API-Dienst starten, Runner-Images mit `podman build` bauen, danach `docker_integration` und `image_bundle` mit `--ignored`
 
-`.github/workflows/images.yml` baut die Images bei Änderungen unter `images/` nur als `:edge` / `:sha-…` (Versions-Tags kommen ausschließlich aus dem Release-Workflow).
+`.github/workflows/images.yml` baut die Images bei Änderungen unter `images/` mit Podman (`podman build --manifest`, amd64 und arm64 über QEMU) nur als `:edge` / `:sha-…` (Versions-Tags kommen ausschließlich aus dem Release-Workflow).
 
 ## 9. Installer lokal bauen
 
@@ -306,24 +307,28 @@ Normale Builds (`npm run tauri build`, CI) enthalten keine Images und keine KI-L
 ```sh
 scripts/export-image-archives.sh amd64     # -> src-tauri/resources/images/ (Archive + image-digests.json, nicht eingecheckt)
 scripts/fetch-llama-server.sh win-x64      # -> src-tauri/resources/llama/ (bzw. macos-arm64 / macos-x64)
-npm run tauri build -- --config src-tauri/tauri.release.conf.json
+scripts/fetch-podman-installer.sh          # nur Windows: -> src-tauri/resources/podman/ (MSI, gepinnt)
+npm run tauri build -- --config src-tauri/tauri.release.windows.conf.json   # macOS: tauri.release.conf.json
 ```
 
-**Windows-Installer unter Linux cross-kompilieren** (benötigt `mingw-w64`, `nsis`, `unzip`, `jq`, Rust-Target `x86_64-pc-windows-gnu` und einen laufenden Docker-Daemon für `export-image-archives.sh`):
+`tauri.release.windows.conf.json` ist eine Obermenge von `tauri.release.conf.json` (zusätzlich `podman/`).
+
+**Windows-Installer unter Linux cross-kompilieren** (benötigt `mingw-w64`, `nsis`, `unzip`, `jq`, Rust-Target `x86_64-pc-windows-gnu` Podman und skopeo für `export-image-archives.sh`):
 
 ```sh
 rustup target add x86_64-pc-windows-gnu
 scripts/export-image-archives.sh amd64
 scripts/fetch-llama-server.sh win-x64
-npm run tauri build -- --target x86_64-pc-windows-gnu --bundles nsis --config src-tauri/tauri.release.conf.json
+scripts/fetch-podman-installer.sh
+npm run tauri build -- --target x86_64-pc-windows-gnu --bundles nsis --config src-tauri/tauri.release.windows.conf.json
 # Ergebnis: src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/
 ```
 
 Abweichungen eines solchen Cross-Builds vom offiziellen Release: Die Visual-C++-Laufzeit-DLLs fehlen (die KI startet ohne installierte VC++-Laufzeit nicht), das KI-Modell ist nicht enthalten (die App lädt es selbst), der Installer ist unsigniert, und es wird mit der GNU-Toolchain statt mit MSVC gebaut.
 
-**Portable Windows-Version:** Die Ordner `images` (mit den Archiven und `image-digests.json`) und `llama` (llama-server und DLLs) neben `code-pruefer.exe` legen. Unter Windows ist der Ressourcenordner immer der Ordner der Exe. Diese Version aktualisiert sich nicht selbst.
+**Portable Windows-Version:** Die Ordner `images` (mit den Archiven und `image-digests.json`), `llama` (llama-server und DLLs) und optional `podman` (MSI für „Podman installieren“) neben `code-pruefer.exe` legen. Unter Windows ist der Ressourcenordner immer der Ordner der Exe. Diese Version aktualisiert sich nicht selbst.
 
-**Windows-Installer-Anpassungen:** `src-tauri/windows/hooks.nsh` (Seite „Container-Engine“ mit Docker-Desktop/Podman-Auswahl, winget-Installation auf Nachfrage; winget wird nur über den absoluten Pfad `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` gestartet) und `src-tauri/windows/installer.nsi`. Letzteres ist das unveränderte Tauri-Template (tauri-cli 2.12.4) mit **einer** Ergänzung vor der Installationsseite (Makro `CODE_PRUEFER_CUSTOM_PAGES`). Bei einem Update der Tauri-CLI das Template neu kopieren und diese Stelle wieder einfügen. Bei stiller/passiver Installation (`/S`, `/P`) wird nichts gefragt und nichts nachinstalliert.
+**Windows-Installer-Anpassungen:** `src-tauri/windows/hooks.nsh` (Seite „Podman“, nur wenn Podman fehlt: Häkchen „Podman jetzt installieren“; installiert das mitgelieferte MSI per `"$SYSDIR\msiexec.exe" /package … /quiet MSIINSTALLPERUSER=1 MACHINE_PROVIDER=wsl` für den aktuellen Benutzer ohne UAC; schreibt `Engine=podman` und bei vorherigem `docker` zusätzlich `EngineMigratedFrom=docker`) und `src-tauri/windows/installer.nsi`. Letzteres ist das unveränderte Tauri-Template (tauri-cli 2.12.4) mit **einer** Ergänzung vor der Installationsseite (Makro `CODE_PRUEFER_CUSTOM_PAGES`). Bei einem Update der Tauri-CLI das Template neu kopieren und diese Stelle wieder einfügen. Bei stiller/passiver Installation (`/S`, `/P`, z. B. Updates) wird nichts gefragt und nichts installiert.
 
 Ressourcenordner zur Laufzeit: Windows = Ordner der `code-pruefer.exe`; macOS = `Code-Prüfer.app/Contents/Resources/`.
 
@@ -404,7 +409,7 @@ Die Sprachtabelle ist datengetrieben (`src-tauri/src/runner/languages.rs`). Sie 
 3. **CI und Release:** Die Sprachen sind in den Workflows als Matrix aufgelistet: `language: [python, java]` in `.github/workflows/images.yml` und in `.github/workflows/release.yml` (Job `images`; dessen Outputs `digests_<sprache>`, `amd64_<sprache>`, `arm64_<sprache>` und `image_<sprache>` sind je Sprache einzeln benannt und müssen mitgezogen werden). In `release.yml` verwenden außerdem diese Jobs die Outputs je Sprache als Umgebungsvariablen (`AMD64_PYTHON`/`AMD64_JAVA`, `DIGESTS_PYTHON`/`DIGESTS_JAVA`, `ARCHIVE_PYTHON`/`ARCHIVE_JAVA`, `IMAGE_PYTHON`/`IMAGE_JAVA`) und übergeben sie an `scripts/artifact-manifest.sh verify`: `bundle-windows` und damit `promote-windows` (gleiche Schritte), `bundle-macos` und `promote-images` (dort zusätzlich die Zuordnung `IMAGE_<SPRACHE>` beim Umtaggen). `ci.yml` baut die `:dev`-Images je Sprache einzeln (Schritt „Runner-Images lokal bauen“); `scripts/export-image-archives.sh` verwendet standardmäßig `LANGUAGES="python java"` (`LANGUAGES` lässt sich per Umgebungsvariable überschreiben); `.github/dependabot.yml` führt die Image-Verzeichnisse in der Liste `directories` auf.
 4. **Frontend:** Die Sprachliste kommt vom Backend (`list_languages`). Der Monaco-Editor erhält die Sprach-`id` direkt als Sprache (`CodeEditor.tsx`), die `id` sollte deshalb ein von Monaco bekannter Sprachname sein. Java-spezifische Hinweise im Editor (`language?.id === "java"`) sind fest eingebaut.
 5. **Variationstest:** `ai/variation.rs` kennt Wertersetzung nur für Python und Java (`language == "java"`, sonst Python-Regeln). Für eine neue Sprache entweder die Ersetzung erweitern oder bewusst auf Python-Regeln verzichten und das testen.
-6. **KI-Prompts:** `ai/prompts.rs` und `ai/pipeline.rs` verwenden die Sprachkonfiguration (`languages::get`). `ai/prompts.rs` unterscheidet aber fest nur `"java"` und behandelt jede andere Sprache wie Python: `language_rules` (Vorgaben „Java 21“ bzw. „Python 3.12“; bei Java mit dem Klassennamen aus `class_name_from_task`), `fence`, `looks_like_code` und die Codeblock-Kennungen in `extract_code`. Für eine neue Sprache müssen diese Stellen ergänzt werden.
+6. **KI-Prompts:** `ai/prompts.rs` und `ai/pipeline.rs` verwenden die Sprachkonfiguration (`languages::get`). `ai/prompts.rs` unterscheidet aber fest nur `"java"` und behandelt jede andere Sprache wie Python: `language_rules` (Vorgaben „Java 25“ bzw. „Python 3.15“; bei Java mit dem Klassennamen aus `class_name_from_task`), `fence`, `looks_like_code` und die Codeblock-Kennungen in `extract_code`. Für eine neue Sprache müssen diese Stellen ergänzt werden.
 7. **Mock-Backend:** `src/dev/mockBackend.ts` führt eine eigene Sprachliste; bei Bedarf ergänzen.
 8. **Tests und Doku:** Integrationstests in `src-tauri/tests/` ergänzen, `README.md` anpassen.
 
@@ -439,7 +444,7 @@ Bevor ein Katalogeintrag gepinnt ist, kann man Dateien weiterhin über „Datei 
    npm run build
    cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
    ```
-   Bei Änderungen am Runner zusätzlich die Integrationstests mit Docker (Abschnitt 8).
+   Bei Änderungen am Runner zusätzlich die Integrationstests mit Podman (Abschnitt 8).
 4. `CHANGELOG.md` (Abschnitt „Unveröffentlicht“) und ggf. `README.md` anpassen.
 5. **Committen** mit einer aussagekräftigen Nachricht und pushen.
 6. **Pull Request** öffnen. Die CI (`ci.yml`) läuft bei jedem Pull Request. Für normale Änderungen ist das Ziel `main` bzw. der von den Verantwortlichen vorgegebene Branch.
@@ -454,15 +459,18 @@ Bevor ein Katalogeintrag gepinnt ist, kann man Dateien weiterhin über „Datei 
   | Wann | Wohin | Was |
   |---|---|---|
   | „Herunterladen“ eines KI-Modells | `huggingface.co` (und `*.huggingface.co`, `hf.co`, `*.hf.co`) | nur HTTPS, gepinnte Datei, SHA-256 geprüft (`ai/models.rs`) |
-  | Runner-Images fehlen bzw. „Images aktualisieren“ | `ghcr.io`, über Docker/Podman | Pull der gepinnten Images (`runner/images.rs`) |
+  | Runner-Images fehlen bzw. „Images aktualisieren“ | `ghcr.io`, über Podman | Pull der gepinnten Images (`runner/images.rs`) |
   | Update-Suche (nur Installer-Version, abschaltbar) | `github.com` (`releases/latest/download/latest.json`, beim Update der Installer) | signaturgeprüft (`app_update.rs`, `docs/UPDATER.md`) |
-  | Podman gewählt und von der App gestartet, erstes Mal | über Podman: Download des Podman-VM-Images (`podman machine init`) | einmalig, einige hundert MB (`engine.rs`) |
-  | Windows-Installer, nur auf Nachfrage | über winget: Microsoft-winget-Quelle und Download von Docker Desktop bzw. Podman | nur wenn die Engine fehlt und „Ja“ gewählt wird (`windows/hooks.nsh`) |
-  | Klick auf Download-/Release-Links | Browser: docker.com, podman.io, GitHub-Release-Seite | nur diese drei Adressen (Capability) |
+  | Podman von der App gestartet, erstes Mal | über Podman: Download des Podman-VM-Images (`podman machine init`) | einmalig, einige hundert MB (`engine.rs`) |
+  | Klick auf Download-/Release-Links | Browser: podman.io, GitHub-Release-Seite | nur diese zwei Adressen (Capability) |
+
+  Die Installation von Podman (Windows-Installer bzw. „Podman installieren“) nutzt das mitgelieferte MSI und braucht kein Netz.
 
   Alles andere bleibt lokal: die Container-Engine (Socket bzw. Named Pipe), llama-server auf `127.0.0.1` (startet mit `--offline`), die Container laufen **ohne Netzwerk**.
-- **Engine-Auswahl und Verbindung:** Die Engine wird in dieser Reihenfolge bestimmt: (1) `engine.json` im App-Konfigurationsordner (Windows: `%APPDATA%\de.bernhardgoetz.codepruefer\engine.json`, Inhalt z. B. `{"engine": "podman"}`), (2) Registry `HKCU\Software\Code-Pruefer`, Wert `Engine` (vom Installer geschrieben), (3) Standard Docker. Die Umgebungsvariable `DOCKER_HOST` hat Vorrang vor allem (ein `tcp://`- oder `http://`-Endpunkt ist unverschlüsselt; die App zeigt dann eine Warnung). Beim Start (und bei Bedarf vor einer Prüfung) startet die App die gewählte Engine und wartet, bis sie antwortet (alle 2 s, höchstens 120 s): Docker Desktop über `Docker Desktop.exe` bzw. `open -a /Applications/Docker.app`; Podman über `podman machine init` (einmalig) und `podman machine start`. Unter Linux gibt es keinen automatischen Start.
-- **Bekanntes Restrisiko (Windows):** Die Named Pipes `docker_engine` und `podman-machine-default` gibt es nur einmal pro Rechner; die App prüft den Prozess hinter der Pipe nicht. Der Code-Prüfer ist für Einzelplatz-Rechner gedacht. Eine frühere Prüfung (`GetNamedPipeServerProcessId`) wurde wieder entfernt (ungetestet, Nebenwirkungen).
+- **Engine und Verbindung (ab 1.2.0 nur Podman):** Die App verbindet sich nur mit Podman. Reihenfolge der Endpunkte: `CONTAINER_HOST`, sonst `DOCKER_HOST` (ein `tcp://`- oder `http://`-Endpunkt ist unverschlüsselt; die App zeigt dann eine Warnung), sonst Pipe bzw. Socket der Podman-Maschine (`podman machine inspect`), danach die üblichen Sockets/Pipes. Jeder Endpunkt muss nach dem Ping über `/version` als Podman antworten (eine Komponente oder die Plattform heißt „Podman …“, z. B. „Podman Engine“); Docker Desktop & Co. werden abgelehnt, auch über `DOCKER_HOST`. Der Status „nicht installiert“ hängt an einer echten `podman`-Programmdatei (PATH, Registry `HKCU\SOFTWARE\Podman` `InstallDir`, `%LOCALAPPDATA%\Programs\Podman`, `%ProgramFiles%\Podman`, macOS `/opt/podman/bin`, `/opt/homebrew/bin`, `/usr/local/bin`). Beim Start (und bei Bedarf vor einer Prüfung) startet die App Podman und wartet, bis es antwortet (alle 2 s, höchstens 120 s): `podman machine list` (Exit-Code geprüft), unter Windows vorher die WSL2-Prüfung (`wsl.exe --status`, wie Podman selbst; fehlt WSL2, nur der Hinweis „wsl --install“ + Neustart), dann `podman machine init` (einmalig) und `podman machine start`. Unter Linux gibt es keinen automatischen Start.
+- **Migration von 1.1.x (Docker Desktop):** Stand in `engine.json` (App-Konfigurationsordner, z. B. `%APPDATA%\de.bernhardgoetz.codepruefer\engine.json`) oder in der Registry `HKCU\Software\Code-Pruefer` (`Engine` bzw. `EngineMigratedFrom`, vom Installer geschrieben) „docker“, zeigt die App einmalig den Hinweis „Ab 1.2.0 nutzt der Code-Prüfer Podman.“ mit „Podman installieren“ (falls nötig) und „Verstanden“; danach steht `{"engine":"podman","dockerNoticeShown":true}` in `engine.json`. Docker Desktop wird nie verändert; im Update-/Passivmodus wird nichts still installiert.
+- **Podman installieren (Windows, `podman_setup.rs`):** Das MSI (Podman 5.8.6, SHA-256 in `podman_setup.rs` und `scripts/fetch-podman-installer.sh`, Unit-Test) wird in den Konfigurationsordner kopiert, dort erneut per SHA-256 geprüft und mit `%SystemRoot%\System32\msiexec.exe /package <msi> /l*v <log> /quiet MSIINSTALLPERUSER=1 MACHINE_PROVIDER=wsl` installiert (pro Benutzer, ohne UAC). Die Schalter stammen aus Podmans `build_windows.md` (Tag v5.8.6, „Test the Windows installer“). Exit-Codes 3010/1641 = Neustart nötig, 1602 = abgebrochen, 1618 = andere Installation läuft. Podman 6 unterstützt Windows 10 nicht mehr, daher der Pin auf 5.8.
+- **Bekanntes Restrisiko (Windows):** Die Named Pipes `docker_engine` und `podman-machine-default` gibt es nur einmal pro Rechner; die App prüft über `/version` das Produkt, nicht aber den Prozess hinter der Pipe. Der Code-Prüfer ist für Einzelplatz-Rechner gedacht. Eine frühere Prüfung (`GetNamedPipeServerProcessId`) wurde wieder entfernt (ungetestet, Nebenwirkungen).
 - **Weitere Restrisiken:** gemeinsamer Kernel der Container (Engine aktuell halten), `image-digests.json` liegt neben den Archiven im Programmordner (Schutz nur durch signierte Installer), Hintergrundprozesse aus Tests bleiben als Zombies bis zum Ende der Prüfung, und ohne Pflicht-Reviewer im Environment `production` kann jeder mit Schreibrecht per PR nach `qas` einen Release auslösen.
 - **Sicherheitslücken** bitte nicht öffentlich als Issue melden, sondern vertraulich über GitHub („Private vulnerability reporting“, Reiter Security → „Report a vulnerability“); Einzelheiten in [`SECURITY.md`](SECURITY.md).
 

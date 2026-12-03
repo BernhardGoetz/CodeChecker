@@ -9,6 +9,13 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 
 ### Hinzugefügt
 
+- Windows: Der Installer bringt den offiziellen Podman-Installer mit (Podman 5.8.6,
+  Apache-2.0, Prüfsumme gepinnt). Fehlt Podman, bietet eine Installer-Seite „Podman
+  jetzt installieren (empfohlen)“ an; in der App gibt es dafür den Knopf „Podman
+  installieren“. Installiert wird für den aktuellen Benutzer, ohne Administratorrechte
+  und ohne Download. Bei einem Update (Passiv-Modus) wird nichts still installiert.
+- Vor dem Einrichten der Podman-Maschine prüft die App unter Windows, ob WSL2 bereit ist,
+  und zeigt sonst nur den Hinweis „wsl --install“ mit anschließendem Neustart.
 - Abgaben aus mehreren Dateien in der Oberfläche (Etappe 2 von Version 1.2.0): Der
   Editor zeigt jede Datei in einem eigenen Tab. Dateien lassen sich anlegen („+ Datei“,
   Unterordner über den Namen, z. B. `bank/BankAccount.java`), umbenennen (Doppelklick
@@ -78,6 +85,27 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 
 ### Geändert
 
+- **Nur noch Podman:** Der Code-Prüfer arbeitet ab 1.2.0 ausschließlich mit Podman
+  (Windows und macOS). Docker Desktop wird nicht mehr unterstützt und nicht verändert;
+  die Engine-Auswahl entfällt. Jeder Verbindungsweg (auch `DOCKER_HOST` bzw.
+  `CONTAINER_HOST`) muss über `/version` als Podman antworten. „Nicht installiert“
+  meldet die App nur noch, wenn keine echte `podman`-Programmdatei gefunden wird; der
+  Exit-Code von `podman machine list` wird geprüft. Wer bisher Docker Desktop nutzte,
+  sieht einmalig den Hinweis „Ab 1.2.0 nutzt der Code-Prüfer Podman.“ (mit „Podman
+  installieren“ und „Verstanden“); die Runner-Images werden in Podman neu geladen.
+  macOS: Podman von podman.io installieren (Link in der App).
+- Runner-Images: Java 25 LTS (Eclipse Temurin 25.0.5) statt Java 24, Python 3.15.2 mit
+  neuem Digest-Pin. Anzeige „Java 25“ bzw. „Python 3.15“, die KI-Prompts nennen die
+  neuen Versionen. Die Images werden mit Podman gebaut und exportiert
+  (`podman build`/`save`, skopeo; CI und Release-Workflow ebenfalls).
+- KI: Bei Aufgaben, die deutsche Noten vergleichen („4 oder besser“), erklärt ein
+  zusätzlicher Satz im Lösungs-Prompt die Notenskala (1 ist die beste Note); andere
+  Aufgaben behalten ihre Prompts unverändert.
+- KI: Liest eine Aufgabe Eingaben und bleibt nur ein einziger Testfall übrig, zeigt die
+  Ampel höchstens Gelb (mit Begründung) statt Grün.
+- KI: Bricht die Antwort mit den Testeingaben am Token-Limit ab, übernimmt die App die
+  bis dahin vollständigen Eingaben, statt eine zweite Anfrage zu stellen (schneller,
+  z. B. bei sehr langen Eingaben).
 - Vor jedem Übersetzen wird der Arbeitsordner im Container geleert, damit keine Dateien
   eines früheren Programms (z. B. übersetzte Klassen einer anderen KI-Musterlösung)
   mitlaufen. Abgaben aus einer Datei verhalten sich sonst wie bisher (gleiche

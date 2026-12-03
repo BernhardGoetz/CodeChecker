@@ -33,7 +33,7 @@ cat <<NOTES
 - macOS Apple Silicon: \`*_aarch64.dmg\`, macOS Intel: \`*_x64.dmg\`
 - Prüfsummen: \`SHA256SUMS.txt\` (\`sha256sum -c SHA256SUMS.txt\`)
 - Code signing policy: https://github.com/${GH_REPO}/blob/main/docs/CODE_SIGNING_POLICY.md
-- Der Code-Prüfer prüft Programmieraufgaben (Python, Java) lokal gegen Testfälle, in abgeschotteten Docker-/Podman-Containern ohne Netzwerk. Anleitung: README.
+- Der Code-Prüfer prüft Programmieraufgaben (Python, Java) lokal gegen Testfälle, in abgeschotteten Podman-Containern ohne Netzwerk. Anleitung: README.
 NOTES
 if [ "$kind" = "release" ]; then
   echo "- Herkunft: \`gh attestation verify <Datei> --repo ${GH_REPO}\`"
@@ -59,7 +59,7 @@ fi
 cat <<NOTES
 
 Die Runner-Images (Python, Java) sind in den Installern enthalten und werden
-beim ersten Start automatisch in Docker bzw. Podman geladen. Die KI-Laufzeit
+beim ersten Start automatisch in Podman geladen. Die KI-Laufzeit
 (llama.cpp) ist enthalten, das KI-Modell nicht: es wird in der App einmalig
 von huggingface.co geladen oder als .gguf-Datei importiert
 (Lizenzen: THIRD_PARTY_NOTICES.txt). Online-Update:

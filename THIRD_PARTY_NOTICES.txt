@@ -70,5 +70,17 @@ Code-Prüfer – Hinweise zu Drittanbieter-Software / Third-party notices
    Wie alle Container-Images enthalten sie weitere Software der
    Basis-Distribution unter deren eigenen Lizenzen.
 
+7. Podman (nur Windows-Installer, Ordner "podman")
+   Offizieller Podman-Installer für Windows
+   "podman-installer-windows-amd64.msi", Version 5.8.6, unverändert und
+   mit der Signatur des Podman-Projekts (SHA-256 gepinnt in
+   scripts/fetch-podman-installer.sh), https://podman.io/
+   Quelle: https://github.com/podman-container-tools/podman (früher
+   github.com/containers/podman)
+   Lizenz: Apache License 2.0 (Lizenztext: "podman/LICENSE-podman").
+   Er wird nur auf Wunsch (Installer-Seite "Podman" bzw. "Podman
+   installieren" in der App) für den aktuellen Benutzer installiert; Podman
+   bringt eigene Lizenzhinweise mit.
+
 Die Lizenzen der Rust- und npm-Abhängigkeiten der Anwendung selbst sind in
 Cargo.lock bzw. package-lock.json aufgeführt.
