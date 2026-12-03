@@ -786,6 +786,10 @@ pub fn sandbox_config(image: &str) -> ContainerCreateBody {
     ContainerCreateBody {
         image: Some(image.to_string()),
         cmd: Some(vec!["sleep".into(), "infinity".into()]),
+        // `sleep` as PID 1 ignores SIGTERM: Podman's forced removal would
+        // wait its 10 s stop timeout before SIGKILL (measured: 10.3 s per
+        // container instead of 0.2 s), with a sandbox slot held meanwhile.
+        stop_signal: Some("SIGKILL".to_string()),
         user: Some(SANDBOX_USER.to_string()),
         working_dir: Some(WORK_DIR.to_string()),
         env: Some(ENV.iter().map(|s| s.to_string()).collect()),
@@ -1112,6 +1116,7 @@ mod tests {
     #[test]
     fn sandbox_config_is_hardened() {
         let cfg = sandbox_config("img:1");
+        assert_eq!(cfg.stop_signal.as_deref(), Some("SIGKILL"));
         assert_eq!(cfg.image.as_deref(), Some("img:1"));
         assert_eq!(cfg.user.as_deref(), Some("1000:1000"));
         assert_eq!(cfg.network_disabled, Some(true));
