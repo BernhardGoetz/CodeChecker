@@ -9,11 +9,24 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 
 ### Hinzugefügt
 
-- Windows: Der Installer bringt den offiziellen Podman-Installer mit (Podman 5.8.6,
-  Apache-2.0, Prüfsumme gepinnt). Fehlt Podman, bietet eine Installer-Seite „Podman
+- Windows: Der Installer bringt den offiziellen Podman-Installer mit (Podman 6.2.1,
+  Apache-2.0, Prüfsumme gepinnt; Podman 6 braucht Windows 11 und WSL 2.5.1 oder neuer). Fehlt Podman, bietet eine Installer-Seite „Podman
   jetzt installieren (empfohlen)“ an; in der App gibt es dafür den Knopf „Podman
   installieren“. Installiert wird für den aktuellen Benutzer, ohne Administratorrechte
   und ohne Download. Bei einem Update (Passiv-Modus) wird nichts still installiert.
+- Knopf **„Podman-Umgebung reparieren“** (Einstellungen → Container-Engine, außerdem im
+  Hinweis bei fehlenden Grenzen), nur nach Bestätigung: Die Podman-Maschine wird
+  gestoppt, gelöscht und neu angelegt; greifen die Grenzen danach immer noch nicht, wird
+  sie „rootful“ betrieben. Anschließend lädt die App die Prüf-Umgebungen neu und prüft
+  die Grenzen erneut. Unter Windows wird ein älteres, pro Benutzer installiertes Podman
+  (vor 6.2) vorher aus dem mitgelieferten Installer aktualisiert.
+- Vorabprüfung der Container-Grenzen: Vor der ersten Prüfung bzw. nach dem Laden der
+  Images startet die App einmal einen Prüf-Container mit genau den Grenzen der
+  Sandbox (Speicher, Prozesse, CPU). Fehlen in der Podman-Maschine die
+  cgroup-Controller (z. B. „crun: open `memory.max` for writing“ bei einer rootless
+  Maschine aus Podman 6.1 oder älter unter WSL), erscheint eine klare deutsche Meldung
+  mit dem Reparatur-Knopf statt „HTTP 500“, und es gibt keine sinnlosen
+  Wiederholungen. Die Grenzen werden nie abgeschaltet.
 - Vor dem Einrichten der Podman-Maschine prüft die App unter Windows, ob WSL2 bereit ist,
   und zeigt sonst nur den Hinweis „wsl --install“ mit anschließendem Neustart.
 - Abgaben aus mehreren Dateien in der Oberfläche (Etappe 2 von Version 1.2.0): Der
@@ -94,6 +107,13 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   sieht einmalig den Hinweis „Ab 1.2.0 nutzt der Code-Prüfer Podman.“ (mit „Podman
   installieren“ und „Verstanden“); die Runner-Images werden in Podman neu geladen.
   macOS: Podman von podman.io installieren (Link in der App).
+- Parallelität begrenzt: höchstens 3 Prüf-Container gleichzeitig (weitere warten mit
+  Hinweis) und höchstens 3 gleichzeitige KI-Anfragen (`--parallel 3`, vorher 4). Die
+  Anfrage nach den Testeingaben wartet auf einen freien Platz, statt als vierte Anfrage
+  zu laufen. Kontext je Platz 6 144 Token (gesamt 18 432), damit drei Reparaturrunden
+  mit Abgaben aus mehreren Dateien gleichzeitig passen; der Prompt-Cache des KI-Servers
+  ist auf 1 GiB begrenzt (`--cache-ram 1024`, vorher 8 GiB). Meldet der KI-Server
+  „Context size has been exceeded“, zeigt die App eine verständliche deutsche Meldung.
 - Runner-Images: Java 25 LTS (Eclipse Temurin 25.0.5) statt Java 24, Python 3.15.2 mit
   neuem Digest-Pin. Anzeige „Java 25“ bzw. „Python 3.15“, die KI-Prompts nennen die
   neuen Versionen. Die Images werden mit Podman gebaut und exportiert

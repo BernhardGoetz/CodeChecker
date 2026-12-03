@@ -180,7 +180,7 @@ empfohlen) mit Akzentrahmen; `passed`/`timeout`/`failed` mit 6-px-Punkt.
 
 ### Kopfzeile
 Nur drei Dinge: **App-Name** (Untertitel ab 1100 px), **Engine-Status**
-(Punkt + kurzer Text, z. B. „Podman 5.8.6 läuft“; ist Podman
+(Punkt + kurzer Text, z. B. „Podman 6.2.1 läuft“; ist Podman
 gestoppt, direkt daneben kompakt „Podman starten“) und rechts das
 **Zahnrad** (`aria-label`/Tooltip „Einstellungen“, `aria-haspopup="dialog"`).
 Alles Weitere – Farbschema, Podman-Status, „Images aktualisieren“,
@@ -191,8 +191,10 @@ Was Aufmerksamkeit braucht, wird **nicht** in den Einstellungen versteckt:
 Podman fehlt (Windows: Knopf „Podman installieren“, macOS: Link podman.io;
 „Erneut prüfen“), einmaliger Hinweis „Ab 1.2.0 nutzt der Code-Prüfer Podman.“
 („Verstanden“), Podman gestoppt bzw. Start fehlgeschlagen, Podman wird
-gestartet bzw. installiert, `CONTAINER_HOST`/`DOCKER_HOST`-Warnung (tcp/http)
-und fehlgeschlagene Image-Vorbereitung.
+gestartet bzw. installiert, `CONTAINER_HOST`/`DOCKER_HOST`-Warnung (tcp/http),
+fehlgeschlagene Image-Vorbereitung und fehlende Container-Grenzen (Fehlerzeile mit
+„Podman-Umgebung reparieren …“; die Rückfrage erscheint inline in derselben Zeile:
+Erklärung, „Jetzt neu anlegen“ (`attention`) und „Abbrechen“).
 Je Hinweis eine `.note`-Zeile in 13 px über volle Breite, darunter eine
 leise Haarlinie; ohne Hinweis entfällt die Zeile ganz.
 
@@ -220,7 +222,8 @@ durch leise Haarlinien; Zeile = Beschriftung links, Bedienelement rechts:
 1. *Darstellung*: Farbschema System · Hell · Dunkel (Segment-Umschalter).
 2. *Container-Engine (Podman)*: Statuszeile, „Podman starten“ / „Erneut
    prüfen“ bzw. „Podman installieren“ bei Bedarf, „Images aktualisieren“ mit
-   Fortschritt/Ergebnis.
+   Fortschritt/Ergebnis, kurzer Hinweis (`.setting-hint`) und „Podman-Umgebung
+   reparieren …“ mit derselben Inline-Rückfrage.
 3. *KI-Modell*: Punkt + gewähltes Modell bzw. „kein Modell eingerichtet“,
    „KI-Modell verwalten …“.
 4. *Updates*: „Installierte Version“, „Automatisch suchen“ Täglich · Wöchentlich ·

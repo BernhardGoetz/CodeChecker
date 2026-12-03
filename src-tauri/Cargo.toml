@@ -1,7 +1,7 @@
 [package]
 name = "code-pruefer"
 version = "1.1.2"
-description = "Code-Prüfer: Programmieraufgaben lokal in Docker-Containern testen"
+description = "Code-Prüfer: Programmieraufgaben lokal in Podman-Containern testen"
 authors = ["Bernhard Goetz"]
 edition = "2021"
 license = "MIT"
