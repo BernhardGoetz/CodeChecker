@@ -201,6 +201,13 @@ export const getEngine = () => invoke<EngineChoice>("get_engine");
 export const acknowledgeEngineNotice = () => invoke<EngineChoice>("acknowledge_engine_notice");
 /** Windows: installs Podman from the bundled installer (per user); resolves with a German message. */
 export const installPodman = () => invoke<string>("install_podman");
+/**
+ * „Podman-Umgebung reparieren“ (only after the user confirmed): re-creates the
+ * Podman machine (rootful as last resort), reloads the images, probes the limits.
+ */
+export const repairPodman = () => invoke<string>("repair_podman");
+/** German limits error („cgroup-Controller“) in a run or AI error text. */
+export const isLimitsError = (text: string) => text.includes("cgroup-Controller");
 /** Starts Podman and resolves with the status once its API answers. */
 export const startEngine = () => invoke<DockerStatus>("start_engine");
 export const onEngineProgress = (cb: (message: string) => void): Promise<UnlistenFn> =>
@@ -211,6 +218,8 @@ export interface ImagesReport {
   done: string[];
   /** German, non-fatal error messages. */
   errors: string[];
+  /** The probe container could not apply the sandbox limits (German); offer the repair. */
+  limitsError?: string;
 }
 
 /** Loads bundled image archives into the active engine if images are missing. */

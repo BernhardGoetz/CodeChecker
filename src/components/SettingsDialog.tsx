@@ -16,6 +16,7 @@ interface Props {
   busy: boolean;
   onStart: () => void;
   onInstall: () => void;
+  onRepair: () => void;
   onRetry: () => void;
   onUpdateImages: () => void;
   ai: AiStatus | null;
@@ -55,6 +56,7 @@ export function SettingsDialog(p: Props) {
           busy={p.busy}
           onStart={p.onStart}
           onInstall={p.onInstall}
+          onRepair={p.onRepair}
           onRetry={p.onRetry}
           onUpdateImages={p.onUpdateImages}
         />

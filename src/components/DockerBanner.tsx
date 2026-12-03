@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ENGINE_NAME, type DockerStatus, type EngineChoice } from "../api";
 
@@ -38,6 +38,37 @@ function InstallAction({ status, onInstall }: { status: DockerStatus; onInstall:
   );
 }
 
+/**
+ * „Podman-Umgebung reparieren“ with an inline confirmation: the Podman machine
+ * (with its containers and images) is deleted and created anew.
+ */
+export function RepairAction({ onRepair, disabled }: { onRepair: () => void; disabled?: boolean }) {
+  const [asking, setAsking] = useState(false);
+  if (!asking)
+    return (
+      <button onClick={() => setAsking(true)} disabled={disabled}>
+        Podman-Umgebung reparieren …
+      </button>
+    );
+  return (
+    <span className="repair-confirm">
+      {" "}
+      Die Podman-Maschine wird gelöscht und neu angelegt (ihre Container und Images gehen verloren; die
+      Prüf-Umgebungen lädt der Code-Prüfer danach neu). Das kann einige Minuten dauern.{" "}
+      <button
+        className="attention"
+        onClick={() => {
+          setAsking(false);
+          onRepair();
+        }}
+      >
+        Jetzt neu anlegen
+      </button>
+      <button onClick={() => setAsking(false)}>Abbrechen</button>
+    </span>
+  );
+}
+
 export interface ImagesState {
   /** Progress text while images are prepared/updated, otherwise null. */
   busy: string | null;
@@ -55,6 +86,12 @@ export interface EngineState {
   installing: boolean;
   /** Result of the last installation (German). */
   installNote: { text: string; error: boolean } | null;
+  /** Probe container or a run could not apply the sandbox limits (German). */
+  limitsError: string | null;
+  /** „Podman-Umgebung reparieren“ is running. */
+  repairing: boolean;
+  /** Result of the last repair (German). */
+  repairNote: { text: string; error: boolean } | null;
   images: ImagesState;
 }
 
@@ -62,8 +99,9 @@ type Tone = "ok" | "warn" | "error" | "busy" | "neutral";
 
 const name = ENGINE_NAME;
 
-function summary({ status, starting, installing }: EngineState): { tone: Tone; text: string } {
+function summary({ status, starting, installing, repairing }: EngineState): { tone: Tone; text: string } {
   if (installing) return { tone: "busy", text: "Podman wird installiert …" };
+  if (repairing) return { tone: "busy", text: "Podman-Umgebung wird repariert …" };
   if (starting !== null) return { tone: "busy", text: starting };
   if (status === null) return { tone: "neutral", text: "Suche Podman …" };
   if (status.state === "ok") return { tone: "ok", text: `${status.product} ${status.version} läuft` };
@@ -101,15 +139,39 @@ export function EngineNotices({
   onRetry,
   onInstall,
   onAcknowledge,
+  onRepair,
 }: {
   state: EngineState;
   onRetry: () => void;
   onInstall: () => void;
+  /** „Podman-Umgebung reparieren“ (after the inline confirmation). */
+  onRepair: () => void;
   /** Confirms the one-time notice „Ab 1.2.0 nutzt der Code-Prüfer Podman“. */
   onAcknowledge: () => void;
 }) {
-  const { status, engine, starting, startError, images, installing, installNote } = state;
+  const { status, engine, starting, startError, images, installing, installNote, limitsError, repairing, repairNote } =
+    state;
   const notices: ReactNode[] = [];
+  if (repairing) {
+    notices.push(
+      <p key="rep" className="note busy">
+        Podman-Umgebung wird repariert … <span className="muted">Das kann einige Minuten dauern.</span>
+      </p>,
+    );
+  } else if (limitsError) {
+    notices.push(
+      <p key="lim" className="note error">
+        <strong>Die Prüf-Container können nicht sicher begrenzt werden.</strong> {limitsError}
+        <RepairAction onRepair={onRepair} />
+      </p>,
+    );
+  } else if (repairNote) {
+    notices.push(
+      <p key="repn" className={repairNote.error ? "note error" : "note ok"}>
+        {repairNote.text}
+      </p>,
+    );
+  }
   if (engine?.dockerMigration)
     notices.push(
       <p key="mig" className="note warn">
@@ -193,6 +255,7 @@ export function EngineSettings({
   onRetry,
   onInstall,
   onUpdateImages,
+  onRepair,
 }: {
   state: EngineState;
   /** A check or AI run is in progress. */
@@ -201,8 +264,9 @@ export function EngineSettings({
   onRetry: () => void;
   onInstall: () => void;
   onUpdateImages: () => void;
+  onRepair: () => void;
 }) {
-  const { status, starting, startError, images, installing } = state;
+  const { status, starting, startError, images, installing, repairing, repairNote, limitsError } = state;
   const { tone, text } = summary(state);
   const ok = status?.state === "ok";
   return (
@@ -239,6 +303,22 @@ export function EngineSettings({
           Images aktualisieren
         </button>
       </div>
+      {status !== null && status.state !== "notInstalled" && (
+        <>
+          <p className="setting-hint muted">
+            Startet kein Prüf-Container („memory.max“, fehlende Grenzen) oder hängt Podman dauerhaft, legt
+            „Podman-Umgebung reparieren“ die Podman-Maschine neu an (Windows und macOS).
+          </p>
+          <div className="row">
+            <RepairAction onRepair={onRepair} disabled={busy || repairing || starting !== null || installing} />
+          </div>
+        </>
+      )}
+      {repairing && <p className="note busy">Podman-Umgebung wird repariert …</p>}
+      {!repairing && limitsError && <p className="note error">{limitsError}</p>}
+      {!repairing && repairNote && (
+        <p className={repairNote.error ? "note error" : "note ok"}>{repairNote.text}</p>
+      )}
       {images.busy !== null && <p className="note busy">{images.busy}</p>}
       {images.busy === null && images.note && (
         <p className={images.note.error ? "note warn" : "note ok"}>{images.note.text}</p>

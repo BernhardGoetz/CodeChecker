@@ -23,6 +23,8 @@ import {
   onImagesProgress,
   onProgress,
   prepareImages,
+  repairPodman,
+  isLimitsError,
   progressText,
   runTests,
   setUpdateInterval,
@@ -105,6 +107,13 @@ export default function App() {
   const [startError, setStartError] = useState<string | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installNote, setInstallNote] = useState<{ text: string; error: boolean } | null>(null);
+  // Sandbox limits cannot be applied (probe container or a run): offer the repair.
+  const [limitsError, setLimitsError] = useState<string | null>(null);
+  const [repairing, setRepairing] = useState(false);
+  const [repairNote, setRepairNote] = useState<{ text: string; error: boolean } | null>(null);
+  const noteLimits = useCallback((text: string) => {
+    if (isLimitsError(text)) setLimitsError(text);
+  }, []);
   // Podman is started automatically once per app start (only if it is installed).
   const autoStartTried = useRef(false);
   const [languages, setLanguages] = useState<LanguageInfo[]>([]);
@@ -190,6 +199,7 @@ export default function App() {
       setImagesNote(null);
       try {
         const r = await task();
+        if (r.limitsError) setLimitsError(r.limitsError);
         const text = reportText(r, doneText);
         if (text) setImagesNote({ text, error: r.errors.length > 0 });
       } catch (e) {
@@ -263,6 +273,25 @@ export default function App() {
       setInstallNote({ text: String(e), error: true });
     } finally {
       setInstalling(false);
+    }
+    refreshDocker();
+  }, [refreshDocker]);
+
+  // „Podman-Umgebung reparieren“ (confirmed in the banner): re-create the
+  // machine, then check again; the images are prepared anew afterwards.
+  const doRepair = useCallback(async () => {
+    setRepairNote(null);
+    setStartError(null);
+    setRepairing(true);
+    try {
+      const text = await repairPodman();
+      setRepairNote({ text, error: false });
+      setLimitsError(null);
+      imagesPrepared.current = false;
+    } catch (e) {
+      setRepairNote({ text: String(e), error: true });
+    } finally {
+      setRepairing(false);
     }
     refreshDocker();
   }, [refreshDocker]);
@@ -361,6 +390,7 @@ export default function App() {
     docker.state !== "notInstalled" &&
     starting === null &&
     !installing &&
+    !repairing &&
     imagesBusy === null &&
     !running &&
     !generating &&
@@ -657,6 +687,7 @@ export default function App() {
     } catch (e) {
       if (runId !== runCounter.current) return;
       setError(String(e));
+      noteLimits(String(e));
       refreshDocker();
     } finally {
       if (runId === runCounter.current) setRunning(false);
@@ -742,6 +773,9 @@ export default function App() {
     startError,
     installing,
     installNote,
+    limitsError,
+    repairing,
+    repairNote,
     images: { busy: imagesBusy, note: imagesNote },
   };
 
@@ -768,6 +802,7 @@ export default function App() {
         state={engineState}
         onRetry={refreshDocker}
         onInstall={() => void doInstall()}
+        onRepair={() => void doRepair()}
         onAcknowledge={onAcknowledgeNotice}
       />
       <main>
@@ -873,8 +908,9 @@ export default function App() {
                 }}
                 onOpenSetup={() => setSetupOpen(true)}
                 onRunningChange={setGenerating}
-                onFinished={(failed) => {
+                onFinished={(failed, err) => {
                   selectTab("tests");
+                  if (err) noteLimits(err);
                   // Engine errors, or the backend started the engine: show the real state.
                   if (failed || docker?.state !== "ok") refreshDocker();
                 }}
@@ -948,6 +984,7 @@ export default function App() {
           busy={running || generating}
           onStart={() => void doStart()}
           onInstall={() => void doInstall()}
+          onRepair={() => void doRepair()}
           onRetry={refreshDocker}
           onUpdateImages={onUpdateImages}
           ai={ai}

@@ -189,6 +189,7 @@ function updateMock(param: string) {
 }
 
 let noticeShown = false;
+let repaired = false;
 
 export function installMock(): void {
   const params = new URLSearchParams(location.search);
@@ -216,13 +217,13 @@ export function installMock(): void {
               warning: 
                 "Achtung: CONTAINER_HOST/DOCKER_HOST=tcp://192.168.1.20:2375 verbindet unverschlüsselt und ohne Anmeldung über das Netzwerk. Wer diesen Port erreicht, kann Container starten und den Rechner übernehmen. Bitte nur auf dem eigenen Rechner verwenden oder auf den Socket bzw. die Named Pipe der Engine umstellen.",
             };
-          return { state: "ok", product: "Podman", version: "5.8.6" };
+          return { state: "ok", product: "Podman", version: "6.2.1" };
         case "start_engine":
           await sleep(800);
           // ?engine=stopfail: the automatic start fails (header shows „… starten“).
           if (state === "stopfail")
             throw "Podman wurde gestartet, antwortet aber nach 120 s noch nicht. Bitte „Erneut prüfen“ klicken; hilft das nicht, den Computer neu starten.";
-          return { state: "ok", product: "Podman", version: "5.8.6" };
+          return { state: "ok", product: "Podman", version: "6.2.1" };
         case "get_engine":
           // ?engine=docker: update from 1.1.x with Docker Desktop (one-time notice).
           return { engine: "podman", source: "registry", dockerMigration: state === "docker" && !noticeShown };
@@ -235,9 +236,23 @@ export function installMock(): void {
         case "list_languages":
           return LANGUAGES;
         case "prepare_images":
+          await sleep(300);
+          // ?engine=limits: rootless machine without cgroup controllers (offers the repair).
+          if (state === "limits" && !repaired)
+            return {
+              done: [],
+              errors: [],
+              limitsError:
+                "Podman kann die Grenzen der Prüf-Container (Speicher, Prozesse, CPU) nicht setzen; ohne diese Grenzen startet der Code-Prüfer keine Prüfung. Bitte „Podman-Umgebung reparieren“ wählen. Podman meldet: cgroup=v2 controllers=[] rootless=true (Technisch: crun: open `memory.max` for writing: No such file or directory)",
+            };
+          return { done: [], errors: [] };
         case "update_images":
           await sleep(300);
           return { done: [], errors: [] };
+        case "repair_podman":
+          await sleep(2000);
+          repaired = true;
+          return "Die Podman-Umgebung wurde neu angelegt. Die Grenzen der Prüf-Container greifen wieder.";
         case "ai_status":
         case "select_model":
           return AI;

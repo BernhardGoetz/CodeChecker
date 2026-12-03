@@ -29,7 +29,8 @@ interface Props {
   onOpenSetup: () => void;
   onRunningChange: (running: boolean) => void;
   /** Called when a generation ended: the backend may have started the engine (or found it gone). */
-  onFinished: (failed: boolean) => void;
+  /** `error`: the German error text of a failed generation. */
+  onFinished: (failed: boolean, error?: string) => void;
 }
 
 /** Same rule as placeholder_kind in src-tauri/src/runner/template.rs. */
@@ -158,6 +159,7 @@ export function AiPanel({
     const started = Date.now();
     timer.current = window.setInterval(() => setSeconds(Math.round((Date.now() - started) / 1000)), 1000);
     let failed = false;
+    let errorText: string | undefined;
     try {
       const text = taskText;
       const r = await generateTests({
@@ -170,7 +172,8 @@ export function AiPanel({
     } catch (e) {
       if (String(e) === CANCELLED) setCancelled(true);
       else {
-        setError(String(e));
+        errorText = String(e);
+        setError(errorText);
         failed = true;
       }
     } finally {
@@ -178,7 +181,7 @@ export function AiPanel({
       timer.current = null;
       setRunning(false);
       onRunningChange(false);
-      onFinished(failed);
+      onFinished(failed, errorText);
     }
   };
 
