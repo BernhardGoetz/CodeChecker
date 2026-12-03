@@ -280,6 +280,9 @@ pub struct Stats {
     /// answers cut off in prose after complete files (see `Run::cut_off`),
     /// which are counted here too.
     pub solutions_truncated: usize,
+    /// The inputs answer was cut off at the token limit and its complete
+    /// inputs were kept (see [`salvage_inputs`]). Only measured.
+    pub inputs_salvaged: bool,
     /// The task asks for several files (see [`super::multi_file`]): the
     /// solutions were written and checked as files.
     pub multi_file: bool,
@@ -1326,6 +1329,52 @@ pub struct InputsAnswer {
     pub inputs: Vec<String>,
 }
 
+/// Inputs from an answer cut off at the token limit: every string of the
+/// `"inputs"` array that was closed before the cut. `None` if the answer
+/// has no such array or not one complete string.
+///
+/// The model sometimes writes one very long input (e.g. a thousand lines)
+/// and runs into the limit; a second request mostly does the same. The
+/// complete inputs before it are kept instead.
+pub fn salvage_inputs(answer: &str) -> Option<InputsAnswer> {
+    let key = answer.find("\"inputs\"")?;
+    let rest = &answer[key + "\"inputs\"".len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let mut rest = rest.strip_prefix('[')?;
+    let mut inputs = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if !rest.starts_with('"') {
+            break;
+        }
+        // End of the string: the next quote not escaped by a backslash.
+        let mut end = None;
+        let mut escaped = false;
+        for (i, c) in rest.char_indices().skip(1) {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let Ok(s) = serde_json::from_str::<String>(&rest[..=end]) else {
+            break;
+        };
+        inputs.push(s);
+        rest = rest[end + 1..].trim_start();
+        match rest.strip_prefix(',') {
+            Some(r) => rest = r,
+            None => break,
+        }
+    }
+    (!inputs.is_empty()).then_some(InputsAnswer { inputs })
+}
+
 /// Generated inputs: stdin form, no duplicates (also of `existing`), not
 /// too long, at most [`MAX_INPUTS`].
 pub fn clean_inputs(raw: &[String], existing: &[String]) -> Vec<String> {
@@ -2174,6 +2223,39 @@ where
                 .await?;
             if let Some(v) = parse_json(&r.content) {
                 return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The inputs step: like [`Self::json_step`], but an answer cut off at
+    /// the token limit is not requested again – its complete inputs are
+    /// kept ([`salvage_inputs`]). Only if nothing can be kept, the second
+    /// request follows.
+    async fn inputs_step(
+        &self,
+        messages: Vec<super::llama::ChatMessage>,
+    ) -> Result<Option<InputsAnswer>, AiError> {
+        for t in [INPUTS_TEMPERATURE, RETRY_TEMPERATURE] {
+            let r = self
+                .chat(ChatRequest {
+                    messages: messages.clone(),
+                    temperature: t,
+                    max_tokens: INPUTS_MAX_TOKENS,
+                    json_schema: Some(prompts::inputs_schema()),
+                    seed: None,
+                    prefill: None,
+                    stop: Vec::new(),
+                })
+                .await?;
+            if let Some(v) = parse_json(&r.content) {
+                return Ok(Some(v));
+            }
+            if r.finish_reason.as_deref() == Some("length") {
+                if let Some(v) = salvage_inputs(&r.content) {
+                    self.shared().stats.inputs_salvaged = true;
+                    return Ok(Some(v));
+                }
             }
         }
         Ok(None)
@@ -3416,12 +3498,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             }
             let phase = Instant::now();
             let r = run
-                .json_step::<InputsAnswer>(
-                    prompts::inputs_messages(&req.task_text, &inputs_ctx),
-                    prompts::inputs_schema(),
-                    INPUTS_TEMPERATURE,
-                    INPUTS_MAX_TOKENS,
-                )
+                .inputs_step(prompts::inputs_messages(&req.task_text, &inputs_ctx))
                 .await;
             run.shared().stats.phase_ms.inputs = ms(phase.elapsed());
             r
@@ -3674,12 +3751,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             );
             let phase = Instant::now();
             let r = run
-                .json_step::<InputsAnswer>(
-                    prompts::inputs_messages(&req.task_text, &inputs_ctx),
-                    prompts::inputs_schema(),
-                    INPUTS_TEMPERATURE,
-                    INPUTS_MAX_TOKENS,
-                )
+                .inputs_step(prompts::inputs_messages(&req.task_text, &inputs_ctx))
                 .await;
             run.shared().stats.phase_ms.inputs = ms(phase.elapsed());
             r
@@ -6608,6 +6680,63 @@ mod tests {
             }
             Ok(rs)
         }
+    }
+
+    #[test]
+    fn cut_off_inputs_keep_their_complete_strings() {
+        let a = salvage_inputs(r#"{"inputs": ["1 2", "a\"b\\", "1000\nE 1\nA"#).unwrap();
+        assert_eq!(a.inputs, vec!["1 2", "a\"b\\"]);
+        // Escapes and non-ASCII characters are decoded like JSON.
+        let a = salvage_inputs("{\"inputs\":[\"\\u00e4\\n\", \"ü\",").unwrap();
+        assert_eq!(a.inputs, vec!["ä\n", "ü"]);
+        // Nothing complete, no array, or not the inputs key.
+        assert!(salvage_inputs(r#"{"inputs": ["1000\nE 1"#).is_none());
+        assert!(salvage_inputs(r#"{"inputs": "#).is_none());
+        assert!(salvage_inputs(r#"{"other": ["1", "2"#).is_none());
+        assert!(salvage_inputs("").is_none());
+    }
+
+    /// The inputs answer is cut off at the token limit like llama-server
+    /// reports it (`finish_reason` "length", JSON not closed).
+    struct CutInputsLlm<F>(MockLlm<F>);
+
+    impl<F: Fn(&ChatRequest, usize) -> Result<String, AiError> + Sync> Llm for CutInputsLlm<F> {
+        async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+            Ok(self.chat_n(req, 1).await?.remove(0))
+        }
+        async fn chat_n(&self, req: &ChatRequest, n: usize) -> Result<Vec<ChatResponse>, AiError> {
+            let mut rs = self.0.chat_n(req, n).await?;
+            if is_inputs(req) {
+                for r in &mut rs {
+                    r.finish_reason = Some("length".into());
+                }
+            }
+            Ok(rs)
+        }
+    }
+
+    #[test]
+    fn cut_off_inputs_answer_is_salvaged_without_second_request() {
+        let llm = CutInputsLlm(MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["double"],
+            r#"{"inputs": ["5", "7", "1000\n1\n2\n3"#,
+        )));
+        let r = generate_with_llm(&llm, req(None), 3).unwrap();
+        assert_eq!(llm.0.calls().iter().filter(|c| is_inputs(c)).count(), 1);
+        assert!(r.stats.inputs_salvaged);
+        assert_eq!(r.stats.inputs_generated, 2);
+
+        // Nothing to keep: the second request follows as before.
+        let llm = CutInputsLlm(MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["double"],
+            r#"{"inputs": ["1000\n1\n2"#,
+        )));
+        let r = generate_with_llm(&llm, req(None), 3).unwrap();
+        assert_eq!(llm.0.calls().iter().filter(|c| is_inputs(c)).count(), 2);
+        assert!(!r.stats.inputs_salvaged);
+        assert_eq!(r.stats.inputs_generated, 0);
     }
 
     #[test]
