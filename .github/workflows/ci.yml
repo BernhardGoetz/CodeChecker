@@ -61,27 +61,32 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
       # Die App spricht Podman über dessen Docker-kompatible API an; die
-      # Integrationstests laufen gegen den Podman-API-Dienst des Runners
-      # (rootless, Socket im Laufzeitordner des Benutzers).
+      # Integrationstests laufen gegen den Podman-API-Dienst des Runners,
+      # rootful wie in der lokal geprüften Umgebung (Ressourcenlimits ohne
+      # cgroup-Delegation). Der Socket gehört danach dem Runner-Benutzer;
+      # podman-root ruft die Kommandozeile mit sudo auf (gleicher Store).
       - name: Podman-API-Dienst starten
         run: |
           set -euo pipefail
           command -v podman >/dev/null || { sudo apt-get update && sudo apt-get install -y podman; }
-          podman version
-          sock="$XDG_RUNTIME_DIR/podman/podman.sock"
-          mkdir -p "$(dirname "$sock")"
-          nohup podman system service --time=0 "unix://$sock" > "$RUNNER_TEMP/podman-service.log" 2>&1 &
+          sudo podman version
+          sock=/run/podman/podman.sock
+          sudo mkdir -p /run/podman
+          sudo sh -c "nohup podman system service --time=0 unix://$sock > '$RUNNER_TEMP/podman-service.log' 2>&1 &"
           for _ in $(seq 1 30); do
-            [ -S "$sock" ] && break
+            sudo test -S "$sock" && break
             sleep 1
           done
-          [ -S "$sock" ] || { cat "$RUNNER_TEMP/podman-service.log"; exit 1; }
+          sudo test -S "$sock" || { sudo cat "$RUNNER_TEMP/podman-service.log"; exit 1; }
+          sudo chown "$(id -u):$(id -g)" "$sock"
+          printf '#!/bin/sh\nexec sudo podman "$@"\n' | sudo tee /usr/local/bin/podman-root >/dev/null
+          sudo chmod 755 /usr/local/bin/podman-root
           echo "CONTAINER_HOST=unix://$sock" >> "$GITHUB_ENV"
-          echo "CONTAINER_CLI=podman" >> "$GITHUB_ENV"
+          echo "CONTAINER_CLI=podman-root" >> "$GITHUB_ENV"
       - name: Runner-Images lokal bauen
         run: |
-          podman build -t code-pruefer-python:dev images/python
-          podman build -t code-pruefer-java:dev images/java
+          podman-root build -t code-pruefer-python:dev images/python
+          podman-root build -t code-pruefer-java:dev images/java
       - name: Podman-Integrationstests
         working-directory: src-tauri
         run: |
