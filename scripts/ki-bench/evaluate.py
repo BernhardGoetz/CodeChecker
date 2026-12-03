@@ -26,12 +26,12 @@ Tests ist dort eine Annahme, deshalb wird nicht gegen die Referenz geprüft.
 In der Ampel-Spalte steht dort "M" für Gelb mit Hinweis.
 Aufgaben mit kind "api_test" (Klassen-/Methoden-Aufgaben ab 1.2.0, z. B.
 bankaccount, backwards): Die Tests sind Testprogramme ("program"). Jedes wird
-im Runner-Image (Docker, ohne Netz) gegen die Referenzklassen
+im Runner-Image (Podman, ohne Netz) gegen die Referenzklassen
 "reference_files" übersetzt und ausgeführt – mit derselben Ablage wie
 src-tauri/src/runner/test_program.rs (Java: CodePrueferTest, import für jedes
 Paket; Python: der Lader py_loader.py aus dem Repo). "reference_variants"
 nennt weitere vertretbare Lesarten der Aufgabe; ein Test stimmt, wenn er zu
-einer davon passt. Kategorien wie bei Programm-Aufgaben; ohne Docker
+einer davon passt. Kategorien wie bei Programm-Aufgaben; ohne Podman
 "ungeprüft". Ältere Läufe (ohne Feld "taskKind") werden mit "previous_kind"
 der Aufgabe bewertet, damit alte Ergebnisdateien unverändert auswerten.
 
@@ -59,6 +59,9 @@ import subprocess
 import sys
 import tempfile
 from collections import OrderedDict
+
+# Container-Programm für die Referenzprüfung (wie die App: Podman).
+CONTAINER_CLI = os.environ.get("CONTAINER_CLI", "podman")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -188,16 +191,16 @@ class ApiReference:
     def __init__(self, tasks):
         self.tasks = tasks
         self.cache = {}
-        self._docker = None
+        self._engine = None
 
-    def docker_ok(self):
-        if self._docker is None:
+    def engine_ok(self):
+        if self._engine is None:
             try:
-                self._docker = subprocess.run(["docker", "info"], capture_output=True,
+                self._engine = subprocess.run([CONTAINER_CLI, "info"], capture_output=True,
                                               timeout=30).returncode == 0
             except (OSError, subprocess.TimeoutExpired):
-                self._docker = False
-        return self._docker
+                self._engine = False
+        return self._engine
 
     @staticmethod
     def image(language):
@@ -210,8 +213,8 @@ class ApiReference:
 
     def outputs(self, name, programs):
         """Je Programm eine Liste über die Referenz-Varianten von (Art, Code, Ausgabe):
-        Art "run" (Code = Exit-Code) oder "compile"; None ohne Docker."""
-        if not self.docker_ok():
+        Art "run" (Code = Exit-Code) oder "compile"; None ohne Podman."""
+        if not self.engine_ok():
             return None
         todo = [p for p in dict.fromkeys(programs)
                 if any((name, v, p) not in self.cache for v in range(len(self.variants(name))))]
@@ -259,7 +262,7 @@ class ApiReference:
                 os.chmod(dirpath, 0o755)
                 for fn in filenames:
                     os.chmod(os.path.join(dirpath, fn), 0o644)
-            cmd = ["docker", "run", "--rm", "--network", "none", "--read-only",
+            cmd = [CONTAINER_CLI, "run", "--rm", "--network", "none", "--read-only",
                    "--tmpfs", "/work:rw,size=64m,mode=1777", "--tmpfs", "/tmp:rw,size=16m,mode=1777",
                    "--user", "1000:1000", "--memory", "512m", "--pids-limit", "64",
                    "-v", f"{root}:/src:ro", *env, self.image(language), "sh", "-c", script]
@@ -275,7 +278,7 @@ class ApiReference:
                     results[parts[1]] = (parts[2], int(parts[3]), data)
             for i, prog in enumerate(programs):
                 self.cache[(name, variant, prog)] = results.get(
-                    f"t{i + 1}", ("run", None, f"kein Ergebnis (Docker: {p.stderr.strip()[:200]})"))
+                    f"t{i + 1}", ("run", None, f"kein Ergebnis (Podman: {p.stderr.strip()[:200]})"))
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
@@ -317,7 +320,7 @@ def run_solution(task, inputs):
             os.chmod(dirpath, 0o755)
             for fn in filenames:
                 os.chmod(os.path.join(dirpath, fn), 0o644)
-        cmd = ["docker", "run", "--rm", "--network", "none", "--read-only",
+        cmd = [CONTAINER_CLI, "run", "--rm", "--network", "none", "--read-only",
                "--tmpfs", "/work:rw,size=64m,mode=1777", "--tmpfs", "/tmp:rw,size=16m,mode=1777",
                "--user", "1000:1000", "--memory", "512m", "--pids-limit", "64", "-w", "/work",
                "-v", f"{root}:/src:ro", "-e", f"LANG_ID={language}",
@@ -333,7 +336,7 @@ def run_solution(task, inputs):
                 parts = line.split(" ")
                 data = base64.b64decode(parts[4] if len(parts) > 4 else "").decode("utf-8", "replace")
                 results[parts[1]] = (int(parts[3]), data)
-        return [results.get(f"i{i + 1}", (None, f"kein Ergebnis (Docker: {p.stderr.strip()[:200]})"))
+        return [results.get(f"i{i + 1}", (None, f"kein Ergebnis (Podman: {p.stderr.strip()[:200]})"))
                 for i in range(len(inputs))]
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -349,8 +352,8 @@ def check_tasks(tasks, ref, api):
         kind = task.get("kind")
         problems = []
         if kind == "api_test":
-            if not api.docker_ok():
-                print(f"- {name}: ungeprüft (kein Docker)")
+            if not api.engine_ok():
+                print(f"- {name}: ungeprüft (kein Podman)")
                 continue
             programs = [c["program"] for c in checks]
             for c, per_variant in zip(checks, api.outputs(name, programs)):
@@ -363,8 +366,8 @@ def check_tasks(tasks, ref, api):
                 if code != 0 or normalize(out) != normalize(c["expected"]):
                     problems.append(f"reference, Eingabe {c['input']!r}: Exit {code}, {out!r}")
             if task.get("solution_files"):
-                if not api.docker_ok():
-                    problems.append("solution_files ungeprüft (kein Docker)")
+                if not api.engine_ok():
+                    problems.append("solution_files ungeprüft (kein Podman)")
                 else:
                     outs = run_solution(task, [c["input"] for c in checks])
                     for c, (code, out) in zip(checks, outs):

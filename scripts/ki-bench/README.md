@@ -23,8 +23,9 @@ Prompts und Pipeline vorher/nachher verglichen werden können.
   der Aufgabe. `evaluate.py` übersetzt jedes erzeugte Testprogramm im
   Runner-Image (`code-pruefer-<sprache>:dev`, ohne Netz, read-only, wie die
   App) gegen die Referenz, führt es aus und vergleicht mit der erwarteten
-  Ausgabe; ein Test stimmt, wenn er zu einer Referenz passt. Docker ist dafür
-  Pflicht, ohne Docker zählt der Lauf als `ungeprüft`. Läufe aus Versionen vor
+  Ausgabe; ein Test stimmt, wenn er zu einer Referenz passt. Podman ist dafür
+  Pflicht (Programm per `CONTAINER_CLI`, Standard `podman`), ohne Podman
+  zählt der Lauf als `ungeprüft`. Läufe aus Versionen vor
   1.2.0 (ohne Feld `taskKind`) werden nach `previous_kind` bewertet, damit
   alte Ergebnisdateien unverändert auswerten.
 - Aufgaben für mehrere Dateien (ab 1.2.0-e2, `"multi_file": true`):
@@ -53,8 +54,11 @@ Prompts und Pipeline vorher/nachher verglichen werden können.
 ```sh
 scripts/ki-bench/fetch-model.sh ~/llm-bench/models          # 4,7 GB, prüft SHA-256
 scripts/fetch-llama-server.sh linux-x64 ~/llm-bench/llama   # gepinnte Version
-docker build -t code-pruefer-python:dev images/python
-docker build -t code-pruefer-java:dev images/java
+podman build -t code-pruefer-python:dev images/python
+podman build -t code-pruefer-java:dev images/java
+# Podman-API für die App-Pipeline (rootful hier: Socket unter /run/podman)
+podman system service --time=0 unix:///run/podman/podman.sock &
+export CONTAINER_HOST=unix:///run/podman/podman.sock
 ```
 
 ## Lauf
@@ -94,7 +98,7 @@ Kategorien je Lauf: `korrekt` (Grün/Gelb, alle Tests stimmen mit der
 Referenz), `falsch-grün`, `falsch-gelb` (mindestens ein Test weicht ab),
 `rot-leer` (Rot, keine Tests; bei `method_demo` zählt Gelb mit Hinweis als
 `korrekt`, Grün als `falsch-grün`), `api-ungeprüft` (Grün/Gelb bei einer
-`api`-Aufgabe), `ungeprüft` (`api_test` ohne Docker), `fehler` (Lauf
+`api`-Aufgabe), `ungeprüft` (`api_test` ohne Podman), `fehler` (Lauf
 abgebrochen). Dazu je Aufgabe die mittleren
 Zeiten je Phase, Prompt-, Cache- und Ausgabe-Tokens und die Zahl der am
 Token-Limit abgeschnittenen Lösungen.

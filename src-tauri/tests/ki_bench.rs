@@ -6,7 +6,7 @@
 //! class and method tasks against the reference classes in the runner image).
 //!
 //! `#[ignore]`d; needs what `ai_integration.rs` needs (llama-server, a GGUF
-//! model, Docker with the `:dev` runner images). Environment:
+//! model, Podman with the `:dev` runner images). Environment:
 //! - `KI_BENCH_MODEL` (or `CODE_PRUEFER_TEST_MODEL`): path to the GGUF file,
 //! - `KI_BENCH_LLAMA_SERVER` (or `CODE_PRUEFER_LLAMA_SERVER`): llama-server,
 //! - `KI_BENCH_LABEL` (default `bench`): name of the result file,
@@ -185,7 +185,7 @@ fn done_runs(path: &Path) -> HashSet<(String, u64)> {
 }
 
 #[tokio::test]
-#[ignore = "benötigt llama-server, ein GGUF-Modell und Docker mit den Runner-Images"]
+#[ignore = "benötigt llama-server, ein GGUF-Modell und Podman mit den Runner-Images"]
 async fn ki_bench() {
     for (var, img) in [
         ("CODE_PRUEFER_PYTHON_IMAGE", "code-pruefer-python:dev"),
