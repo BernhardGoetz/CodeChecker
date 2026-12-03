@@ -90,7 +90,7 @@ pub struct LanguageConfig {
     /// Environment variable that overrides the image reference (debug
     /// builds only, see [`DEV_OVERRIDES`]).
     pub image_env: &'static str,
-    /// Tag of a locally built image (`docker build -t <local_image> images/<id>`),
+    /// Tag of a locally built image (`podman build -t <local_image> images/<id>`),
     /// used when the default image is neither present nor pullable (debug
     /// builds only).
     pub local_image: &'static str,
@@ -167,7 +167,7 @@ impl LanguageConfig {
 pub static LANGUAGES: &[LanguageConfig] = &[
     LanguageConfig {
         id: "python",
-        name: "Python 3.12",
+        name: "Python 3.15",
         default_image: concat!(
             "ghcr.io/bernhardgoetz/code-pruefer-python:",
             env!("CARGO_PKG_VERSION")
@@ -186,7 +186,7 @@ pub static LANGUAGES: &[LanguageConfig] = &[
     },
     LanguageConfig {
         id: "java",
-        name: "Java 21",
+        name: "Java 25",
         default_image: concat!(
             "ghcr.io/bernhardgoetz/code-pruefer-java:",
             env!("CARGO_PKG_VERSION")

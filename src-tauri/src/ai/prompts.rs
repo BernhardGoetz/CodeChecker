@@ -51,7 +51,7 @@ fn language_rules(language: &str, class_name: Option<&str>, no_input: bool) -> S
         "java" => {
             let class = class_name.unwrap_or(crate::runner::java::DEFAULT_CLASS);
             format!(
-                "Write Java 21. Put everything into `public class {class}` with \
+                "Write Java 25. Put everything into `public class {class}` with \
                  `public static void main(String[] args)` (the file is {class}.java), no \
                  package declaration, no other class with a main method, only the standard \
                  library. {}",
@@ -59,7 +59,7 @@ fn language_rules(language: &str, class_name: Option<&str>, no_input: bool) -> S
             )
         }
         _ => format!(
-            "Write Python 3.12 using only the standard library. {}",
+            "Write Python 3.15 using only the standard library. {}",
             python_input_rule(no_input)
         ),
     };
@@ -72,7 +72,7 @@ fn language_rules(language: &str, class_name: Option<&str>, no_input: bool) -> S
 fn multi_language_rules(language: &str, no_input: bool, start: &str) -> String {
     let base = match language {
         "java" => format!(
-            "Write Java 21, only the standard library. Put every class into its own file named \
+            "Write Java 25, only the standard library. Put every class into its own file named \
              after the class (`public class Punkt` in `Punkt.java`). A class in a package lies \
              in the package's folder and starts with its package declaration (`package bank;` \
              in `bank/Konto.java`); classes of other packages are imported. Exactly one class \
@@ -80,7 +80,7 @@ fn multi_language_rules(language: &str, no_input: bool, start: &str) -> String {
             java_input_rule(no_input)
         ),
         _ => format!(
-            "Write Python 3.12 using only the standard library. Put every module into its own \
+            "Write Python 3.15 using only the standard library. Put every module into its own \
              file; a package is a folder with an `__init__.py`. The program starts with \
              `{start}` in the top folder, which imports the other modules (e.g. `from \
              geometrie.punkt import Punkt`){}; the other modules only define classes, \
@@ -1047,12 +1047,12 @@ fn api_language_rules(language: &str, class_name: Option<&str>) -> String {
         "java" => {
             let class = class_name.unwrap_or(crate::runner::java::DEFAULT_CLASS);
             format!(
-                "Write Java 21. Put the code into `public class {class}` (the file is \
+                "Write Java 25. Put the code into `public class {class}` (the file is \
                  {class}.java); further classes the task asks for go into the same file without \
                  `public`. No package declaration, only the standard library."
             )
         }
-        _ => "Write Python 3.12 using only the standard library. Define the classes and \
+        _ => "Write Python 3.15 using only the standard library. Define the classes and \
               functions at module level with exactly the names from the task (keep names like \
               `reverseString` as they are); a static method or a method of a program becomes a \
               module-level function. No code at module level besides the definitions."
@@ -1103,13 +1103,13 @@ pub fn api_solution_messages(
 fn api_multi_language_rules(language: &str) -> &'static str {
     match language {
         "java" => {
-            "Write Java 21, only the standard library. Put every class into its own file named \
+            "Write Java 25, only the standard library. Put every class into its own file named \
              after the class (`public class Student` in `Student.java`); a class in a package \
              lies in the package's folder and starts with its package declaration, and classes \
              of other packages are imported."
         }
         _ => {
-            "Write Python 3.12 using only the standard library. Put every module into its own \
+            "Write Python 3.15 using only the standard library. Put every module into its own \
              file (a package is a folder with an `__init__.py`) and define the classes and \
              functions at module level with exactly the names from the task. No code at module \
              level besides the definitions and imports."

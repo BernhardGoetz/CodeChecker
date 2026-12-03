@@ -19,14 +19,14 @@ import {
 
 const JAVA = {
   id: "java",
-  name: "Java 21",
+  name: "Java 25",
   sourceFile: "<Klassenname>.java",
   extensions: ["java"],
   template: "public class Main {\n}\n",
   image: "",
   runTimeoutSecs: 8,
 };
-const PY = { ...JAVA, id: "python", name: "Python 3.12", sourceFile: "main.py", extensions: ["py"], template: "print(1)\n" };
+const PY = { ...JAVA, id: "python", name: "Python 3.15", sourceFile: "main.py", extensions: ["py"], template: "print(1)\n" };
 
 test("template workspace: one file named like before", () => {
   assert.deepEqual(templateWorkspace(PY), { files: [{ path: "main.py", content: "print(1)\n" }], active: "main.py", entry: null });

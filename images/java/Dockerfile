@@ -2,9 +2,10 @@
 # Der Container wird von der App mit Netzwerk aus, read-only Root-FS und
 # tmpfs unter /work und /tmp gestartet.
 # Basis-Image per Digest (Manifest-Liste, multi-arch) gepinnt; der Tag dient
-# nur der Lesbarkeit. Aktualisierung: Dependabot (docker) bzw.
-# `docker buildx imagetools inspect eclipse-temurin:<tag>`.
-FROM eclipse-temurin:24.0.2_12-jdk-noble@sha256:dacac8e9a0df0d2bd24e702b4431132875c249930b70555ebd7ca285b5bee684
+# nur der Lesbarkeit; voll qualifiziert, weil Podman keine Kurznamen
+# auflöst (ohne unqualified-search-registries). Aktualisierung: Dependabot (docker) bzw.
+# `skopeo inspect --raw docker://docker.io/library/eclipse-temurin:<tag> | sha256sum`.
+FROM docker.io/library/eclipse-temurin:25.0.5_8-jdk-noble@sha256:3c35c595580ae3342eb34e5832e8e516ded8e767efa4a5fe61b8644d44847b8e
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
