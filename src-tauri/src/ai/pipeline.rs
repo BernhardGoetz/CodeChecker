@@ -1487,7 +1487,16 @@ pub struct Evidence {
     pub input_required: bool,
     /// The solutions ignored the input at first and were repaired: yellow.
     pub input_repaired: bool,
+    /// The program reads input (not confirmed as a task without input):
+    /// then a single test is too little for green.
+    pub reads_input: bool,
 }
+
+/// German yellow reason: a task that reads input got only one test (e.g.
+/// only the sheet's example because no model input was usable).
+pub const SINGLE_TEST_REASON: &str = "Nur ein einziger Testfall – zu wenig, um sich auf die \
+Lösungen zu verlassen (für Grün sind mindestens zwei nötig). Bitte weitere Testfälle mit \
+anderen Eingaben ergänzen.";
 
 /// German red reason when the solutions ignore the input.
 pub const INPUT_IGNORED_REASON: &str = "Die Lösungen lesen die Eingabe nicht: Für verschiedene \
@@ -1642,6 +1651,9 @@ pub fn decide_confidence(e: &Evidence) -> Confidence {
     }
     if e.prompt_merged > 0 {
         yellow.push(PROMPT_MERGED_REASON.into());
+    }
+    if e.reads_input && e.tests == 1 {
+        yellow.push(SINGLE_TEST_REASON.into());
     }
     if yellow.is_empty() {
         let agree = e.min_agreement.map_or("100 %".to_string(), pct);
@@ -3644,6 +3656,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             compiled,
             survivors: survivors.len(),
             examples: examples.len(),
+            reads_input: !no_input_confirmed,
             ..Evidence::default()
         };
         if survivors.is_empty() {
@@ -4685,6 +4698,26 @@ mod tests {
             ..Evidence::default()
         };
         assert_eq!(decide_confidence(&base).level, ConfidenceLevel::Green);
+        // A task that reads input with a single test: at most yellow, with
+        // the reason; without input one test is all there is (green).
+        let one = Evidence {
+            tests: 1,
+            reads_input: true,
+            ..base.clone()
+        };
+        let c = decide_confidence(&one);
+        assert_eq!(c.level, ConfidenceLevel::Yellow);
+        assert!(c.reasons.iter().any(|r| r == SINGLE_TEST_REASON), "{c:?}");
+        let c = decide_confidence(&Evidence {
+            tests: 2,
+            ..one.clone()
+        });
+        assert_eq!(c.level, ConfidenceLevel::Green);
+        let c = decide_confidence(&Evidence {
+            reads_input: false,
+            ..one
+        });
+        assert_eq!(c.level, ConfidenceLevel::Green);
         // 2 of 3 agree, no examples: yellow, the disagreement is named.
         let c = decide_confidence(&Evidence {
             solutions: 3,
