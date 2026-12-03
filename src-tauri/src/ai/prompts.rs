@@ -232,6 +232,39 @@ fn fence(language: &str) -> &'static str {
     }
 }
 
+/// German school grades in comparisons (1.2.0, KI-Benchmark
+/// java-klassen-mehrdatei: all three solutions read „4 oder besser“ as
+/// `note >= 4`, so the majority vote could not catch it). Only added to the
+/// solution prompts of tasks that compare grades ([`compares_grades`]).
+pub const GRADE_SCALE_HINT: &str = "German grades (Noten): 1 is the best grade and 5 (or 6) \
+the worst, so a better grade is a smaller number. \"4 oder besser\" means grade <= 4, \
+\"besser als 3\" means grade < 3, and the best grade is the smallest number.";
+
+/// The task speaks of grades („Note“, „Noten“) and compares them („besser“,
+/// „schlechter“, „beste“). Deterministic and narrow, so other tasks keep
+/// their prompts byte for byte. Pure, unit-tested.
+pub fn compares_grades(task_text: &str) -> bool {
+    let grade = task_text.match_indices("Note").any(|(i, _)| {
+        task_text[i + 4..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_lowercase() || c == 'n')
+    });
+    let lower = task_text.to_lowercase();
+    grade
+        && ["besser", "schlechter", "beste"]
+            .iter()
+            .any(|w| lower.contains(w))
+}
+
+/// [`GRADE_SCALE_HINT`] as the last context line of a solution prompt.
+fn push_grade_hint(user: &mut String, task_text: &str) {
+    if compares_grades(task_text) {
+        user.push_str("\n\n");
+        user.push_str(GRADE_SCALE_HINT);
+    }
+}
+
 fn task_block(task_text: &str) -> String {
     format!("Task (verbatim from the exercise sheet):\n<<<\n{task_text}\n>>>")
 }
@@ -415,6 +448,7 @@ pub fn solution_messages(
         if ctx.no_input { STEPS_RULE } else { "" }
     );
     push_solution_context(&mut user, task_text, ctx);
+    push_grade_hint(&mut user, task_text);
     task_messages(task_text, &user)
 }
 
@@ -931,6 +965,7 @@ pub fn multi_solution_messages(
     );
     push_solution_context(&mut user, task_text, ctx);
     push_layout(&mut user, language, layout);
+    push_grade_hint(&mut user, task_text);
     task_messages(task_text, &user)
 }
 
@@ -1096,6 +1131,7 @@ pub fn api_solution_messages(
         fence(language)
     );
     api_context_lines(&mut user, ctx);
+    push_grade_hint(&mut user, task_text);
     task_messages(task_text, &user)
 }
 
@@ -1132,6 +1168,7 @@ pub fn api_multi_solution_messages(
     );
     api_context_lines(&mut user, ctx);
     push_layout(&mut user, language, layout);
+    push_grade_hint(&mut user, task_text);
     task_messages(task_text, &user)
 }
 
@@ -2158,6 +2195,39 @@ public class Main {",
             .unwrap()
             .iter()
             .any(|r| r == "inputConstraints"));
+    }
+
+    #[test]
+    fn grade_hint_only_for_tasks_that_compare_grades() {
+        let bench =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ki-bench/tasks");
+        let mut hit = Vec::new();
+        for e in std::fs::read_dir(bench).unwrap() {
+            let path = e.unwrap().path();
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            if compares_grades(v["text"].as_str().unwrap()) {
+                hit.push(v["name"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(hit, vec!["java-klassen-mehrdatei"]);
+        assert!(compares_grades("Wie viele Noten sind 4 oder besser?"));
+        assert!(compares_grades(
+            "int besteNote() gibt die kleinste Note zurück."
+        ));
+        // Grades without comparison, or no grades.
+        assert!(!compares_grades(
+            "Lies Punkte und gib die Note als Zahl aus."
+        ));
+        assert!(!compares_grades("Notebook: die beste Wahl ist besser."));
+        let ctx = ApiContext {
+            class_name: Some("Notenliste"),
+            signatures: &[],
+        };
+        let m = api_solution_messages("Noten: 4 oder besser zählen.", "java", &ctx);
+        assert!(m[1].content.ends_with(GRADE_SCALE_HINT), "{}", m[1].content);
+        let m = api_solution_messages("Konto mit Saldo.", "java", &ctx);
+        assert!(!m[1].content.contains("German grades"));
     }
 
     #[test]
