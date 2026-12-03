@@ -6,6 +6,7 @@ pub mod docker_detect;
 pub mod docs;
 pub mod engine;
 pub mod picker;
+pub mod podman_setup;
 pub mod proc_guard;
 pub mod runner;
 pub mod sources_import;
@@ -48,16 +49,37 @@ fn get_engine() -> engine::EngineChoice {
     engine::current()
 }
 
+/// Confirms the one-time notice „Ab 1.2.0 nutzt der Code-Prüfer Podman“.
 #[tauri::command]
-fn set_engine(engine: engine::Engine) -> Result<engine::EngineChoice, String> {
-    engine::save(engine)
+fn acknowledge_engine_notice() -> Result<engine::EngineChoice, String> {
+    engine::acknowledge_migration()
 }
 
-/// Starts the chosen engine (if it is not reachable yet), waits for its API
-/// and returns the resulting status.
+/// Windows: installs Podman from the bundled MSI (per user, no
+/// administrator rights) and returns a German result message.
+#[tauri::command]
+async fn install_podman() -> Result<String, String> {
+    let dir = engine::config_dir()
+        .ok_or_else(|| "Konfigurationsordner ist nicht bekannt.".to_string())?;
+    match podman_setup::install(dir).await? {
+        podman_setup::Installed::Done => Ok(
+            "Podman wurde installiert. Die Podman-Maschine wird beim ersten Prüfen eingerichtet \
+             (einmalig, kann einige Minuten dauern)."
+                .to_string(),
+        ),
+        podman_setup::Installed::RestartRequired => Ok(
+            "Podman wurde installiert. Windows verlangt einen Neustart; bitte den Computer neu \
+             starten."
+                .to_string(),
+        ),
+    }
+}
+
+/// Starts Podman (if it is not reachable yet), waits for its API and
+/// returns the resulting status.
 #[tauri::command]
 async fn start_engine(app: AppHandle) -> Result<docker_detect::DockerStatus, String> {
-    engine::start(engine::current().engine, |message| {
+    engine::start(|message| {
         let _ = app.emit(ENGINE_EVENT, message);
     })
     .await?;
@@ -490,6 +512,7 @@ pub fn run() {
             if let Ok(dir) = app.path().resource_dir() {
                 images::init_bundle_dir(dir.join(images::BUNDLE_SUBDIR));
                 // llama-server and its libraries: <resource_dir>/llama.
+                podman_setup::init(dir.clone());
                 ai::llama::init_resource_dir(dir);
             }
             // Pid file of llama-server; ends a server left over from a
@@ -507,7 +530,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             docker_status,
             get_engine,
-            set_engine,
+            acknowledge_engine_notice,
+            install_podman,
             start_engine,
             list_languages,
             inspect_sources,

@@ -35,9 +35,7 @@ pub const MAX_TESTS: usize = 50;
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
     /// Carries the German reason (timeout or no connection).
-    #[error(
-        "Keine laufende Container-Engine gefunden ({0}). Bitte Docker Desktop oder Podman starten."
-    )]
+    #[error("Keine laufende Container-Engine gefunden ({0}). Bitte Podman starten.")]
     NoEngine(String),
     #[error("Unbekannte Sprache: {0}")]
     UnknownLanguage(String),
@@ -160,8 +158,8 @@ pub struct CollectedOutputs {
 /// " Für Entwickler: …" part of [`RunnerError::ImageMissing`] (debug builds).
 pub fn dev_build_hint(lang: &languages::LanguageConfig) -> String {
     format!(
-        " Für Entwickler: das Image im Projektordner lokal bauen mit docker build -t {} \
-         images/{} (bei Podman „podman build …“) und danach erneut auf „Prüfen“ klicken.",
+        " Für Entwickler: das Image im Projektordner lokal bauen mit podman build -t {} \
+         images/{} und danach erneut auf „Prüfen“ klicken.",
         lang.local_image, lang.id
     )
 }
@@ -1170,19 +1168,19 @@ mod tests {
     #[test]
     fn image_missing_message_is_actionable() {
         let e = |dev_hint: String| RunnerError::ImageMissing {
-            language: "Python 3.12".into(),
+            language: "Python 3.15".into(),
             tried: "a, b".into(),
             dev_hint,
             detail: "denied".into(),
         };
         let msg = e(dev_build_hint(py())).to_string();
-        assert!(msg.contains("docker build -t code-pruefer-python:dev images/python"));
+        assert!(msg.contains("podman build -t code-pruefer-python:dev images/python"));
         assert!(msg.contains("Images aktualisieren"));
         assert!(msg.contains("gesucht: a, b"));
         assert!(msg.contains("denied"));
         // Release builds: no developer instructions.
         let msg = e(String::new()).to_string();
-        assert!(!msg.contains("docker build"), "{msg}");
+        assert!(!msg.contains("podman build"), "{msg}");
         assert!(msg.ends_with("neu installieren."), "{msg}");
     }
 

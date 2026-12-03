@@ -575,7 +575,7 @@ pub trait Executor: Sync {
     fn open(&self, language: &str) -> impl Future<Output = Result<Self::Session, AiError>> + Send;
 }
 
-/// Engine status messages ("Docker Desktop wird gestartet …").
+/// Engine status messages ("Podman wird gestartet …").
 pub type Notify = Arc<dyn Fn(String) + Send + Sync>;
 
 /// How often one test generation may restart/reconnect the engine.
@@ -606,7 +606,7 @@ struct ExecInner {
 /// [`Executor`] using the real sandbox. One engine connection per test
 /// generation: orphan cleanup and the image check run once per language,
 /// not before every program; one container per candidate solution. If the
-/// engine fails (e.g. Docker Desktop restarts or answers too slowly), it is
+/// engine fails (e.g. the Podman machine restarts or answers too slowly), it is
 /// started again via [`engine::ensure_running`], the container is
 /// recreated, the program recompiled and the step repeated.
 pub struct SandboxExecutor {
@@ -719,8 +719,8 @@ impl ExecInner {
             .await?;
             match r {
                 Ok(docker) => break docker,
-                // The engine may be restarting by itself (Docker Desktop
-                // after an update or crash, a service restart): wait a while.
+                // The engine may be restarting by itself (the Podman
+                // machine after an update or crash, a service restart): wait a while.
                 Err(_) if started.elapsed() < RECOVERY_WAIT => {
                     (self.notify)(format!(
                         "Warte auf die Container-Engine … ({} s)",

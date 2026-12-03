@@ -1,13 +1,12 @@
 import type { ReactNode } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ENGINE_NAMES, type DockerStatus, type Engine, type EngineChoice } from "../api";
+import { ENGINE_NAME, type DockerStatus, type EngineChoice } from "../api";
 
 // The only URLs the app may open (synced with capabilities/default.json by a
 // test in src-tauri/src/lib.rs – keep the literals in this file).
-const DOWNLOAD: Record<Engine, string> = {
-  docker: "https://www.docker.com/products/docker-desktop/",
-  podman: "https://podman.io/",
-};
+// macOS: installer (.pkg) and instructions on podman.io; Windows: fallback
+// when the build has no bundled installer.
+const PODMAN_URL = "https://podman.io/";
 
 function ExtLink({ href, children }: { href: string; children: string }) {
   return (
@@ -23,12 +22,19 @@ function ExtLink({ href, children }: { href: string; children: string }) {
   );
 }
 
-/** „Docker Desktop oder Podman“ with links to the download pages. */
-function DownloadLinks() {
+/** „Podman installieren“ (bundled installer) or the link to podman.io. */
+function InstallAction({ status, onInstall }: { status: DockerStatus; onInstall: () => void }) {
+  if (status.state === "notInstalled" && status.installAvailable)
+    return (
+      <button onClick={onInstall} title="Installiert den mitgelieferten Podman-Installer für Ihr Benutzerkonto (ohne Administratorrechte)">
+        Podman installieren
+      </button>
+    );
   return (
-    <>
-      <ExtLink href={DOWNLOAD.docker}>Docker Desktop</ExtLink> oder <ExtLink href={DOWNLOAD.podman}>Podman</ExtLink>
-    </>
+    <span>
+      {" "}
+      Download und Anleitung: <ExtLink href={PODMAN_URL}>podman.io</ExtLink>.
+    </span>
   );
 }
 
@@ -45,19 +51,24 @@ export interface EngineState {
   /** Status message while the engine is being started, otherwise null. */
   starting: string | null;
   startError: string | null;
+  /** Podman is being installed (Windows, bundled installer). */
+  installing: boolean;
+  /** Result of the last installation (German). */
+  installNote: { text: string; error: boolean } | null;
   images: ImagesState;
 }
 
 type Tone = "ok" | "warn" | "error" | "busy" | "neutral";
 
-const engineName = (engine: EngineChoice | null) => (engine ? ENGINE_NAMES[engine.engine] : "Docker/Podman");
+const name = ENGINE_NAME;
 
-function summary({ status, engine, starting }: EngineState): { tone: Tone; text: string } {
+function summary({ status, starting, installing }: EngineState): { tone: Tone; text: string } {
+  if (installing) return { tone: "busy", text: "Podman wird installiert …" };
   if (starting !== null) return { tone: "busy", text: starting };
-  if (status === null) return { tone: "neutral", text: "Suche Container-Engine …" };
+  if (status === null) return { tone: "neutral", text: "Suche Podman …" };
   if (status.state === "ok") return { tone: "ok", text: `${status.product} ${status.version} läuft` };
-  if (status.state === "notRunning") return { tone: "warn", text: `${engineName(engine)} ist nicht gestartet` };
-  return { tone: "error", text: "Keine Container-Engine gefunden" };
+  if (status.state === "notRunning") return { tone: "warn", text: `${name} ist nicht gestartet` };
+  return { tone: "error", text: `${name} ist nicht installiert` };
 }
 
 /** Header: dot + short text, „<Engine> starten“ while the engine is stopped. */
@@ -73,7 +84,7 @@ export function EngineStatus({ state, onStart }: { state: EngineState; onStart: 
       <span className="engine-text">{text}</span>
       {state.starting === null && state.status?.state === "notRunning" && (
         <button className="compact" onClick={onStart}>
-          {engineName(state.engine)} starten
+          {name} starten
         </button>
       )}
     </div>
@@ -81,28 +92,53 @@ export function EngineStatus({ state, onStart }: { state: EngineState; onStart: 
 }
 
 /**
- * Notices under the header that need attention: engine missing/stopped,
- * start errors, security warnings, failed image preparation.
+ * Notices under the header that need attention: Podman missing/stopped,
+ * the one-time Docker-to-Podman notice, start/install errors, security
+ * warnings, failed image preparation.
  */
 export function EngineNotices({
   state,
   onRetry,
-  onOpenSettings,
+  onInstall,
+  onAcknowledge,
 }: {
   state: EngineState;
   onRetry: () => void;
-  onOpenSettings: () => void;
+  onInstall: () => void;
+  /** Confirms the one-time notice „Ab 1.2.0 nutzt der Code-Prüfer Podman“. */
+  onAcknowledge: () => void;
 }) {
-  const { status, engine, starting, startError, images } = state;
-  const name = engineName(engine);
+  const { status, engine, starting, startError, images, installing, installNote } = state;
   const notices: ReactNode[] = [];
+  if (engine?.dockerMigration)
+    notices.push(
+      <p key="mig" className="note warn">
+        <strong>Ab 1.2.0 nutzt der Code-Prüfer Podman.</strong> Docker Desktop wird nicht mehr unterstützt; es
+        bleibt installiert und wird nicht verändert. Die Runner-Images werden in Podman neu geladen.
+        {status?.state === "notInstalled" && !installing && <InstallAction status={status} onInstall={onInstall} />}
+        <button onClick={onAcknowledge}>Verstanden</button>
+      </p>,
+    );
+  if (installing) {
+    notices.push(
+      <p key="inst" className="note busy">
+        Podman wird installiert … <span className="muted">Das kann einige Minuten dauern.</span>
+      </p>,
+    );
+  } else if (installNote) {
+    notices.push(
+      <p key="instn" className={installNote.error ? "note error" : "note ok"}>
+        {installNote.text}
+      </p>,
+    );
+  }
   if (starting !== null) {
     notices.push(
       <p key="st" className="note busy">
         {starting} <span className="muted">Bitte warten – das kann bis zu zwei Minuten dauern.</span>
       </p>,
     );
-  } else if (status !== null && status.state !== "ok") {
+  } else if (status !== null && status.state !== "ok" && !installing) {
     if (startError)
       notices.push(
         <p key="se" className="note error">
@@ -112,19 +148,19 @@ export function EngineNotices({
     if (status.state === "notRunning") {
       notices.push(
         <p key="nr" className="note warn">
-          <strong>{name} ist installiert, aber nicht gestartet.</strong> Die App startet die gewählte Engine
-          automatisch; alternativ {name} selbst starten und dann erneut prüfen.
+          <strong>{name} ist installiert, aber nicht gestartet.</strong> Die App startet Podman automatisch;
+          alternativ „podman machine start“ ausführen und dann erneut prüfen.
           <button onClick={onRetry}>Erneut prüfen</button>
           {status.reason && <span className="engine-reason muted">Verbindungsversuch: {status.reason}</span>}
         </p>,
       );
-    } else {
+    } else if (!engine?.dockerMigration) {
       notices.push(
         <p key="ni" className="note error">
-          Der Code-Prüfer benötigt <DownloadLinks />. Docker Desktop ist kostenlos für private Nutzung/Bildung –
-          bitte Lizenzbedingungen selbst prüfen.
+          <strong>{name} ist nicht installiert.</strong> Der Code-Prüfer führt Programme in Podman-Containern aus
+          (kostenlos, Open Source).
+          <InstallAction status={status} onInstall={onInstall} />
           <button onClick={onRetry}>Erneut prüfen</button>
-          <button onClick={onOpenSettings}>Engine wählen …</button>
         </p>,
       );
     }
@@ -153,44 +189,27 @@ export function EngineNotices({
 export function EngineSettings({
   state,
   busy,
-  onEngineChange,
   onStart,
   onRetry,
+  onInstall,
   onUpdateImages,
 }: {
   state: EngineState;
-  /** A check or AI run is in progress: no engine switch. */
+  /** A check or AI run is in progress. */
   busy: boolean;
-  onEngineChange: (e: Engine) => void;
   onStart: () => void;
   onRetry: () => void;
+  onInstall: () => void;
   onUpdateImages: () => void;
 }) {
-  const { status, engine, starting, startError, images } = state;
+  const { status, starting, startError, images, installing } = state;
   const { tone, text } = summary(state);
-  const name = engineName(engine);
   const ok = status?.state === "ok";
   return (
     <>
-      <div className="setting-row">
-        <label htmlFor="engine-select">Engine</label>
-        <select
-          id="engine-select"
-          value={engine?.engine ?? "docker"}
-          disabled={engine === null || busy || starting !== null}
-          title={busy ? "Bitte warten, bis Prüfung bzw. KI fertig sind" : undefined}
-          onChange={(e) => onEngineChange(e.target.value as Engine)}
-        >
-          {(Object.keys(ENGINE_NAMES) as Engine[]).map((id) => (
-            <option key={id} value={id}>
-              {ENGINE_NAMES[id]}
-            </option>
-          ))}
-        </select>
-      </div>
       <p className="setting-hint muted">
-        Die gewählte Engine wird beim Start der App automatisch gestartet. Code wird lokal in isolierten
-        Containern ausgeführt.
+        Der Code-Prüfer führt Programme lokal in isolierten Podman-Containern aus. Podman wird beim Start der App
+        automatisch gestartet.
       </p>
       <div className="setting-status" role="status">
         <span className={`dot tone-${tone}`} aria-hidden="true" />
@@ -204,14 +223,17 @@ export function EngineSettings({
       {ok && status.warning && <p className="note warn">{status.warning}</p>}
       <div className="row">
         {starting === null && status?.state === "notRunning" && <button onClick={onStart}>{name} starten</button>}
-        {starting === null && status !== null && !ok && <button onClick={onRetry}>Erneut prüfen</button>}
+        {starting === null && !installing && status?.state === "notInstalled" && (
+          <InstallAction status={status} onInstall={onInstall} />
+        )}
+        {starting === null && !installing && status !== null && !ok && <button onClick={onRetry}>Erneut prüfen</button>}
         <button
           onClick={onUpdateImages}
           disabled={!ok || busy || images.busy !== null}
           title={
             ok
               ? "Lädt die Runner-Images dieser Version neu von ghcr.io (Internet nötig)"
-              : "Erst verfügbar, wenn die Container-Engine läuft"
+              : "Erst verfügbar, wenn Podman läuft"
           }
         >
           Images aktualisieren
@@ -224,10 +246,6 @@ export function EngineSettings({
       <p className="setting-hint muted">
         Ältere Versionen der Images werden automatisch gelöscht; behalten werden die aktuelle und die
         vorherige Version.
-      </p>
-      <p className="setting-hint muted">
-        Noch nicht installiert? Download: <DownloadLinks />. Docker Desktop ist kostenlos für private
-        Nutzung/Bildung – bitte Lizenzbedingungen selbst prüfen.
       </p>
     </>
   );

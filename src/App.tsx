@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CANCELLED,
-  ENGINE_NAMES,
+  ENGINE_NAME,
+  acknowledgeEngineNotice,
+  installPodman,
   aiStatus,
   applyVariation,
   cancelVariations,
@@ -23,7 +25,6 @@ import {
   prepareImages,
   progressText,
   runTests,
-  setEngine,
   setUpdateInterval,
   updateInfo,
   warmUpAi,
@@ -32,7 +33,6 @@ import {
   type AiStatus,
   type DockerStatus,
   type GenerateResult,
-  type Engine,
   type CompareMode,
   type EngineChoice,
   type ImagesReport,
@@ -103,9 +103,10 @@ export default function App() {
   const [engine, setEngineChoice] = useState<EngineChoice | null>(null);
   const [starting, setStarting] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
-  // The engine is started automatically once per app start (and after a switch).
+  const [installing, setInstalling] = useState(false);
+  const [installNote, setInstallNote] = useState<{ text: string; error: boolean } | null>(null);
+  // Podman is started automatically once per app start (only if it is installed).
   const autoStartTried = useRef(false);
-  const engineRef = useRef<EngineChoice | null>(null);
   const [languages, setLanguages] = useState<LanguageInfo[]>([]);
   const [languageId, setLanguageId] = useState("python");
   // Open files per language (in memory only, like the code before; nothing is stored).
@@ -221,14 +222,15 @@ export default function App() {
     );
 
   const doStart = useCallback(async () => {
-    const name = engineRef.current ? ENGINE_NAMES[engineRef.current.engine] : "Container-Engine";
     setStartError(null);
-    setStarting(`${name} wird gestartet …`);
+    setStarting(`${ENGINE_NAME} wird gestartet …`);
     try {
       setDocker(await startEngine());
     } catch (e) {
       setStartError(String(e));
-      setDocker(await dockerStatus().catch((): DockerStatus => ({ state: "notInstalled" })));
+      setDocker(
+        await dockerStatus().catch((): DockerStatus => ({ state: "notInstalled", installAvailable: false })),
+      );
     } finally {
       setStarting(null);
     }
@@ -244,30 +246,35 @@ export default function App() {
           void doStart();
         }
       })
-      .catch(() => setDocker({ state: "notInstalled" }));
+      .catch(() => setDocker({ state: "notInstalled", installAvailable: false }));
   }, [doStart]);
 
-  const onEngineChange = async (e: Engine) => {
+  // „Podman installieren“ (Windows): runs the bundled installer, then checks
+  // again and starts Podman (machine setup on first start).
+  const doInstall = useCallback(async () => {
+    setInstallNote(null);
+    setStartError(null);
+    setInstalling(true);
     try {
-      const choice = await setEngine(e);
-      engineRef.current = choice;
-      setEngineChoice(choice);
-      setStartError(null);
+      const text = await installPodman();
+      setInstallNote({ text, error: false });
       autoStartTried.current = false;
-      // Each engine has its own image store.
-      imagesPrepared.current = false;
-      refreshDocker();
-    } catch (err) {
-      setStartError(String(err));
+    } catch (e) {
+      setInstallNote({ text: String(e), error: true });
+    } finally {
+      setInstalling(false);
     }
-  };
+    refreshDocker();
+  }, [refreshDocker]);
+
+  const onAcknowledgeNotice = () =>
+    void acknowledgeEngineNotice()
+      .then(setEngineChoice)
+      .catch((e) => setStartError(String(e)));
 
   useEffect(() => {
     getEngine()
-      .then((choice) => {
-        engineRef.current = choice;
-        setEngineChoice(choice);
-      })
+      .then(setEngineChoice)
       .catch(() => undefined)
       .finally(refreshDocker);
     listLanguages()
@@ -353,6 +360,7 @@ export default function App() {
     docker !== null &&
     docker.state !== "notInstalled" &&
     starting === null &&
+    !installing &&
     imagesBusy === null &&
     !running &&
     !generating &&
@@ -460,7 +468,8 @@ export default function App() {
     if (task.trim() === "" || !taskConfirmed)
       return "Zuerst die Aufgabenstellung einfügen, prüfen und „Text geprüft und korrigiert“ anhaken.";
     // The backend starts the engine itself; only a start in progress blocks.
-    if (starting !== null) return "Docker oder Podman wird gerade gestartet …";
+    if (starting !== null) return "Podman wird gerade gestartet …";
+    if (installing) return "Podman wird gerade installiert …";
     if (imagesBusy !== null) return "Die Runner-Images werden noch vorbereitet …";
     if (ai === null) return "KI-Status wird geladen …";
     if (!ai.hardware.aiAvailable)
@@ -700,9 +709,9 @@ export default function App() {
     : imagesBusy !== null
       ? imagesBusy
       : docker?.state === "notInstalled"
-        ? "Zum Prüfen wird Docker oder Podman benötigt."
+        ? "Zum Prüfen wird Podman benötigt."
         : docker?.state === "notRunning"
-          ? "Die Container-Engine wird beim Prüfen automatisch gestartet."
+          ? "Podman wird beim Prüfen automatisch gestartet."
           : null;
 
   // Updates never interrupt a check or an AI job: the offer waits until
@@ -718,8 +727,10 @@ export default function App() {
         : imagesBusy !== null
           ? "Die Runner-Images werden gerade vorbereitet."
           : starting !== null
-            ? "Die Container-Engine wird gerade gestartet."
-            : null;
+            ? "Podman wird gerade gestartet."
+            : installing
+              ? "Podman wird gerade installiert."
+              : null;
   useEffect(() => {
     if (updateOffer !== null && !updateOpen && updateBusy === null && !settingsOpen && !setupOpen) setUpdateOpen(true);
   }, [updateOffer, updateOpen, updateBusy, settingsOpen, setupOpen]);
@@ -729,6 +740,8 @@ export default function App() {
     engine,
     starting,
     startError,
+    installing,
+    installNote,
     images: { busy: imagesBusy, note: imagesNote },
   };
 
@@ -751,7 +764,12 @@ export default function App() {
           <GearIcon />
         </button>
       </header>
-      <EngineNotices state={engineState} onRetry={refreshDocker} onOpenSettings={() => setSettingsOpen(true)} />
+      <EngineNotices
+        state={engineState}
+        onRetry={refreshDocker}
+        onInstall={() => void doInstall()}
+        onAcknowledge={onAcknowledgeNotice}
+      />
       <main>
         <CodeEditor
           language={language}
@@ -928,8 +946,8 @@ export default function App() {
           onThemeChange={setThemePref}
           engine={engineState}
           busy={running || generating}
-          onEngineChange={(e) => void onEngineChange(e)}
           onStart={() => void doStart()}
+          onInstall={() => void doInstall()}
           onRetry={refreshDocker}
           onUpdateImages={onUpdateImages}
           ai={ai}

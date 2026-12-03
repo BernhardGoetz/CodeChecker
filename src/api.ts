@@ -2,7 +2,8 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type DockerStatus =
-  | { state: "notInstalled" }
+  /** No podman CLI found. installAvailable: this build bundles the Podman installer (Windows). */
+  | { state: "notInstalled"; installAvailable: boolean }
   /** reason: what the connection attempt said, per endpoint (German). */
   | { state: "notRunning"; reason?: string }
   | {
@@ -183,21 +184,24 @@ export const inspectSources = (language: string, files: SourceFile[], entry: str
 export const onProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("run-progress", (e) => cb(e.payload));
 
-export type Engine = "docker" | "podman";
+/** Since 1.2.0 the only engine is Podman. */
+export type Engine = "podman";
 export interface EngineChoice {
   engine: Engine;
-  /** Where the choice came from: app setting, installer (registry) or default. */
+  /** Where the stored value came from: app setting, installer (registry) or default. */
   source: "config" | "registry" | "default";
+  /** Docker Desktop was chosen before 1.2.0; the one-time notice is still due. */
+  dockerMigration: boolean;
 }
 
-export const ENGINE_NAMES: Record<Engine, string> = {
-  docker: "Docker Desktop",
-  podman: "Podman",
-};
+export const ENGINE_NAME = "Podman";
 
 export const getEngine = () => invoke<EngineChoice>("get_engine");
-export const setEngine = (engine: Engine) => invoke<EngineChoice>("set_engine", { engine });
-/** Starts the chosen engine and resolves with the status once its API answers. */
+/** Confirms the notice „Ab 1.2.0 nutzt der Code-Prüfer Podman“. */
+export const acknowledgeEngineNotice = () => invoke<EngineChoice>("acknowledge_engine_notice");
+/** Windows: installs Podman from the bundled installer (per user); resolves with a German message. */
+export const installPodman = () => invoke<string>("install_podman");
+/** Starts Podman and resolves with the status once its API answers. */
 export const startEngine = () => invoke<DockerStatus>("start_engine");
 export const onEngineProgress = (cb: (message: string) => void): Promise<UnlistenFn> =>
   listen<string>("engine-progress", (e) => cb(e.payload));

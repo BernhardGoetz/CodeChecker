@@ -1,8 +1,9 @@
-//! Integration test for bundled image archives (needs Docker and the
-//! locally built `code-pruefer-python:dev` image):
+//! Integration test for bundled image archives (needs Podman and the
+//! locally built `code-pruefer-python:dev` image; the CLI is `podman` or
+//! `CONTAINER_CLI`):
 //!
 //! ```sh
-//! docker build -t code-pruefer-python:dev images/python
+//! podman build -t code-pruefer-python:dev images/python
 //! cd src-tauri && cargo test --test image_bundle -- --ignored --test-threads=1
 //! ```
 //!
@@ -21,29 +22,36 @@ use code_pruefer_lib::runner::{self, docker, images, languages, Progress};
 
 const DEV_IMAGE: &str = "code-pruefer-python:dev";
 
+/// Container CLI: `CONTAINER_CLI` or `podman`.
+fn cli() -> String {
+    std::env::var("CONTAINER_CLI").unwrap_or_else(|_| "podman".to_string())
+}
+
 fn sh(args: &[&str]) {
-    let status = Command::new("docker")
+    let status = Command::new(cli())
         .args(args)
         .status()
-        .expect("docker CLI");
-    assert!(status.success(), "docker {args:?} failed");
+        .expect("container CLI");
+    assert!(status.success(), "{} {args:?} failed", cli());
 }
 
 fn rmi(image: &str) {
-    let _ = Command::new("docker")
+    let _ = Command::new(cli())
         .args(["rmi", image])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 }
 
-/// `docker save <image> | gzip > <dest>`
+/// `podman save --format docker-archive <image> | gzip > <dest>` (the
+/// format of `scripts/export-image-archives.sh`).
 fn save_gz(image: &str, dest: &Path) {
-    let mut save = Command::new("docker")
-        .args(["save", image])
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("docker save");
+    let mut cmd = Command::new(cli());
+    cmd.arg("save");
+    if cli().ends_with("podman") {
+        cmd.args(["--format", "docker-archive"]);
+    }
+    let mut save = cmd.arg(image).stdout(Stdio::piped()).spawn().expect("save");
     let out = std::fs::File::create(dest).unwrap();
     let mut gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
     std::io::copy(save.stdout.as_mut().unwrap(), &mut gz).unwrap();
@@ -125,12 +133,18 @@ async fn load_via_app(archived_as: &str) {
 }
 
 fn image_id(image: &str) -> String {
-    let out = Command::new("docker")
+    let out = Command::new(cli())
         .args(["image", "inspect", "--format", "{{.Id}}", image])
         .output()
-        .expect("docker CLI");
+        .expect("container CLI");
     assert!(out.status.success());
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
+    // Podman prints the ID without the "sha256:" prefix.
+    let id = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    if id.starts_with("sha256:") {
+        id
+    } else {
+        format!("sha256:{id}")
+    }
 }
 
 /// `image-digests.json` as written by `scripts/export-image-archives.sh`.
@@ -147,7 +161,7 @@ fn write_digests(dir: &Path, arch: &str, sha256: &str, image_id: &str) {
 /// manipulated one (wrong file hash, or wrong image ID) is rejected and the
 /// image is removed again.
 #[tokio::test]
-#[ignore = "benötigt Docker und code-pruefer-python:dev"]
+#[ignore = "benötigt Podman und code-pruefer-python:dev"]
 async fn verifies_archive_against_digests() {
     std::env::remove_var("CODE_PRUEFER_PYTHON_IMAGE");
     let lang = languages::get("python").unwrap();
@@ -219,7 +233,7 @@ async fn verifies_archive_against_digests() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und code-pruefer-python:dev"]
+#[ignore = "benötigt Podman und code-pruefer-python:dev"]
 async fn loads_image_from_bundled_archive() {
     let pinned = languages::get("python").unwrap().default_image;
     // Archive carries exactly the pinned reference (as in release builds).

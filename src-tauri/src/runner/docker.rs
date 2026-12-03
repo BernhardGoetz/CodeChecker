@@ -50,12 +50,14 @@ const WRITE_CHUNK: usize = 48 * 1024;
 /// 256 KB of arguments, well below the usual 2 MB limit).
 const WRITE_BATCH: usize = 192 * 1024;
 
-/// `DOCKER_HOST`, if set. It stays supported in release builds because some
-/// Podman and remote setups need it.
+/// `CONTAINER_HOST` (Podman's variable) or else `DOCKER_HOST`, if set. It
+/// stays supported in release builds because some Podman setups need it; it
+/// is only used if Podman answers there (see [`try_host`]).
 pub fn docker_host() -> Option<String> {
-    std::env::var("DOCKER_HOST")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
+    ["CONTAINER_HOST", "DOCKER_HOST"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .find(|h| !h.trim().is_empty())
 }
 
 /// German warning for a `DOCKER_HOST` that talks plain HTTP over the
@@ -66,7 +68,7 @@ pub fn insecure_host_warning(host: Option<&str>) -> Option<String> {
     let lower = host.to_ascii_lowercase();
     (lower.starts_with("tcp://") || lower.starts_with("http://")).then(|| {
         format!(
-            "Achtung: DOCKER_HOST={host} verbindet unverschlüsselt und ohne Anmeldung über das \
+            "Achtung: CONTAINER_HOST/DOCKER_HOST={host} verbindet unverschlüsselt und ohne Anmeldung über das \
              Netzwerk. Wer diesen Port erreicht, kann Container starten und den Rechner \
              übernehmen. Bitte nur auf dem eigenen Rechner verwenden oder auf den Socket bzw. \
              die Named Pipe der Engine umstellen."
@@ -74,8 +76,9 @@ pub fn insecure_host_warning(host: Option<&str>) -> Option<String> {
     })
 }
 
-/// Engine endpoints to try, in order. `DOCKER_HOST` (if set) wins exclusively;
-/// otherwise the endpoints of the chosen engine (see `crate::engine`) come first.
+/// Engine endpoints to try, in order. `CONTAINER_HOST`/`DOCKER_HOST` (if
+/// set) wins exclusively; otherwise Podman's own endpoints come first. Every
+/// endpoint must turn out to be Podman ([`try_host`]).
 pub fn candidate_hosts() -> Vec<String> {
     if let Some(h) = docker_host() {
         return vec![h];
@@ -110,7 +113,7 @@ pub fn candidate_hosts() -> Vec<String> {
         hosts.push("npipe:////./pipe/docker_engine".to_string());
         hosts.push("npipe:////./pipe/podman-machine-default".to_string());
     }
-    engine::prefer(hosts, engine::current().engine)
+    engine::prefer_podman(hosts)
 }
 
 /// How often and how patiently [`connect`] pings the engine.
@@ -206,8 +209,9 @@ pub fn describe_error(e: &bollard::errors::Error) -> String {
                     format!("Endpunkt nicht vorhanden – die Engine läuft nicht ({chain})")
                 }
                 Some(std::io::ErrorKind::PermissionDenied) => format!(
-                    "Zugriff verweigert – unter Windows ggf. Mitglied der Gruppe \
-                     „docker-users“ werden und neu anmelden ({chain})"
+                    "Zugriff verweigert – gehört der Endpunkt einem anderen Benutzer oder \
+                     einer anderen Engine? Podman bitte unter dem eigenen Benutzerkonto \
+                     einrichten ({chain})"
                 ),
                 Some(std::io::ErrorKind::ConnectionRefused) => {
                     format!("Verbindung abgelehnt ({chain})")
@@ -299,12 +303,53 @@ where
     Err(failure_reason(&errors))
 }
 
-/// One connection attempt: client for `host` plus a ping within `timeout`.
+/// Whether `/version` comes from Podman: its first component is „Podman
+/// Engine“ (Docker Desktop and Docker Engine name theirs „Engine“). Pure,
+/// unit-tested.
+pub fn is_podman(v: &bollard::models::SystemVersion) -> bool {
+    let named_podman = |n: &str| n.to_ascii_lowercase().contains("podman");
+    v.components
+        .as_ref()
+        .is_some_and(|c| c.iter().any(|c| named_podman(&c.name)))
+        || v.platform.as_ref().is_some_and(|p| named_podman(&p.name))
+}
+
+/// Product name for messages („Docker Desktop 4.40.0 (Engine 28.1)“).
+pub fn product_name(v: &bollard::models::SystemVersion) -> String {
+    let platform = v
+        .platform
+        .as_ref()
+        .map(|p| p.name.trim())
+        .filter(|n| !n.is_empty());
+    let version = v.version.as_deref().unwrap_or("unbekannt");
+    match platform {
+        Some(p) => format!("{p} (Engine {version})"),
+        None => format!("Engine {version}"),
+    }
+}
+
+/// German reason for an engine that answers but is not Podman.
+pub fn not_podman(v: &bollard::models::SystemVersion) -> String {
+    format!(
+        "antwortet, ist aber nicht Podman ({}) – der Code-Prüfer nutzt ab 1.2.0 nur Podman",
+        product_name(v)
+    )
+}
+
+/// One connection attempt: client for `host`, a ping within `timeout` and
+/// the product check (`/version` must say Podman: the generic endpoints
+/// `docker.sock` and the `docker_engine` pipe may belong to Docker Desktop).
 async fn try_host(host: String, timeout: Duration) -> Result<Docker, AttemptError> {
     let docker = Docker::connect_with_host(&host)
         .map_err(|e| AttemptError::Unreachable(describe_error(&e)))?;
     match tokio::time::timeout(timeout, docker.ping()).await {
-        Ok(Ok(_)) => Ok(docker),
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Err(AttemptError::Unreachable(describe_error(&e))),
+        Err(_) => return Err(AttemptError::Timeout(timeout)),
+    }
+    match tokio::time::timeout(timeout, docker.version()).await {
+        Ok(Ok(v)) if is_podman(&v) => Ok(docker),
+        Ok(Ok(v)) => Err(AttemptError::Unreachable(not_podman(&v))),
         Ok(Err(e)) => Err(AttemptError::Unreachable(describe_error(&e))),
         Err(_) => Err(AttemptError::Timeout(timeout)),
     }
@@ -1201,10 +1246,7 @@ mod tests {
         );
         let msg = RunnerError::NoEngine(reason).to_string();
         assert!(msg.starts_with("Keine laufende Container-Engine gefunden (npipe:"));
-        assert!(
-            msg.ends_with("Bitte Docker Desktop oder Podman starten."),
-            "{msg}"
-        );
+        assert!(msg.ends_with("Bitte Podman starten."), "{msg}");
         assert_eq!(CONNECT_POLICY.ping_timeout, Duration::from_secs(10));
         const { assert!(CONNECT_POLICY.attempts >= 2) };
     }
@@ -1240,7 +1282,7 @@ mod tests {
         );
         let d = describe_error(&io(std::io::ErrorKind::PermissionDenied, "os error 5"));
         assert!(
-            d.starts_with("Zugriff verweigert") && d.contains("docker-users"),
+            d.starts_with("Zugriff verweigert") && d.contains("os error 5"),
             "{d}"
         );
         let d = describe_error(&io(std::io::ErrorKind::ConnectionRefused, "refused"));
@@ -1312,13 +1354,69 @@ mod tests {
 
     #[test]
     fn docker_host_env_overrides_candidates() {
-        // Only this test touches DOCKER_HOST.
-        let old = std::env::var("DOCKER_HOST").ok();
+        // Only this test touches CONTAINER_HOST and DOCKER_HOST.
+        let old: Vec<(&str, Option<String>)> = ["CONTAINER_HOST", "DOCKER_HOST"]
+            .into_iter()
+            .map(|v| (v, std::env::var(v).ok()))
+            .collect();
+        std::env::remove_var("CONTAINER_HOST");
         std::env::set_var("DOCKER_HOST", "tcp://127.0.0.1:2375");
         assert_eq!(candidate_hosts(), vec!["tcp://127.0.0.1:2375".to_string()]);
-        match old {
-            Some(v) => std::env::set_var("DOCKER_HOST", v),
-            None => std::env::remove_var("DOCKER_HOST"),
+        // Podman's own variable wins.
+        std::env::set_var("CONTAINER_HOST", "unix:///run/podman/podman.sock");
+        assert_eq!(
+            candidate_hosts(),
+            vec!["unix:///run/podman/podman.sock".to_string()]
+        );
+        for (v, value) in old {
+            match value {
+                Some(x) => std::env::set_var(v, x),
+                None => std::env::remove_var(v),
+            }
         }
+    }
+
+    fn version(components: &[&str], platform: Option<&str>) -> bollard::models::SystemVersion {
+        bollard::models::SystemVersion {
+            version: Some("5.8.6".into()),
+            platform: platform
+                .map(|name| bollard::models::SystemVersionPlatform { name: name.into() }),
+            components: Some(
+                components
+                    .iter()
+                    .map(|n| bollard::models::SystemVersionComponents {
+                        name: n.to_string(),
+                        version: "1".into(),
+                        details: None,
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_podman_is_accepted() {
+        // Podman 4.9 (Linux) and 5.x (machine): platform is the OS.
+        assert!(is_podman(&version(
+            &["Podman Engine", "Conmon", "OCI Runtime (runc)"],
+            Some("linux/amd64/ubuntu-24.04")
+        )));
+        // Docker Desktop / Docker Engine.
+        let docker = version(
+            &["Engine", "containerd", "runc"],
+            Some("Docker Desktop 4.40.0 (187762)"),
+        );
+        assert!(!is_podman(&docker));
+        let why = not_podman(&docker);
+        assert!(
+            why.contains("nicht Podman") && why.contains("Docker Desktop 4.40.0"),
+            "{why}"
+        );
+        assert!(!is_podman(&version(
+            &["Engine"],
+            Some("Docker Engine - Community")
+        )));
+        assert!(!is_podman(&bollard::models::SystemVersion::default()));
     }
 }

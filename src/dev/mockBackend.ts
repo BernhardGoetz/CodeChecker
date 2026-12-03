@@ -41,8 +41,8 @@ public class Main {
 `;
 
 const LANGUAGES: LanguageInfo[] = [
-  { id: "python", name: "Python 3.13", sourceFile: "main.py", extensions: ["py"], template: PY, image: "ghcr.io/bernhardgoetz/code-pruefer-python:1", runTimeoutSecs: 5 },
-  { id: "java", name: "Java 21", sourceFile: "<Klassenname>.java", extensions: ["java"], template: JAVA, image: "ghcr.io/bernhardgoetz/code-pruefer-java:1", runTimeoutSecs: 10 },
+  { id: "python", name: "Python 3.15", sourceFile: "main.py", extensions: ["py"], template: PY, image: "ghcr.io/bernhardgoetz/code-pruefer-python:1", runTimeoutSecs: 5 },
+  { id: "java", name: "Java 25", sourceFile: "<Klassenname>.java", extensions: ["java"], template: JAVA, image: "ghcr.io/bernhardgoetz/code-pruefer-java:1", runTimeoutSecs: 10 },
 ];
 
 const IMPORTED_SOURCES = {
@@ -188,6 +188,8 @@ function updateMock(param: string) {
   };
 }
 
+let noticeShown = false;
+
 export function installMock(): void {
   const params = new URLSearchParams(location.search);
   const state = params.get("engine") ?? "ok";
@@ -197,12 +199,14 @@ export function installMock(): void {
       const a = args as Record<string, unknown>;
       switch (cmd) {
         case "docker_status":
-          if (state === "missing") return { state: "notInstalled" };
+          // ?engine=missing: Windows build with bundled installer; ?engine=missingmac: only podman.io.
+          if (state === "missing" || state === "docker") return { state: "notInstalled", installAvailable: true };
+          if (state === "missingmac") return { state: "notInstalled", installAvailable: false };
           if (state === "stopped" || state === "stopfail")
             return {
               state: "notRunning",
               reason:
-                "npipe:////./pipe/docker_engine: HTTP 500: Internal Server Error; npipe:////./pipe/podman-machine-default: Endpunkt nicht vorhanden – die Engine läuft nicht (os error 2)",
+                "npipe:////./pipe/podman-machine-default: Endpunkt nicht vorhanden – die Engine läuft nicht (os error 2); npipe:////./pipe/docker_engine: antwortet, ist aber nicht Podman (Docker Desktop 4.40.0 (Engine 28.3.2)) – der Code-Prüfer nutzt ab 1.2.0 nur Podman",
             };
           if (state === "tcp")
             return {
@@ -210,18 +214,24 @@ export function installMock(): void {
               product: "Docker Desktop",
               version: "28.3.2",
               warning: 
-                "Achtung: DOCKER_HOST=tcp://192.168.1.20:2375 verbindet unverschlüsselt und ohne Anmeldung über das Netzwerk. Wer diesen Port erreicht, kann Container starten und den Rechner übernehmen. Bitte nur auf dem eigenen Rechner verwenden oder auf den Socket bzw. die Named Pipe der Engine umstellen.",
+                "Achtung: CONTAINER_HOST/DOCKER_HOST=tcp://192.168.1.20:2375 verbindet unverschlüsselt und ohne Anmeldung über das Netzwerk. Wer diesen Port erreicht, kann Container starten und den Rechner übernehmen. Bitte nur auf dem eigenen Rechner verwenden oder auf den Socket bzw. die Named Pipe der Engine umstellen.",
             };
-          return { state: "ok", product: "Docker Desktop", version: "28.3.2" };
+          return { state: "ok", product: "Podman", version: "5.8.6" };
         case "start_engine":
           await sleep(800);
           // ?engine=stopfail: the automatic start fails (header shows „… starten“).
-          if (state === "stopfail") throw "Docker Desktop hat nicht innerhalb von 2 Minuten geantwortet.";
-          return { state: "ok", product: "Docker Desktop", version: "28.3.2" };
+          if (state === "stopfail")
+            throw "Podman wurde gestartet, antwortet aber nach 120 s noch nicht. Bitte „Erneut prüfen“ klicken; hilft das nicht, den Computer neu starten.";
+          return { state: "ok", product: "Podman", version: "5.8.6" };
         case "get_engine":
-          return { engine: "docker", source: "config" };
-        case "set_engine":
-          return { engine: a.engine, source: "config" };
+          // ?engine=docker: update from 1.1.x with Docker Desktop (one-time notice).
+          return { engine: "podman", source: "registry", dockerMigration: state === "docker" && !noticeShown };
+        case "acknowledge_engine_notice":
+          noticeShown = true;
+          return { engine: "podman", source: "config", dockerMigration: false };
+        case "install_podman":
+          await sleep(1500);
+          return "Podman wurde installiert. Die Podman-Maschine wird beim ersten Prüfen eingerichtet (einmalig, kann einige Minuten dauern).";
         case "list_languages":
           return LANGUAGES;
         case "prepare_images":

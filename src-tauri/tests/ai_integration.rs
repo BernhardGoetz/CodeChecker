@@ -366,7 +366,7 @@ const SAMPLES: &[Sample] = &[
 ];
 
 #[tokio::test]
-#[ignore = "benötigt llama-server, ein GGUF-Modell und Docker mit den Runner-Images"]
+#[ignore = "benötigt llama-server, ein GGUF-Modell und Podman mit den Runner-Images"]
 async fn pipeline_on_sample_tasks() {
     setup_images();
     let cancel = CancellationToken::new();
@@ -477,7 +477,7 @@ impl Llm for ScriptedLlm {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn pipeline_with_real_sandbox() {
     setup_images();
     let cancel = CancellationToken::new();
@@ -574,7 +574,7 @@ async fn pipeline_with_real_sandbox() {
 /// compiled together in the real sandbox; a solution with an invalid path
 /// is repaired.
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn pipeline_with_real_sandbox_multi_file() {
     setup_images();
     let cancel = CancellationToken::new();
@@ -671,37 +671,58 @@ async fn pipeline_with_real_sandbox_multi_file() {
     assert!(r.reference_files.unwrap().len() >= 2);
 }
 
+/// Container CLI: `CONTAINER_CLI` or `podman`.
+fn cli() -> String {
+    std::env::var("CONTAINER_CLI").unwrap_or_else(|_| "podman".to_string())
+}
+
 /// Sandbox containers of this test process (label `de.code-pruefer.sandbox`).
 fn sandbox_containers() -> Vec<String> {
-    let out = std::process::Command::new("docker")
+    let out = std::process::Command::new(cli())
         .args(["ps", "-aq", "--filter", "label=de.code-pruefer.sandbox"])
         .output()
-        .expect("docker ps");
+        .expect("podman ps");
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(String::from)
         .collect()
 }
 
-fn dockerd_running() -> bool {
-    std::process::Command::new("docker")
-        .arg("info")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+/// Podman's API service (`podman system service`) answers.
+fn engine_running() -> bool {
+    let host = service_uri();
+    let Some(path) = host.strip_prefix("unix://") else {
+        return false;
+    };
+    #[cfg(unix)]
+    return std::os::unix::net::UnixStream::connect(path).is_ok();
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
-/// Stops dockerd (all containers die with it) and starts it again in the
-/// background, as happens when Docker Desktop restarts.
-fn restart_dockerd() {
+/// API endpoint of the test engine: `CONTAINER_HOST`, `DOCKER_HOST` or
+/// Podman's rootful default socket.
+fn service_uri() -> String {
+    ["CONTAINER_HOST", "DOCKER_HOST"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|h| !h.is_empty()))
+        .unwrap_or_else(|| "unix:///run/podman/podman.sock".to_string())
+}
+
+/// Stops Podman's API service, removes the sandbox containers (as a
+/// restarting Podman machine does) and starts the service again a few
+/// seconds later in the background.
+fn restart_engine() {
+    let pattern = "podman system service";
     let _ = std::process::Command::new("pkill")
-        .args(["-x", "dockerd"])
+        .args(["-f", pattern])
         .status();
-    // Wait until the process has exited (it holds its pid file until then).
     let alive = || {
         std::process::Command::new("pgrep")
-            .args(["-x", "dockerd"])
+            .args(["-f", pattern])
             .stdout(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
@@ -712,18 +733,28 @@ fn restart_dockerd() {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(!alive(), "dockerd läuft noch");
-    let log = std::env::temp_dir().join("code-pruefer-dockerd-restart.log");
+    assert!(!alive(), "podman system service läuft noch");
+    let _ = std::process::Command::new(cli())
+        .args(["rm", "-f", "--filter", "label=de.code-pruefer.sandbox"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let log = std::env::temp_dir().join("code-pruefer-podman-restart.log");
     std::process::Command::new("sh")
         .args([
             "-c",
-            &format!("setsid dockerd > {} 2>&1 < /dev/null &", log.display()),
+            &format!(
+                "setsid sh -c 'sleep 3; exec {} system service --time=0 {}' > {} 2>&1 < /dev/null &",
+                cli(),
+                service_uri(),
+                log.display()
+            ),
         ])
         .status()
-        .expect("dockerd starten");
+        .expect("podman system service starten");
 }
 
-/// Model that restarts dockerd while it "writes" the second solution.
+/// Model that restarts the engine while it "writes" the second solution.
 struct RestartingLlm {
     inner: ScriptedLlm,
     solution_calls: std::sync::Mutex<usize>,
@@ -740,28 +771,28 @@ impl Llm for RestartingLlm {
                 *c
             };
             if n == 2 {
-                eprintln!("-- dockerd wird neu gestartet --");
-                tokio::task::spawn_blocking(restart_dockerd).await.unwrap();
+                eprintln!("-- Podman-Dienst wird neu gestartet --");
+                tokio::task::spawn_blocking(restart_engine).await.unwrap();
             }
         }
         self.inner.chat(req).await
     }
 }
 
-/// The engine fails in the middle of a test generation (dockerd is stopped,
-/// its containers die, and it comes back a few seconds later): the run must
-/// reconnect and finish with the same result. Needs root and a dockerd that
-/// may be restarted (Linux CI or dev container), so it is opt-in:
-/// `CODE_PRUEFER_TEST_DOCKERD_RESTART=1`.
+/// The engine fails in the middle of a test generation (Podman's API service
+/// is stopped, the sandbox containers die, and it comes back a few seconds
+/// later): the run must reconnect and finish with the same result. Needs a
+/// `podman system service` that may be restarted (Linux CI or dev
+/// container), so it is opt-in: `CODE_PRUEFER_TEST_ENGINE_RESTART=1`.
 #[tokio::test]
-#[ignore = "startet dockerd neu (root); CODE_PRUEFER_TEST_DOCKERD_RESTART=1"]
+#[ignore = "startet podman system service neu; CODE_PRUEFER_TEST_ENGINE_RESTART=1"]
 async fn pipeline_survives_engine_restart() {
-    if std::env::var("CODE_PRUEFER_TEST_DOCKERD_RESTART").as_deref() != Ok("1") {
-        eprintln!("übersprungen: CODE_PRUEFER_TEST_DOCKERD_RESTART=1 setzen");
+    if std::env::var("CODE_PRUEFER_TEST_ENGINE_RESTART").as_deref() != Ok("1") {
+        eprintln!("übersprungen: CODE_PRUEFER_TEST_ENGINE_RESTART=1 setzen");
         return;
     }
     setup_images();
-    assert!(dockerd_running());
+    assert!(engine_running());
     let before = sandbox_containers();
     let cancel = CancellationToken::new();
     let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -813,13 +844,13 @@ async fn pipeline_survives_engine_restart() {
         exec.recoveries(),
         r.tests
     );
-    assert!(dockerd_running());
+    assert!(engine_running());
     assert!(exec.recoveries() >= 1, "kein Engine-Fehler beobachtet");
     assert_eq!(r.stats.solutions_passed, 3);
     assert_eq!(r.confidence.level, ConfidenceLevel::Green);
     let expected: Vec<&str> = r.tests.iter().map(|t| t.expected.as_str()).collect();
     assert_eq!(expected, vec!["7\n", "0\n", "7\n"]);
-    // Containers that died with the old dockerd are cleaned up as orphans.
+    // Containers left over from the restart are cleaned up as orphans.
     let docker = code_pruefer_lib::runner::docker::connect().await.unwrap();
     code_pruefer_lib::runner::docker::remove_orphans(&docker, std::time::Duration::ZERO)
         .await

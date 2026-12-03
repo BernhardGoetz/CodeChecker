@@ -1,11 +1,12 @@
-//! Integration tests against a real Docker/Podman engine.
+//! Integration tests against a real Podman engine (CLI: `podman` or
+//! `CONTAINER_CLI`; API: Podman's socket, e.g. via `CONTAINER_HOST`).
 //!
 //! They are `#[ignore]`d because they need a running engine and the runner
 //! images. Run them with locally built images:
 //!
 //! ```sh
-//! docker build -t code-pruefer-python:dev images/python
-//! docker build -t code-pruefer-java:dev images/java
+//! podman build -t code-pruefer-python:dev images/python
+//! podman build -t code-pruefer-java:dev images/java
 //! cd src-tauri && cargo test -- --ignored --test-threads=1
 //! ```
 //!
@@ -67,7 +68,7 @@ fn statuses(r: &RunReport) -> Vec<TestStatus> {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn python_pass_fail_crlf() {
     let code = "a, b = map(int, input().split())\r\nprint(a + b)\r\n";
     let r = run(
@@ -82,7 +83,7 @@ async fn python_pass_fail_crlf() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn python_syntax_error_is_compile_error() {
     let r = run("python", "print(\n", vec![tc("", "")]).await;
     assert!(!r.compile_ok);
@@ -90,7 +91,7 @@ async fn python_syntax_error_is_compile_error() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn python_timeout_is_killed_and_next_test_still_runs() {
     let code = "import sys\nif input() == 'loop':\n    while True: pass\nprint('ok')\n";
     let r = run("python", code, vec![tc("loop\n", ""), tc("x\n", "ok\n")]).await;
@@ -100,7 +101,7 @@ async fn python_timeout_is_killed_and_next_test_still_runs() {
 /// Nothing a test leaves running survives into the next test: neither a
 /// detached background process nor one that closed its output.
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn left_over_processes_are_killed_after_each_test() {
     let code = r#"
 import os, time
@@ -151,7 +152,7 @@ else:
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn python_runtime_error_and_truncation() {
     let r = run(
         "python",
@@ -170,7 +171,7 @@ async fn python_runtime_error_and_truncation() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn sandbox_is_hardened() {
     let code = r#"
 import os, socket
@@ -195,7 +196,7 @@ open('/work/ok.txt', 'w').write('x'); print('work-ok')
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn tokens_mode_ignores_line_structure() {
     setup();
     let code = "n = int(input())\nfor i in range(n):\n    print(i, end='  ')\n";
@@ -224,7 +225,7 @@ async fn tokens_mode_ignores_line_structure() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn forbid_trailing_newline_rejects_print() {
     setup();
     let request = |code: &str, forbid| RunRequest {
@@ -260,7 +261,7 @@ async fn forbid_trailing_newline_rejects_print() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn collect_outputs_runs_every_input() {
     setup();
     let inputs: Vec<String> = vec!["2\n".into(), "5\n".into(), "x\n".into()];
@@ -299,7 +300,7 @@ async fn collect_outputs_runs_every_input() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn java_compile_and_run() {
     let code = "import java.util.*;\npublic class Main { public static void main(String[] a) { Scanner s = new Scanner(System.in); System.out.println(\"Hallo \" + s.nextLine() + \" ä\"); } }\n";
     let r = run("java", code, vec![tc("Welt\n", "Hallo Welt ä\n")]).await;
@@ -308,7 +309,7 @@ async fn java_compile_and_run() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn java_wrong_class_name_gives_hint() {
     let r = run("java", "public class Aufgabe { }\n", vec![tc("", "")]).await;
     assert!(!r.compile_ok);
@@ -316,7 +317,7 @@ async fn java_wrong_class_name_gives_hint() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn java_any_class_name_and_package() {
     // Class named after the task sheet: stored as Time.java, run as Time.
     let code = "import java.util.Scanner;\n// class Fake { }\npublic class Time {\n    \
@@ -346,7 +347,7 @@ async fn java_any_class_name_and_package() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn containers_are_removed() {
     let _ = run("python", "print(1)\n", vec![tc("", "1")]).await;
     assert!(
@@ -355,32 +356,37 @@ async fn containers_are_removed() {
     );
 }
 
+/// Container CLI: `CONTAINER_CLI` or `podman`.
+fn cli() -> String {
+    std::env::var("CONTAINER_CLI").unwrap_or_else(|_| "podman".to_string())
+}
+
 fn sandbox_containers() -> Vec<String> {
-    let out = std::process::Command::new("docker")
+    let out = std::process::Command::new(cli())
         .args(["ps", "-aq", "--filter", "label=de.code-pruefer.sandbox"])
         .output()
-        .expect("docker CLI");
+        .expect("container CLI");
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .map(String::from)
         .collect()
 }
 
-/// `docker create` of an idle container with the sandbox labels.
+/// `podman create` of an idle container with the sandbox labels.
 fn create_labeled(instance: &str) -> String {
     let instance_label = format!("{}={instance}", docker::INSTANCE_LABEL);
-    let out = std::process::Command::new("docker")
+    let out = std::process::Command::new(cli())
         .args(["create", "--label", "de.code-pruefer.sandbox=1", "--label"])
         .arg(&instance_label)
         .args(["code-pruefer-python:dev", "sleep", "infinity"])
         .output()
-        .expect("docker CLI");
+        .expect("container CLI");
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn orphaned_sandboxes_are_removed() {
     let client = docker::connect().await.expect("engine");
     let own = create_labeled(docker::instance_id());
@@ -405,7 +411,7 @@ async fn orphaned_sandboxes_are_removed() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn falls_back_to_local_dev_image_without_override() {
     // Simulates a Windows start without env vars where the published default
     // image is neither present nor downloadable: the locally built `:dev` tag
@@ -447,7 +453,7 @@ async fn falls_back_to_local_dev_image_without_override() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker"]
+#[ignore = "benötigt Podman"]
 async fn missing_override_image_gives_actionable_error() {
     let old = std::env::var("CODE_PRUEFER_PYTHON_IMAGE").ok();
     std::env::set_var("CODE_PRUEFER_PYTHON_IMAGE", UNRESOLVABLE_IMAGE);
@@ -475,20 +481,18 @@ async fn missing_override_image_gives_actionable_error() {
         Err(e) => e.to_string(),
     };
     assert!(
-        msg.contains("docker build -t code-pruefer-python:dev images/python"),
+        msg.contains("podman build -t code-pruefer-python:dev images/python"),
         "{msg}"
     );
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker"]
+#[ignore = "benötigt Podman"]
 async fn start_is_a_no_op_when_engine_already_answers() {
     let mut messages = Vec::new();
-    code_pruefer_lib::engine::start(code_pruefer_lib::engine::Engine::Docker, |m| {
-        messages.push(m)
-    })
-    .await
-    .expect("engine should already be reachable");
+    code_pruefer_lib::engine::start(|m| messages.push(m))
+        .await
+        .expect("engine should already be reachable");
     assert!(messages.is_empty(), "{messages:?}");
 }
 
@@ -496,7 +500,7 @@ async fn start_is_a_no_op_when_engine_already_answers() {
 /// test repository: tags the local `code-pruefer-python:dev` several times
 /// and checks which tags survive.
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn cleanup_removes_outdated_tags() {
     use code_pruefer_lib::runner::cleanup;
 
@@ -586,7 +590,7 @@ async fn run_files(
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn java_multi_file_with_packages() {
     let konto = "package bank;\n\npublic class BankAccount {\n    private double balance;\n    \
                  public String deposit(double amount) {\n        balance += amount;\n        \
@@ -629,7 +633,7 @@ async fn java_multi_file_with_packages() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn java_three_classes_and_main_default_package() {
     let files = vec![
         sf(
@@ -658,7 +662,7 @@ async fn java_three_classes_and_main_default_package() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn java_two_mains_needs_entry() {
     let files = || {
         vec![
@@ -689,7 +693,7 @@ async fn java_two_mains_needs_entry() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn python_modules_and_package() {
     // Package with __init__.py, start file main.py in the root folder.
     let punkt =
@@ -747,7 +751,7 @@ async fn python_modules_and_package() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn stale_files_are_removed_between_compiles() {
     setup();
     let lang = runner::language("java").unwrap();
@@ -861,7 +865,7 @@ const BANK_EXPECTED: &str = "Your current balance is €100.0\nYou have insuffic
                              The amount must be greater than zero.\nUnknown\n";
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn java_test_program_with_student_main() {
     let statements = "BankAccount a = new BankAccount();\nSystem.out.println(a.withdraw(1));\n";
     let r = run(
@@ -894,7 +898,7 @@ async fn java_test_program_with_student_main() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn java_test_program_class_without_main_and_mismatch() {
     // Only the class (Aufgabe 6.2 asks for no main).
     let code = BANK_ACCOUNT
@@ -968,7 +972,7 @@ async fn java_test_program_class_without_main_and_mismatch() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn java_test_program_with_packages() {
     let konto = "package bank;\n\npublic class BankAccount {\n    private double balance;\n    \
                  public String deposit(double amount) {\n        balance += amount;\n        \
@@ -1045,7 +1049,7 @@ print("Demo", BankAccount(name).deposit(1))
 "#;
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn python_test_program_with_input_on_import() {
     // The module reads input on import: EOFError while loading, the class
     // stays defined; its demo output is not part of the test output.
@@ -1100,7 +1104,7 @@ async fn python_test_program_with_input_on_import() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn python_test_program_respects_main_guard() {
     let files = vec![
         sf(
@@ -1141,7 +1145,7 @@ async fn python_test_program_respects_main_guard() {
 }
 
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn session_runs_test_programs_for_the_ai() {
     setup();
     let lang = runner::language("java").unwrap();
@@ -1185,7 +1189,7 @@ async fn session_runs_test_programs_for_the_ai() {
 /// macOS clutter, a text file, a Windows-1252 file) is imported and the
 /// files are checked like typed ones.
 #[tokio::test]
-#[ignore = "benötigt Docker und die Runner-Images"]
+#[ignore = "benötigt Podman und die Runner-Images"]
 async fn imported_zip_and_folder_run() {
     use code_pruefer_lib::picker::PickKind;
     use code_pruefer_lib::sources_import;
