@@ -635,6 +635,70 @@ pub fn instance_id() -> &'static str {
 }
 
 /// Names of the sandboxes this process is using right now.
+/// At most this many sandbox containers run at the same time, over all
+/// paths (Prüfen, variation test, test generation, probe). The AI pipeline
+/// keeps one container per candidate solution, so it needs as many permits
+/// as solutions (at most [`crate::ai::llama::MAX_PARALLEL_REQUESTS`]).
+pub const MAX_SANDBOXES: usize = 3;
+
+/// Permits for running sandbox containers ([`MAX_SANDBOXES`]).
+pub fn sandbox_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_SANDBOXES)))
+}
+
+/// Flows that keep several containers at once (test generation, variation
+/// test) take this lock for their whole run, so two such flows never wait
+/// for each other's permits (no deadlock): every other holder of a permit
+/// keeps only one container and never waits while holding it.
+pub fn multi_sandbox_lock() -> &'static Arc<tokio::sync::Mutex<()>> {
+    static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
+}
+
+/// The engine cannot apply the sandbox's resource limits: the cgroup
+/// controllers (memory, pids, cpu) are not available to it, e.g. crun's
+/// „open `memory.max` for writing“ in a rootless WSL machine created by
+/// Podman <= 6.1 on WSL >= 2.9 (Podman #29966, #29749). Restarting the
+/// engine does not help, so this is not an engine error to recover from.
+/// Pure, unit-tested.
+pub fn is_limits_error(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    ["memory.max", "pids.max", "cpu.max", "memory.swap.max"]
+        .iter()
+        .any(|f| t.contains(f))
+        || (t.contains("controller") && t.contains("not available"))
+        || t.contains("cgroup controller")
+}
+
+/// German message for [`is_limits_error`]; `detail` is the engine's text,
+/// `diagnosis` optional output of `podman info`.
+pub fn limits_message(detail: &str, diagnosis: Option<&str>) -> String {
+    let diag = diagnosis
+        .map(|d| format!(" Podman meldet: {d}."))
+        .unwrap_or_default();
+    format!(
+        "Podman kann für die Prüf-Container keine Speicher-, Prozess- und CPU-Grenzen setzen \
+         (in der Podman-Umgebung fehlen die cgroup-Controller). Ohne diese Grenzen startet der \
+         Code-Prüfer keine Programme. Bitte unter Einstellungen → Container-Engine „Podman-\
+         Umgebung reparieren“ klicken (die Podman-Maschine wird dabei neu angelegt).{diag} \
+         (Technisch: {})",
+        shorten(detail)
+    )
+}
+
+/// Converts an engine error of container creation/start: limit errors
+/// become [`RunnerError::Limits`], everything else stays an engine error.
+async fn sandbox_error(e: bollard::errors::Error) -> RunnerError {
+    let text = describe_error(&e);
+    if is_limits_error(&text) {
+        let diagnosis = engine::podman_info_summary().await;
+        RunnerError::Limits(limits_message(&text, diagnosis.as_deref()))
+    } else {
+        e.into()
+    }
+}
+
 fn active() -> std::sync::MutexGuard<'static, HashSet<String>> {
     static ACTIVE: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
     ACTIVE
@@ -765,10 +829,17 @@ pub struct Sandbox {
     docker: Docker,
     id: String,
     name: String,
+    /// One of [`MAX_SANDBOXES`]; released when the sandbox is dropped.
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Sandbox {
     pub async fn create(docker: &Docker, image: &str) -> Result<Self, RunnerError> {
+        let slot = sandbox_slots()
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| RunnerError::Other("Prüf-Container nicht verfügbar.".into()))?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -788,17 +859,18 @@ impl Sandbox {
             Ok(created) => created.id,
             Err(e) => {
                 active().remove(&name);
-                return Err(e.into());
+                return Err(sandbox_error(e).await);
             }
         };
         let sandbox = Sandbox {
             docker: docker.clone(),
             id,
             name,
+            _slot: slot,
         };
         if let Err(e) = sandbox.docker.start_container(&sandbox.id, None).await {
             sandbox.remove().await;
-            return Err(e.into());
+            return Err(sandbox_error(e).await);
         }
         Ok(sandbox)
     }
@@ -1393,6 +1465,59 @@ mod tests {
             ),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn missing_cgroup_controllers_are_recognised() {
+        // crun on a rootless WSL machine of Podman <= 6.1 on WSL >= 2.9.
+        let crun = "HTTP 500: crun: open `/sys/fs/cgroup/user.slice/libpod-x.scope/container/memory.max` for writing: No such file or directory: OCI runtime attempted to invoke a command that was not found";
+        assert!(is_limits_error(crun));
+        assert!(is_limits_error(
+            "crun: opening file `pids.max` for writing: Permission denied"
+        ));
+        assert!(is_limits_error(
+            "HTTP 500: crun: open `cpu.max`: No such file"
+        ));
+        assert!(is_limits_error(
+            "the requested cgroup controller `memory` is not available: OCI runtime error"
+        ));
+        assert!(!is_limits_error("HTTP 500: no such image"));
+        assert!(!is_limits_error(
+            "Endpunkt nicht vorhanden – die Engine läuft nicht"
+        ));
+        let m = limits_message(crun, Some("cgroup=v2 controllers=[] rootless=true"));
+        assert!(m.contains("Podman-Umgebung reparieren"), "{m}");
+        assert!(m.contains("controllers=[]"), "{m}");
+        assert!(m.contains("memory.max"), "{m}");
+        // Not an engine error: no restart/reconnect attempts.
+        assert!(!RunnerError::Limits(m).is_engine_error());
+    }
+
+    #[test]
+    fn at_most_three_sandboxes_at_once() {
+        assert_eq!(MAX_SANDBOXES, 3);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let slots = sandbox_slots();
+            let held: Vec<_> = (0..MAX_SANDBOXES)
+                .map(|_| slots.clone().try_acquire_owned().expect("frei"))
+                .collect();
+            // A fourth container waits.
+            assert!(slots.clone().try_acquire_owned().is_err());
+            let waiting =
+                tokio::time::timeout(Duration::from_millis(20), slots.clone().acquire_owned())
+                    .await;
+            assert!(waiting.is_err(), "vierter Container darf nicht starten");
+            drop(held);
+            assert_eq!(slots.available_permits(), MAX_SANDBOXES);
+            // Multi-container runs are serialised.
+            let a = multi_sandbox_lock().clone().try_lock_owned().unwrap();
+            assert!(multi_sandbox_lock().clone().try_lock_owned().is_err());
+            drop(a);
+        });
     }
 
     #[test]

@@ -665,6 +665,235 @@ async fn launch(on_message: &mut (dyn FnMut(String) + Send)) -> Result<Option<St
     Ok(note)
 }
 
+const PODMAN_INFO: &[&str] = &[
+    "info",
+    "--format",
+    "cgroup={{.Host.CgroupsVersion}} controllers={{.Host.CgroupControllers}} \
+     rootless={{.Host.Security.Rootless}}",
+];
+
+/// `podman info` in one line (cgroup version, controllers, rootless) as
+/// extra diagnosis for a limits error; `None` without CLI or on failure.
+/// Not decisive: setups whose probe container works can report no
+/// controllers here.
+pub async fn podman_info_summary() -> Option<String> {
+    let podman = podman_path()?;
+    let out = run_cmd(&podman, &strings(PODMAN_INFO), PODMAN_QUERY_TIMEOUT)
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// Version of the installed Podman CLI (`podman --version`).
+pub async fn podman_version() -> Option<(u32, u32, u32)> {
+    let podman = podman_path()?;
+    let out = run_cmd(&podman, &strings(&["--version"]), PODMAN_QUERY_TIMEOUT)
+        .await
+        .ok()?;
+    podman_setup::parse_podman_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+// ---------------------------------------------------------------------------
+// „Podman-Umgebung reparieren“
+
+/// Result of a successful repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Repaired {
+    /// New machine (rootless) whose probe container works.
+    Recreated,
+    /// The new rootless machine still lacked the controllers; the machine
+    /// now runs rootful (containers still run as 1000:1000 without
+    /// capabilities, network or writable root file system).
+    Rootful,
+}
+
+/// What [`repair_with`] needs from the outside world; the real
+/// implementation is [`RealRepair`], tests use a simulation.
+pub trait RepairOps: Sync {
+    /// Runs `podman <args>`; `Err` with the German detail on failure.
+    fn podman(
+        &self,
+        args: Vec<String>,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    /// The machine to repair (default or first), `None` if there is none.
+    fn machine(&self) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    /// Windows: German hint if WSL2 is not ready.
+    fn wsl_missing(&self) -> impl Future<Output = Option<String>> + Send;
+    /// Connects to the started machine, loads the bundled images and starts
+    /// the probe container: `Ok(None)` limits work, `Ok(Some(msg))` limits
+    /// missing (German message), `Err` anything else.
+    fn start_and_probe(
+        &self,
+        machine: &str,
+        on_message: &mut (dyn FnMut(String) + Send),
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send;
+}
+
+/// Default machine name of `podman machine init`.
+pub const DEFAULT_MACHINE: &str = "podman-machine-default";
+
+/// Re-creates the Podman machine (only after the user confirmed: its
+/// containers and images are deleted): stop, remove, init with the
+/// installed Podman (machines from Podman >= 6.2 get the cgroup controllers
+/// on WSL >= 2.9), start, probe. If the controllers are still missing, the
+/// machine is switched to rootful (`podman machine set --rootful`) and
+/// probed again. The limits are never left out: if the probe still fails,
+/// the repair fails with the message.
+pub async fn repair_with<O: RepairOps>(
+    ops: &O,
+    on_message: &mut (dyn FnMut(String) + Send),
+) -> Result<Repaired, String> {
+    let existing = ops.machine().await?;
+    let name = existing
+        .clone()
+        .unwrap_or_else(|| DEFAULT_MACHINE.to_string());
+    if let Some(m) = &existing {
+        on_message("Podman-Maschine wird angehalten …".into());
+        // Already stopped is fine.
+        let _ = ops
+            .podman(strings(&["machine", "stop", m]), PODMAN_CMD_TIMEOUT)
+            .await;
+        on_message("Alte Podman-Maschine wird entfernt …".into());
+        ops.podman(
+            strings(&["machine", "rm", "--force", m]),
+            PODMAN_CMD_TIMEOUT,
+        )
+        .await
+        .map_err(|e| format!("Die alte Podman-Maschine ließ sich nicht entfernen: {e}"))?;
+    }
+    if cfg!(windows) {
+        if let Some(msg) = ops.wsl_missing().await {
+            return Err(msg);
+        }
+    }
+    on_message("Neue Podman-Maschine wird eingerichtet (kann einige Minuten dauern) …".into());
+    ops.podman(strings(&["machine", "init", &name]), PODMAN_INIT_TIMEOUT)
+        .await
+        .map_err(|e| format!("Die Podman-Maschine konnte nicht eingerichtet werden: {e}"))?;
+    on_message("Podman wird gestartet …".into());
+    ops.podman(strings(&["machine", "start", &name]), PODMAN_CMD_TIMEOUT)
+        .await
+        .map_err(|e| format!("Die neue Podman-Maschine startet nicht: {e}"))?;
+    let Some(first) = ops.start_and_probe(&name, on_message).await? else {
+        return Ok(Repaired::Recreated);
+    };
+    on_message(
+        "Auch die neue Maschine kann die Grenzen nicht setzen – sie wird auf „rootful“ \
+         umgestellt …"
+            .into(),
+    );
+    ops.podman(strings(&["machine", "stop", &name]), PODMAN_CMD_TIMEOUT)
+        .await
+        .map_err(|e| format!("Die Podman-Maschine ließ sich nicht anhalten: {e} ({first})"))?;
+    ops.podman(
+        strings(&["machine", "set", "--rootful", &name]),
+        PODMAN_CMD_TIMEOUT,
+    )
+    .await
+    .map_err(|e| format!("„podman machine set --rootful“ ist fehlgeschlagen: {e} ({first})"))?;
+    ops.podman(strings(&["machine", "start", &name]), PODMAN_CMD_TIMEOUT)
+        .await
+        .map_err(|e| format!("Die Podman-Maschine startet nicht: {e}"))?;
+    match ops.start_and_probe(&name, on_message).await? {
+        None => Ok(Repaired::Rootful),
+        Some(msg) => Err(format!(
+            "Die Podman-Umgebung wurde neu angelegt und auf „rootful“ umgestellt, kann die \
+             Grenzen aber weiterhin nicht setzen. Bitte WSL aktualisieren („wsl --update“) und \
+             den Computer neu starten. {msg}"
+        )),
+    }
+}
+
+/// The real [`RepairOps`].
+pub struct RealRepair {
+    pub podman: PathBuf,
+}
+
+impl RepairOps for RealRepair {
+    async fn podman(&self, args: Vec<String>, timeout: Duration) -> Result<(), String> {
+        let out = run_cmd(&self.podman, &args, timeout).await?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(output_detail(&out))
+        }
+    }
+
+    async fn machine(&self) -> Result<Option<String>, String> {
+        let list = run_cmd(&self.podman, &strings(PODMAN_LIST), PODMAN_QUERY_TIMEOUT).await?;
+        if !list.status.success() {
+            return Err(format!(
+                "„podman machine list“ ist fehlgeschlagen: {}",
+                output_detail(&list)
+            ));
+        }
+        Ok(pick_machine(&String::from_utf8_lossy(&list.stdout)))
+    }
+
+    async fn wsl_missing(&self) -> Option<String> {
+        podman_setup::wsl_missing().await
+    }
+
+    async fn start_and_probe(
+        &self,
+        machine: &str,
+        on_message: &mut (dyn FnMut(String) + Send),
+    ) -> Result<Option<String>, String> {
+        refresh_podman_pipe(Some(machine)).await;
+        let docker = ensure_running(&mut *on_message).await?;
+        crate::runner::reset_limits_probe();
+        on_message("Prüf-Umgebungen werden in Podman geladen …".into());
+        let report = crate::runner::images::prepare_all(&docker, |_| {}).await;
+        if let Some(e) = report.errors.first() {
+            return Err(format!("Die Prüf-Umgebungen ließen sich nicht laden: {e}"));
+        }
+        on_message("Prüfe die Grenzen der Prüf-Container …".into());
+        match crate::runner::probe_present_image(&docker).await {
+            Ok(true) => Ok(None),
+            Ok(false) => Err(
+                "Die Prüf-Umgebungen fehlen (kein Image zum Prüfen der Grenzen). Bitte \
+                 „Images aktualisieren“ klicken."
+                    .to_string(),
+            ),
+            Err(crate::runner::RunnerError::Limits(msg)) => Ok(Some(msg)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Stops the default Podman machine (before an update of Podman itself);
+/// errors are ignored (the machine may not exist or not run).
+pub async fn stop_machine() {
+    if let Some(podman) = podman_path() {
+        let _ = run_cmd(
+            &podman,
+            &strings(&["machine", "stop", DEFAULT_MACHINE]),
+            Duration::from_secs(120),
+        )
+        .await;
+    }
+}
+
+/// „Podman-Umgebung reparieren“ (Windows/macOS, after confirmation in the
+/// app). See [`repair_with`].
+pub async fn repair(mut on_message: impl FnMut(String) + Send) -> Result<Repaired, String> {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return Err(
+            "Die Reparatur der Podman-Maschine gibt es nur unter Windows und macOS.".to_string(),
+        );
+    }
+    let podman = podman_path().ok_or_else(not_installed)?;
+    if STARTING.swap(true, Ordering::SeqCst) {
+        return Err("Podman wird gerade gestartet – bitte danach erneut versuchen.".to_string());
+    }
+    let r = repair_with(&RealRepair { podman }, &mut on_message).await;
+    STARTING.store(false, Ordering::SeqCst);
+    r
+}
+
 /// stderr of a failed command, else stdout, else the exit code.
 fn output_detail(out: &std::process::Output) -> String {
     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -989,6 +1218,113 @@ mod tests {
         poll_interval: Duration::from_millis(1),
         timeout: Duration::from_millis(200),
     };
+
+    /// Simulated repair: records the podman calls; `probes` are the
+    /// results of the probe after each start (`true`: limits work).
+    struct SimRepair {
+        machine: Option<&'static str>,
+        probes: Mutex<Vec<bool>>,
+        calls: Mutex<Vec<String>>,
+        fail_on: Option<&'static str>,
+    }
+
+    impl SimRepair {
+        fn new(machine: Option<&'static str>, probes: &[bool]) -> Self {
+            Self {
+                machine,
+                probes: Mutex::new(probes.iter().rev().copied().collect()),
+                calls: Mutex::new(Vec::new()),
+                fail_on: None,
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl RepairOps for SimRepair {
+        async fn podman(&self, args: Vec<String>, _t: Duration) -> Result<(), String> {
+            let call = args.join(" ");
+            self.calls.lock().unwrap().push(call.clone());
+            match self.fail_on {
+                Some(f) if call.starts_with(f) => Err("kaputt".into()),
+                _ => Ok(()),
+            }
+        }
+        async fn machine(&self) -> Result<Option<String>, String> {
+            Ok(self.machine.map(str::to_string))
+        }
+        async fn wsl_missing(&self) -> Option<String> {
+            None
+        }
+        async fn start_and_probe(
+            &self,
+            machine: &str,
+            _m: &mut (dyn FnMut(String) + Send),
+        ) -> Result<Option<String>, String> {
+            self.calls.lock().unwrap().push(format!("probe {machine}"));
+            let ok = self.probes.lock().unwrap().pop().expect("probe");
+            Ok((!ok).then(|| "Grenzen fehlen".to_string()))
+        }
+    }
+
+    fn repair_sim(sim: &SimRepair) -> Result<Repaired, String> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(repair_with(sim, &mut |_| {}))
+    }
+
+    #[test]
+    fn repair_recreates_the_machine_and_probes() {
+        let sim = SimRepair::new(Some("podman-machine-default"), &[true]);
+        assert_eq!(repair_sim(&sim), Ok(Repaired::Recreated));
+        assert_eq!(
+            sim.calls(),
+            vec![
+                "machine stop podman-machine-default",
+                "machine rm --force podman-machine-default",
+                "machine init podman-machine-default",
+                "machine start podman-machine-default",
+                "probe podman-machine-default",
+            ]
+        );
+        // No machine yet: only init + start + probe.
+        let sim = SimRepair::new(None, &[true]);
+        assert_eq!(repair_sim(&sim), Ok(Repaired::Recreated));
+        assert_eq!(sim.calls()[0], format!("machine init {DEFAULT_MACHINE}"));
+    }
+
+    #[test]
+    fn repair_falls_back_to_rootful_but_never_drops_limits() {
+        let sim = SimRepair::new(Some("dev"), &[false, true]);
+        assert_eq!(repair_sim(&sim), Ok(Repaired::Rootful));
+        let calls = sim.calls();
+        assert_eq!(
+            &calls[4..],
+            &[
+                "probe dev",
+                "machine stop dev",
+                "machine set --rootful dev",
+                "machine start dev",
+                "probe dev",
+            ]
+        );
+        // Still no limits: an error, never a run without limits.
+        let sim = SimRepair::new(Some("dev"), &[false, false]);
+        let e = repair_sim(&sim).unwrap_err();
+        assert!(e.contains("rootful") && e.contains("Grenzen fehlen"), "{e}");
+        // A failing step stops the repair with its reason.
+        let mut sim = SimRepair::new(Some("dev"), &[]);
+        sim.fail_on = Some("machine init");
+        let e = repair_sim(&sim).unwrap_err();
+        assert!(
+            e.contains("nicht eingerichtet") && e.contains("kaputt"),
+            "{e}"
+        );
+        assert!(!sim.calls().iter().any(|c| c.starts_with("probe")));
+    }
 
     fn ensure(sim: &SimEngine) -> (Result<&'static str, String>, Vec<String>) {
         let starting = AtomicBool::new(false);

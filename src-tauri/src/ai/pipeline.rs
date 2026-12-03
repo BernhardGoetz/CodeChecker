@@ -604,6 +604,9 @@ struct ExecInner {
     recoveries: AtomicUsize,
     containers: AtomicUsize,
     compiles: AtomicUsize,
+    /// [`runner::docker::multi_sandbox_lock`] for the whole run: this run
+    /// keeps several containers at once.
+    _multi: tokio::sync::OwnedMutexGuard<()>,
 }
 
 /// [`Executor`] using the real sandbox. One engine connection per test
@@ -623,6 +626,14 @@ impl SandboxExecutor {
         notify: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Self, AiError> {
         let notify: Notify = Arc::new(notify);
+        let lock = runner::docker::multi_sandbox_lock().clone();
+        let multi = match lock.clone().try_lock_owned() {
+            Ok(g) => g,
+            Err(_) => {
+                notify("Warte, bis eine andere KI-Prüfung ihre Prüf-Container freigibt …".into());
+                cancellable(&cancel, async { Ok(lock.lock_owned().await) }).await?
+            }
+        };
         let n = notify.clone();
         let docker = cancellable(&cancel, async {
             engine::ensure_running(move |m| n(m))
@@ -642,6 +653,7 @@ impl SandboxExecutor {
                 recoveries: AtomicUsize::new(0),
                 containers: AtomicUsize::new(0),
                 compiles: AtomicUsize::new(0),
+                _multi: multi,
             }),
         })
     }

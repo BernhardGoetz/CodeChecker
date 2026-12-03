@@ -75,6 +75,79 @@ async fn install_podman() -> Result<String, String> {
     }
 }
 
+/// „Podman-Umgebung reparieren“ (after the user confirmed that the Podman
+/// machine is re-created): on Windows first upgrades an older Podman from
+/// the bundled installer, then re-creates the machine (rootful as last
+/// resort), reloads the bundled images and probes the limits. Returns a
+/// German result message.
+#[tauri::command]
+async fn repair_podman(app: AppHandle) -> Result<String, String> {
+    let emit = {
+        let app = app.clone();
+        move |m: String| {
+            let _ = app.emit(ENGINE_EVENT, m);
+        }
+    };
+    // Podman < 6.2 (e.g. 5.8 from an earlier test build) is first updated from
+    // the bundled MSI – but only a per-user installation, which is exactly
+    // where the MSI installs to; a machine-wide one would otherwise stay
+    // first on PATH. A failed update is reported, the repair still runs.
+    let mut note = String::new();
+    if cfg!(windows) && podman_setup::bundled_installer().is_some() {
+        if let Some(v) = engine::podman_version()
+            .await
+            .filter(|v| *v < podman_setup::MIN_PODMAN)
+        {
+            let found = format!("{}.{}.{}", v.0, v.1, v.2);
+            if engine::podman_path().is_some_and(|p| podman_setup::is_per_user_install(&p)) {
+                emit(format!(
+                    "Podman {found} wird auf Version {} aktualisiert …",
+                    podman_setup::PODMAN_VERSION
+                ));
+                engine::stop_machine().await;
+                let dir = engine::config_dir()
+                    .ok_or_else(|| "Konfigurationsordner ist nicht bekannt.".to_string())?;
+                match podman_setup::upgrade(dir).await {
+                    Ok(podman_setup::Installed::RestartRequired) => {
+                        return Ok(
+                            "Podman wurde aktualisiert. Windows verlangt einen Neustart; \
+                                   bitte den Computer neu starten und danach erneut „Podman-\
+                                   Umgebung reparieren“ klicken."
+                                .to_string(),
+                        )
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        note = format!(
+                            "Podman {found} konnte nicht auf {} aktualisiert werden ({e}). ",
+                            podman_setup::PODMAN_VERSION
+                        )
+                    }
+                }
+            } else {
+                note = format!(
+                    "Hinweis: Podman {found} ist für alle Benutzer installiert und wurde nicht \
+                     automatisch aktualisiert; empfohlen ist Podman {} oder neuer. ",
+                    podman_setup::PODMAN_VERSION
+                );
+            }
+        }
+    }
+    let done = match engine::repair(emit)
+        .await
+        .map_err(|e| format!("{note}{e}"))?
+    {
+        engine::Repaired::Recreated => "Die Podman-Umgebung wurde neu angelegt. Die Grenzen der \
+             Prüf-Container funktionieren."
+            .to_string(),
+        engine::Repaired::Rootful => "Die Podman-Umgebung wurde neu angelegt und läuft jetzt \
+             „rootful“; die Grenzen der Prüf-Container funktionieren. Die Programme laufen \
+             weiterhin als eingeschränkter Benutzer ohne Netzwerk."
+            .to_string(),
+    };
+    Ok(format!("{note}{done}"))
+}
+
 /// Starts Podman (if it is not reachable yet), waits for its API and
 /// returns the resulting status.
 #[tauri::command]
@@ -124,10 +197,16 @@ async fn run_tests(app: AppHandle, request: RunRequest) -> Result<RunReport, Run
 async fn prepare_images(app: AppHandle) -> Result<images::ImagesReport, RunnerError> {
     let docker = docker::connect().await?;
     let _ = docker::remove_orphans(&docker, docker::ORPHAN_AGE).await;
-    let report = images::prepare_all(&docker, |p| {
+    let mut report = images::prepare_all(&docker, |p| {
         let _ = app.emit(IMAGES_EVENT, p);
     })
     .await;
+    // Probe container with the sandbox's limits (see runner::probe_limits).
+    match runner::probe_present_image(&docker).await {
+        Err(RunnerError::Limits(msg)) => report.limits_error = Some(msg),
+        Err(e) => report.errors.push(format!("Probe-Container: {e}")),
+        Ok(_) => {}
+    }
     spawn_cleanup(&docker, &report);
     Ok(report)
 }
@@ -532,6 +611,7 @@ pub fn run() {
             get_engine,
             acknowledge_engine_notice,
             install_podman,
+            repair_podman,
             start_engine,
             list_languages,
             inspect_sources,

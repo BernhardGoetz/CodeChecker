@@ -1264,3 +1264,28 @@ async fn imported_zip_and_folder_run() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The probe container applies exactly the sandbox limits and reads them
+/// back. With `EXPECT_LIMITS_ERROR=1` (an engine without working limits,
+/// e.g. rootless Podman on cgroup v1, which ignores limits with a warning)
+/// the probe must fail with the German limits message instead.
+#[tokio::test]
+#[ignore = "needs a running Podman engine"]
+async fn limits_probe_reads_the_sandbox_limits_back() {
+    setup();
+    let image = std::env::var("CODE_PRUEFER_PYTHON_IMAGE").unwrap();
+    let engine = docker::connect().await.expect("engine");
+    let r = runner::probe_limits(&engine, &image).await;
+    if std::env::var("EXPECT_LIMITS_ERROR").as_deref() == Ok("1") {
+        match r {
+            Err(runner::RunnerError::Limits(msg)) => {
+                assert!(msg.contains("Podman-Umgebung reparieren"), "{msg}");
+                assert!(msg.contains("cgroup-Controller"), "{msg}");
+                println!("{msg}");
+            }
+            other => panic!("expected a limits error, got {other:?}"),
+        }
+    } else {
+        r.expect("limits must work on this engine");
+    }
+}

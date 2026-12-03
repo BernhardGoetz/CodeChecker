@@ -60,6 +60,11 @@ pub enum RunnerError {
     /// nicht vorhanden …“) instead of bollard's English text.
     #[error("Fehler der Container-Engine: {}", docker::describe_error(.0))]
     Docker(#[from] bollard::errors::Error),
+    /// The engine cannot set the sandbox's resource limits (German message
+    /// from [`docker::limits_message`]). Not recoverable by a restart; the
+    /// limits are never left out.
+    #[error("{0}")]
+    Limits(String),
     #[error("{0}")]
     Other(String),
 }
@@ -307,7 +312,103 @@ pub async fn prepare(
 ) -> Result<String, RunnerError> {
     // Left-overs of crashed runs; failures do not block the run.
     let _ = docker::remove_orphans(docker, docker::ORPHAN_AGE).await;
-    images::ensure_image(docker, lang, on_progress).await
+    let image = images::ensure_image(docker, lang, on_progress).await?;
+    if !LIMITS_CHECKED.load(std::sync::atomic::Ordering::SeqCst) {
+        on_progress(Progress::Phase {
+            message: "Prüfe die Grenzen der Prüf-Container …".into(),
+        });
+        probe_limits(docker, &image).await?;
+    }
+    Ok(image)
+}
+
+/// A probe container with exactly the sandbox's limits started once since
+/// the app (or the last repair) started; see [`probe_limits`].
+static LIMITS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The decisive check whether the engine can apply the sandbox's resource
+/// limits (memory, pids, cpu): starts and removes one sandbox container
+/// from `image` (same configuration as every check, so the same limits).
+/// `podman info` is only used as extra diagnosis in the message, because
+/// it can report no controllers for setups that work. A missing limit is
+/// [`RunnerError::Limits`]; the limits are never left out.
+///
+/// Starting is not enough: rootless Podman on cgroup v1 only warns
+/// („Resource limits are not supported and ignored on cgroups V1 rootless
+/// systems“) and starts the container without limits. So the probe also
+/// reads the memory limit inside the container (cgroup v2 `memory.max`,
+/// else v1 `memory.limit_in_bytes`) and requires the sandbox's value.
+pub async fn probe_limits(docker: &bollard::Docker, image: &str) -> Result<(), RunnerError> {
+    let sandbox = Sandbox::create(docker, image).await?;
+    let mut seen = Vec::new();
+    for file in MEMORY_LIMIT_FILES {
+        match sandbox.exec(&["cat", file], PROBE_TIMEOUT).await {
+            Ok(out) if out.exit_code == Some(0) => {
+                seen.push(format!("{file} = {}", out.stdout.trim()));
+                if memory_limit_applied(&out.stdout) {
+                    sandbox.remove().await;
+                    LIMITS_CHECKED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                sandbox.remove().await;
+                return Err(e);
+            }
+        }
+    }
+    sandbox.remove().await;
+    let detail = if seen.is_empty() {
+        "Speichergrenze im Prüf-Container nicht lesbar (memory.max fehlt)".to_string()
+    } else {
+        format!(
+            "Speichergrenze im Prüf-Container nicht wirksam: {}",
+            seen.join(", ")
+        )
+    };
+    let diagnosis = crate::engine::podman_info_summary().await;
+    Err(RunnerError::Limits(docker::limits_message(
+        &detail,
+        diagnosis.as_deref(),
+    )))
+}
+
+/// Memory limit files inside the container: cgroup v2, then v1.
+const MEMORY_LIMIT_FILES: [&str; 2] = [
+    "/sys/fs/cgroup/memory.max",
+    "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+];
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether a memory limit file shows the sandbox's limit (at most
+/// [`docker::MEMORY_BYTES`]); „max“ or a huge value means no limit. Pure.
+pub fn memory_limit_applied(content: &str) -> bool {
+    content
+        .trim()
+        .parse::<i64>()
+        .is_ok_and(|v| v > 0 && v <= docker::MEMORY_BYTES)
+}
+
+/// [`probe_limits`] with the image of the first language if it is already
+/// in the engine (never pulls; at app start only bundled archives are
+/// loaded). `Ok(false)`: no image to probe with.
+pub async fn probe_present_image(docker: &bollard::Docker) -> Result<bool, RunnerError> {
+    let Some(lang) = languages::LANGUAGES.first() else {
+        return Ok(false);
+    };
+    let image = lang
+        .image_override()
+        .unwrap_or_else(|| lang.default_image.to_string());
+    if docker.inspect_image(&image).await.is_err() {
+        return Ok(false);
+    }
+    probe_limits(docker, &image).await.map(|()| true)
+}
+
+/// Forgets an earlier successful probe (after a repair of the engine).
+pub fn reset_limits_probe() {
+    LIMITS_CHECKED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Makes sure the image exists and starts a fresh sandbox container. The
@@ -321,6 +422,14 @@ async fn start_sandbox(
     on_progress(Progress::Phase {
         message: "Starte Container …".into(),
     });
+    if docker::sandbox_slots().available_permits() == 0 {
+        on_progress(Progress::Phase {
+            message: format!(
+                "Warte auf einen freien Prüf-Container (höchstens {} gleichzeitig) …",
+                docker::MAX_SANDBOXES
+            ),
+        });
+    }
     let sandbox = Sandbox::create(docker, &image).await?;
     Ok((sandbox, image))
 }
@@ -1092,6 +1201,17 @@ mod tests {
 
     fn py() -> &'static languages::LanguageConfig {
         languages::get("python").unwrap()
+    }
+
+    #[test]
+    fn memory_limit_must_be_the_sandbox_limit() {
+        // cgroup v2 and v1 with the sandbox limit (512 MiB).
+        assert!(memory_limit_applied("536870912\n"));
+        // No limit: v2 „max“, v1 rootless (limits ignored) shows a huge value.
+        assert!(!memory_limit_applied("max\n"));
+        assert!(!memory_limit_applied("9223372036854771712\n"));
+        assert!(!memory_limit_applied(""));
+        assert!(!memory_limit_applied("0"));
     }
 
     #[test]
