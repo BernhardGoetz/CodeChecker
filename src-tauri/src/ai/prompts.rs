@@ -983,6 +983,30 @@ program has to do with them. Prefer inputs that lead to different outputs over m
 with the same output. Each input is the complete text given to the program on standard \
 input, with line breaks as \\n. Only inputs, never outputs. Answer with JSON only.";
 
+/// Follow-up when every test input was really an output (see
+/// `pipeline::looks_like_output`): `line` is a line of such an "input" that
+/// the program prints.
+pub fn inputs_are_outputs(line: &str) -> String {
+    format!(
+        "These are not inputs: they contain text that the program prints (\"{line}\"). An \
+         input is only the text a user types on standard input while the program runs (for \
+         example a single number), never the program's output. Write the test inputs again. \
+         Answer with JSON only."
+    )
+}
+
+/// The inputs conversation with the previous answer (`previous`, the JSON
+/// the model wrote) and the follow-up [`inputs_are_outputs`].
+pub fn inputs_retry_messages(
+    mut messages: Vec<ChatMessage>,
+    previous: &str,
+    line: &str,
+) -> Vec<ChatMessage> {
+    messages.push(ChatMessage::assistant(previous));
+    messages.push(ChatMessage::user(inputs_are_outputs(line)));
+    messages
+}
+
 pub fn inputs_schema() -> Value {
     json!({
         "type": "object",

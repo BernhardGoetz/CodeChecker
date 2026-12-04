@@ -1426,15 +1426,45 @@ pub const MIN_OUTPUT_LINE_CHARS: usize = 8;
 /// task requires; every correct solution rejects it, and solutions with
 /// different error handling then never agree. Pure, unit-tested.
 pub fn looks_like_output(input: &str, output_texts: &[&str]) -> bool {
+    output_line(input, output_texts).is_some()
+}
+
+/// The first line of `input` that makes it an output (see
+/// [`looks_like_output`]). Pure.
+pub fn output_line(input: &str, output_texts: &[&str]) -> Option<String> {
     normalize_newlines(input)
         .lines()
         .map(str::trim)
-        .any(|line| {
+        .find(|line| {
             line.chars().count() >= MIN_OUTPUT_LINE_CHARS
                 && line.chars().filter(|c| c.is_alphabetic()).count() >= 3
                 && output_texts.iter().any(|o| o.contains(line))
         })
+        .map(str::to_string)
 }
+
+/// [`clean_inputs`] without the inputs that are really outputs; returns
+/// the kept inputs and how many were outputs. Pure, unit-tested.
+pub fn keep_inputs(
+    raw: &[String],
+    existing: &[String],
+    output_texts: &[&str],
+) -> (Vec<String>, usize) {
+    let cleaned = clean_inputs(raw, existing);
+    let before = cleaned.len();
+    let kept: Vec<String> = cleaned
+        .into_iter()
+        .filter(|i| !looks_like_output(i, output_texts))
+        .collect();
+    let dropped = before - kept.len();
+    (kept, dropped)
+}
+
+/// German red reason: no test because the model wrote outputs instead of
+/// test inputs (also after the follow-up).
+pub const INPUTS_LIKE_OUTPUT_REASON: &str = "Die KI schrieb statt Testeingaben mehrfach \
+Bildschirmausgaben des Programms; es werden keine Testfälle erzeugt. Testfälle bitte von Hand \
+anlegen.";
 
 /// The input format, unless it says „no input“ while the task reads input
 /// (the model's `readsInput` or a verified example with input): such a
@@ -1595,6 +1625,9 @@ pub struct Evidence {
     /// The program reads input (not confirmed as a task without input):
     /// then a single test is too little for green.
     pub reads_input: bool,
+    /// Model inputs dropped as outputs ([`looks_like_output`]); without
+    /// any test the red reason says so.
+    pub inputs_like_output: usize,
 }
 
 /// German yellow reason: a task that reads input got only one test (e.g.
@@ -1695,6 +1728,8 @@ pub fn decide_confidence(e: &Evidence) -> Confidence {
     if e.tests == 0 {
         let reason = if e.template_mismatch {
             TEMPLATE_MISMATCH_REASON.into()
+        } else if e.inputs_like_output > 0 {
+            INPUTS_LIKE_OUTPUT_REASON.into()
         } else {
             "Die Lösungen waren sich bei keiner Eingabe mehrheitlich einig; es werden keine \
              Testfälle erzeugt. Testfälle bitte von Hand anlegen."
@@ -3815,30 +3850,64 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
         } else {
             inputs_answer
         };
-        let generated = match inputs_answer {
-            Ok(answer) => {
-                clean_inputs(&answer.map(|a| a.inputs).unwrap_or_default(), &check_inputs)
-            }
+        let raw_inputs = match inputs_answer {
+            Ok(answer) => answer.map(|a| a.inputs).unwrap_or_default(),
             Err(e) => {
                 close_all(survivors.into_iter().map(|s| s.2)).await;
                 return Err(e);
             }
         };
-        // Inputs outside the limits the task states are dropped. Limits
-        // the sheet's own examples break were misread: not used.
-        let limits = super::limits::parse(&structure.input_constraints, &req.task_text)
-            .filter(|l| example_inputs.iter().all(|e| super::limits::fits(e, l)));
-        // Inputs that are really outputs (see `looks_like_output`).
+        // Inputs that are really outputs (see `looks_like_output`) are
+        // dropped; if nothing is left, the model is told so once and asked
+        // again.
         let output_texts: Vec<&str> = std::iter::once(structure.output_format.as_str())
             .chain(templates.iter().map(|t| t.text.as_str()))
             .filter(|t| !t.trim().is_empty())
             .collect();
-        let before_outputs = generated.len();
-        let generated: Vec<String> = generated
-            .into_iter()
-            .filter(|i| !looks_like_output(i, &output_texts))
-            .collect();
-        let like_output = before_outputs - generated.len();
+        let (mut generated, mut like_output) =
+            keep_inputs(&raw_inputs, &check_inputs, &output_texts);
+        let retry_line = if generated.is_empty() {
+            raw_inputs
+                .iter()
+                .find_map(|i| output_line(i, &output_texts))
+        } else {
+            None
+        };
+        if let Some(line) = retry_line {
+            run.step(Step::Inputs);
+            run.progress(
+                Phase::Inputs,
+                "Die KI schrieb Ausgaben statt Testeingaben – neue Testeingaben werden erzeugt …"
+                    .into(),
+                None,
+            );
+            let phase = Instant::now();
+            let previous = serde_json::json!({ "inputs": raw_inputs }).to_string();
+            let r = run
+                .inputs_step(prompts::inputs_retry_messages(
+                    prompts::inputs_messages(&req.task_text, &inputs_ctx),
+                    &previous,
+                    &line,
+                ))
+                .await;
+            run.shared().stats.phase_ms.inputs += ms(phase.elapsed());
+            match r {
+                Ok(answer) => {
+                    let raw = answer.map(|a| a.inputs).unwrap_or_default();
+                    let (kept, dropped) = keep_inputs(&raw, &check_inputs, &output_texts);
+                    generated = kept;
+                    like_output += dropped;
+                }
+                Err(e) => {
+                    close_all(survivors.into_iter().map(|s| s.2)).await;
+                    return Err(e);
+                }
+            }
+        }
+        // Inputs outside the limits the task states are dropped. Limits
+        // the sheet's own examples break were misread: not used.
+        let limits = super::limits::parse(&structure.input_constraints, &req.task_text)
+            .filter(|l| example_inputs.iter().all(|e| super::limits::fits(e, l)));
         let before = generated.len();
         let generated: Vec<String> = match &limits {
             Some(l) => generated
@@ -4119,6 +4188,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
         evidence.prompt_merged = v.prompt_merged;
         evidence.invalid = v.invalid;
         evidence.overflow = overflow;
+        evidence.inputs_like_output = like_output;
         Ok(finish(&run, v.tests, reference, evidence))
     };
     tokio::select! {
@@ -5036,6 +5106,107 @@ mod tests {
         assert!(!looks_like_output("Anna\n", &["Hallo Anna!"]));
         // Without output texts nothing is dropped.
         assert!(!looks_like_output("Temperaturrechner\n", &[]));
+    }
+
+    #[test]
+    fn outputs_written_as_inputs_are_dropped_and_asked_again() {
+        // KI-Benchmark py-temperaturrechner: readsInput true, but the input
+        // format says "no input" and the model wrote whole outputs as inputs.
+        let structure = serde_json::json!({
+            "inputFormat": "no input",
+            "readsInput": true,
+            "outputFormat": "Verdoppler-Programm\nDas Doppelte ist <n>",
+            "examples": [{"input": "21", "output": "42"}],
+            "compareMode": "lines"
+        })
+        .to_string();
+        let inputs_calls = Mutex::new(0usize);
+        let llm = MockLlm::new(|r: &ChatRequest, _| {
+            if is_structure(r) {
+                Ok(structure.clone())
+            } else if is_inputs(r) {
+                let mut c = inputs_calls.lock().unwrap();
+                *c += 1;
+                Ok(if *c == 1 {
+                    r#"{"inputs": ["Verdoppler-Programm\nDas Doppelte ist 8", "Verdoppler-Programm\n7"]}"#
+                } else {
+                    r#"{"inputs": ["3", "-4", "100"]}"#
+                }
+                .to_string())
+            } else {
+                Ok(program("double"))
+            }
+        });
+        let r = generate_with(&llm, req(None), 3).unwrap();
+        assert_ne!(
+            r.confidence.level,
+            ConfidenceLevel::Red,
+            "{:?}",
+            r.confidence
+        );
+        let inputs: Vec<&str> = r.tests.iter().map(|t| t.input.as_str()).collect();
+        assert_eq!(inputs, ["21\n", "3\n", "-4\n", "100\n"]);
+        assert_eq!(r.stats.inputs_like_output, 2);
+        let calls = llm.calls();
+        // No "Input format: no input" in any prompt.
+        assert!(calls.iter().all(|c| c
+            .messages
+            .iter()
+            .all(|m| !m.content.contains("Input format: no input"))));
+        // The second inputs request shows the first answer and says why.
+        let retry: Vec<&ChatRequest> = calls.iter().filter(|c| is_inputs(c)).collect();
+        assert_eq!(retry.len(), 2);
+        assert_eq!(retry[1].messages.len(), 4);
+        assert!(retry[1].messages[2].content.contains("Verdoppler-Programm"));
+        assert!(retry[1].messages[3]
+            .content
+            .contains("These are not inputs: they contain text that the program prints (\"Verdoppler-Programm\")"));
+    }
+
+    #[test]
+    fn outputs_as_inputs_twice_give_an_honest_red() {
+        let structure = serde_json::json!({
+            "inputFormat": "eine Zahl",
+            "readsInput": true,
+            "outputFormat": "Verdoppler-Programm\nDas Doppelte ist <n>",
+            "examples": [],
+            "compareMode": "lines"
+        })
+        .to_string();
+        let llm = MockLlm::new(scripted(
+            structure,
+            vec!["double"],
+            r#"{"inputs": ["Verdoppler-Programm\nDas Doppelte ist 8"]}"#,
+        ));
+        let r = generate_with(
+            &llm,
+            req_with_text("Lies eine Zahl und gib das Doppelte aus."),
+            3,
+        )
+        .unwrap();
+        assert_eq!(r.confidence.level, ConfidenceLevel::Red);
+        assert_eq!(r.confidence.reasons[0], INPUTS_LIKE_OUTPUT_REASON);
+        assert_eq!(r.stats.inputs_like_output, 2);
+        assert_eq!(llm.calls().iter().filter(|c| is_inputs(c)).count(), 2);
+    }
+
+    #[test]
+    fn keep_inputs_counts_the_outputs() {
+        // A line with a value is no literal part of the format; the
+        // heading line is.
+        let texts = ["Summe der Zahlen\nErgebnis: <s>"];
+        let raw: Vec<String> = ["1 2", "Summe der Zahlen\nErgebnis: 3", "1 2", "4 5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (kept, dropped) = keep_inputs(&raw, &["4 5\n".to_string()], &texts);
+        assert_eq!(kept, ["1 2\n"]);
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            output_line("x\nSumme der Zahlen: 3", &["Summe der Zahlen: 3"]).as_deref(),
+            Some("Summe der Zahlen: 3")
+        );
+        assert_eq!(output_line("Ergebnis: 3", &texts), None);
     }
 
     #[test]

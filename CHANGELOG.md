@@ -137,7 +137,8 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   Eingabeformat lautet aber „keine Eingabe“), bekommen Lösungs- und Eingaben-Prompt kein
   Eingabeformat mehr. Testeingaben, die in Wahrheit Ausgaben sind (sie enthalten eine
   Zeile des erkannten Ausgabeformats, z. B. ganze Bildschirmausgaben
-  „Temperaturrechner …“), werden verworfen. Beides führte bei einem einfachen
+  „Temperaturrechner …“), werden verworfen; bleibt keine übrig, fragt die App einmal mit
+  Hinweis nach neuen Testeingaben (sonst Rot mit eigener Begründung). Beides führte bei einem einfachen
   Temperaturrechner mit `try`/`except` zu Rot („keine Mehrheit“ bzw. „Lösungen lesen die
   Eingabe nicht“), obwohl alle Lösungen richtig waren.
 - KI: Bricht die Antwort mit den Testeingaben am Token-Limit ab, übernimmt die App die
