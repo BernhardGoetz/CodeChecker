@@ -16,3 +16,4 @@ signpath/
 windows-unsigned/
 src-tauri/tauri.updater.conf.json
 site-dist/
+__pycache__/
