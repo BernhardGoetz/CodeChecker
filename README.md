@@ -107,6 +107,7 @@ Zuerst ein paar Begriffe, damit du weißt, wozu das alles nötig ist:
 6. Der Installer ist auf Deutsch. **Ist Podman noch nicht installiert**, siehst du eine Seite **„Podman“** mit dem Häkchen **„Podman jetzt installieren (empfohlen)“**. Lass es gesetzt:
    - Der Installer installiert die mitgelieferte, offizielle Podman-Version (Open Source, Apache-2.0) **für deinen Windows-Benutzer**. Dafür sind **keine Administratorrechte** nötig, Windows fragt also nicht nach.
    - Die Installation kann einige Minuten dauern. Verlangt Windows danach einen **Neustart**, starte den Computer neu.
+   - **Ist ein älteres Podman (vor 6.2) installiert**, zeigt die Seite stattdessen **„Podman X ist veraltet – auf 6.2.1 aktualisieren“** (angehakt). Podman wird dort aktualisiert, wo es installiert ist; ist es für alle Benutzer installiert (z. B. früher mit winget), fragt Windows einmal nach Administratorrechten. Ein älteres Podman-Setup wird dabei vorher deinstalliert (Container, Images und Maschinen bleiben erhalten). Dasselbe bietet die App beim Start mit dem Knopf **„Podman auf 6.2.1 aktualisieren“** an.
    - Schlägt die Installation fehl, wird der Code-Prüfer trotzdem installiert. Du kannst Podman später in der App über **„Podman installieren“** nachholen oder von <https://podman.io/> selbst installieren.
    - Ohne Häkchen wird nichts installiert.
    - Läuft der Installer „still“ oder „passiv“ (z. B. bei einem Update aus der App), wird nichts gefragt und nichts installiert.

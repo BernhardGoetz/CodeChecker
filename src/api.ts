@@ -1,17 +1,32 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+/**
+ * Windows: the installed Podman is older than 6.2. scope: where it is installed
+ * (perUser: updated without administrator rights; perMachine: for all users
+ * with one administrator prompt; legacy: the older Podman setup for all users,
+ * removed first, then Podman is installed for all users).
+ */
+export interface PodmanOutdated {
+  found: string;
+  target: string;
+  scope: "perUser" | "perMachine" | "legacy";
+  /** This build bundles the installer (the update button works). */
+  upgradeAvailable: boolean;
+}
+
 export type DockerStatus =
   /** No podman CLI found. installAvailable: this build bundles the Podman installer (Windows). */
   | { state: "notInstalled"; installAvailable: boolean }
   /** reason: what the connection attempt said, per endpoint (German). */
-  | { state: "notRunning"; reason?: string }
+  | { state: "notRunning"; reason?: string; outdated?: PodmanOutdated }
   | {
       state: "ok";
       version: string;
       product: string;
       /** German security warning, e.g. for an unencrypted DOCKER_HOST. */
       warning?: string;
+      outdated?: PodmanOutdated;
     };
 
 export interface LanguageInfo {
@@ -206,6 +221,11 @@ export const installPodman = () => invoke<string>("install_podman");
  * Podman machine (rootful as last resort), reloads the images, probes the limits.
  */
 export const repairPodman = () => invoke<string>("repair_podman");
+/**
+ * „Podman auf 6.2.1 aktualisieren“ (only after the user confirmed): updates an
+ * outdated Podman where it is installed (for all users: one administrator prompt).
+ */
+export const upgradePodman = () => invoke<string>("upgrade_podman");
 /** German limits error („cgroup-Controller“) in a run or AI error text. */
 export const isLimitsError = (text: string) => text.includes("cgroup-Controller");
 /** Starts Podman and resolves with the status once its API answers. */

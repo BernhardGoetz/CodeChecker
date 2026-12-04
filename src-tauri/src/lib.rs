@@ -75,6 +75,55 @@ async fn install_podman() -> Result<String, String> {
     }
 }
 
+/// Updates an installed Podman older than 6.2 from the bundled MSI where it
+/// is installed (per user, or for all users after a UAC prompt) and checks
+/// that the `podman` the app uses now is new enough. `Ok(Some(text))`:
+/// Windows wants a restart first.
+async fn upgrade_podman_inner() -> Result<Option<String>, String> {
+    let dir = engine::config_dir()
+        .ok_or_else(|| "Konfigurationsordner ist nicht bekannt.".to_string())?;
+    engine::stop_machine().await;
+    if podman_setup::upgrade_installed(dir).await? == podman_setup::Installed::RestartRequired {
+        return Ok(Some(
+            "Podman wurde aktualisiert. Windows verlangt einen Neustart; bitte den Computer neu \
+             starten."
+                .to_string(),
+        ));
+    }
+    let path = engine::podman_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "podman".into());
+    match engine::podman_version().await {
+        Some(v) if v >= podman_setup::MIN_PODMAN => Ok(None),
+        Some(v) => Err(format!(
+            "Nach der Aktualisierung meldet {path} noch Podman {}. Bitte ältere \
+             Podman-Installationen unter „Einstellungen → Apps“ entfernen.",
+            podman_setup::version_text(v)
+        )),
+        None => Err(format!(
+            "Nach der Aktualisierung antwortet {path} nicht auf „--version“."
+        )),
+    }
+}
+
+/// „Podman auf 6.2.1 aktualisieren“ (after the user confirmed): see
+/// [`upgrade_podman_inner`]. Returns a German result message.
+#[tauri::command]
+async fn upgrade_podman() -> Result<String, String> {
+    if let Some(restart) = upgrade_podman_inner().await? {
+        return Ok(restart);
+    }
+    let v = engine::podman_version()
+        .await
+        .map(podman_setup::version_text)
+        .unwrap_or_default();
+    Ok(format!(
+        "Podman wurde auf Version {v} aktualisiert. Funktionieren danach die Grenzen der \
+         Prüf-Container nicht (Podman-Maschine aus der alten Version), bitte „Podman-Umgebung \
+         reparieren“ wählen."
+    ))
+}
+
 /// „Podman-Umgebung reparieren“ (after the user confirmed that the Podman
 /// machine is re-created): on Windows first upgrades an older Podman from
 /// the bundled installer, then re-creates the machine (rootful as last
@@ -88,48 +137,27 @@ async fn repair_podman(app: AppHandle) -> Result<String, String> {
             let _ = app.emit(ENGINE_EVENT, m);
         }
     };
-    // Podman < 6.2 (e.g. 5.8 from an earlier test build) is first updated from
-    // the bundled MSI – but only a per-user installation, which is exactly
-    // where the MSI installs to; a machine-wide one would otherwise stay
-    // first on PATH. A failed update is reported, the repair still runs.
+    // Podman < 6.2 (e.g. 5.8 from an earlier test build or winget) is first
+    // updated from the bundled MSI where it is installed: per user without,
+    // for all users with an administrator prompt (never a second Podman next
+    // to it). A failed update is reported, the repair still runs.
     let mut note = String::new();
-    if cfg!(windows) && podman_setup::bundled_installer().is_some() {
-        if let Some(v) = engine::podman_version()
-            .await
-            .filter(|v| *v < podman_setup::MIN_PODMAN)
-        {
-            let found = format!("{}.{}.{}", v.0, v.1, v.2);
-            if engine::podman_path().is_some_and(|p| podman_setup::is_per_user_install(&p)) {
-                emit(format!(
-                    "Podman {found} wird auf Version {} aktualisiert …",
-                    podman_setup::PODMAN_VERSION
-                ));
-                engine::stop_machine().await;
-                let dir = engine::config_dir()
-                    .ok_or_else(|| "Konfigurationsordner ist nicht bekannt.".to_string())?;
-                match podman_setup::upgrade(dir).await {
-                    Ok(podman_setup::Installed::RestartRequired) => {
-                        return Ok(
-                            "Podman wurde aktualisiert. Windows verlangt einen Neustart; \
-                                   bitte den Computer neu starten und danach erneut „Podman-\
-                                   Umgebung reparieren“ klicken."
-                                .to_string(),
-                        )
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        note = format!(
-                            "Podman {found} konnte nicht auf {} aktualisiert werden ({e}). ",
-                            podman_setup::PODMAN_VERSION
-                        )
-                    }
-                }
-            } else {
+    if let Some(old) = podman_setup::outdated()
+        .await
+        .filter(|o| o.upgrade_available)
+    {
+        emit(format!(
+            "Podman {} wird auf Version {} aktualisiert …",
+            old.found, old.target
+        ));
+        match upgrade_podman_inner().await {
+            Ok(Some(restart)) => return Ok(restart),
+            Ok(None) => {}
+            Err(e) => {
                 note = format!(
-                    "Hinweis: Podman {found} ist für alle Benutzer installiert und wurde nicht \
-                     automatisch aktualisiert; empfohlen ist Podman {} oder neuer. ",
-                    podman_setup::PODMAN_VERSION
-                );
+                    "Podman {} konnte nicht auf {} aktualisiert werden ({e}). ",
+                    old.found, old.target
+                )
             }
         }
     }
@@ -612,6 +640,7 @@ pub fn run() {
             acknowledge_engine_notice,
             install_podman,
             repair_podman,
+            upgrade_podman,
             start_engine,
             list_languages,
             inspect_sources,

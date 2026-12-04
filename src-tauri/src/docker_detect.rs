@@ -20,6 +20,10 @@ pub enum DockerStatus {
     NotRunning {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// Windows: the installed Podman is older than 6.2 (see
+        /// [`podman_setup::Outdated`]); the app offers the update.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outdated: Option<podman_setup::Outdated>,
     },
     Ok {
         version: String,
@@ -28,10 +32,40 @@ pub enum DockerStatus {
         /// German security warning (e.g. unencrypted `DOCKER_HOST`).
         #[serde(skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+        /// As for `NotRunning`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outdated: Option<podman_setup::Outdated>,
     },
 }
 
 pub async fn detect() -> DockerStatus {
+    with_outdated(detect_engine().await, podman_setup::outdated().await)
+}
+
+/// Adds the „Podman ist veraltet“ information to a status (not to
+/// `NotInstalled`). Pure, unit-tested.
+pub fn with_outdated(status: DockerStatus, info: Option<podman_setup::Outdated>) -> DockerStatus {
+    match status {
+        DockerStatus::Ok {
+            version,
+            product,
+            warning,
+            ..
+        } => DockerStatus::Ok {
+            version,
+            product,
+            warning,
+            outdated: info,
+        },
+        DockerStatus::NotRunning { reason, .. } => DockerStatus::NotRunning {
+            reason,
+            outdated: info,
+        },
+        s => s,
+    }
+}
+
+async fn detect_engine() -> DockerStatus {
     let reason = match docker::connect_quick().await {
         Ok(client) => match client.version().await {
             Ok(v) => return ok_status(v),
@@ -56,6 +90,7 @@ pub fn classify(podman_installed: bool, reason: String) -> DockerStatus {
     if podman_installed {
         DockerStatus::NotRunning {
             reason: Some(reason),
+            outdated: None,
         }
     } else {
         DockerStatus::NotInstalled {
@@ -69,6 +104,7 @@ fn ok_status(v: bollard::models::SystemVersion) -> DockerStatus {
         version: v.version.unwrap_or_else(|| "unbekannt".into()),
         product: engine::ENGINE_NAME.to_string(),
         warning: docker::insecure_host_warning(docker::docker_host().as_deref()),
+        outdated: None,
     }
 }
 
@@ -78,10 +114,15 @@ mod tests {
 
     #[test]
     fn status_serializes_with_state_tag() {
-        let s = serde_json::to_value(DockerStatus::NotRunning { reason: None }).unwrap();
+        let s = serde_json::to_value(DockerStatus::NotRunning {
+            reason: None,
+            outdated: None,
+        })
+        .unwrap();
         assert_eq!(s, serde_json::json!({"state": "notRunning"}));
         let s = serde_json::to_value(DockerStatus::NotRunning {
             reason: Some("npipe:////./pipe/docker_engine: HTTP 500: x".into()),
+            outdated: None,
         })
         .unwrap();
         assert_eq!(s["state"], "notRunning");
@@ -90,6 +131,7 @@ mod tests {
             version: "27.0".into(),
             product: "Podman".into(),
             warning: None,
+            outdated: None,
         })
         .unwrap();
         assert_eq!(s["state"], "ok");
@@ -113,8 +155,45 @@ mod tests {
         assert_eq!(
             s,
             DockerStatus::NotRunning {
-                reason: Some("x".into())
+                reason: Some("x".into()),
+                outdated: None,
             }
         );
+    }
+
+    #[test]
+    fn outdated_podman_is_reported_on_ok_and_not_running() {
+        let info =
+            podman_setup::outdated_info(Some((5, 8, 11)), podman_setup::InstallScope::Legacy, true);
+        let ok = DockerStatus::Ok {
+            version: "5.8.11".into(),
+            product: "Podman".into(),
+            warning: None,
+            outdated: None,
+        };
+        let s = serde_json::to_value(with_outdated(ok, info.clone())).unwrap();
+        assert_eq!(s["state"], "ok");
+        assert_eq!(
+            s["outdated"],
+            serde_json::json!({
+                "found": "5.8.11",
+                "target": podman_setup::PODMAN_VERSION,
+                "scope": "legacy",
+                "upgradeAvailable": true
+            })
+        );
+        let s = with_outdated(classify(true, "x".into()), info.clone());
+        assert!(
+            matches!(&s, DockerStatus::NotRunning { outdated: Some(o), .. } if o.found == "5.8.11"),
+            "{s:?}"
+        );
+        // Not installed stays not installed.
+        let s = with_outdated(
+            DockerStatus::NotInstalled {
+                install_available: true,
+            },
+            info,
+        );
+        assert!(matches!(s, DockerStatus::NotInstalled { .. }));
     }
 }

@@ -190,6 +190,7 @@ function updateMock(param: string) {
 
 let noticeShown = false;
 let repaired = false;
+let upgraded = false;
 
 export function installMock(): void {
   const params = new URLSearchParams(location.search);
@@ -217,7 +218,19 @@ export function installMock(): void {
               warning: 
                 "Achtung: CONTAINER_HOST/DOCKER_HOST=tcp://192.168.1.20:2375 verbindet unverschlüsselt und ohne Anmeldung über das Netzwerk. Wer diesen Port erreicht, kann Container starten und den Rechner übernehmen. Bitte nur auf dem eigenen Rechner verwenden oder auf den Socket bzw. die Named Pipe der Engine umstellen.",
             };
+          // ?engine=outdated: Podman 5.8.11 for all users (older setup) – offers the update.
+          if (state === "outdated" && !upgraded)
+            return {
+              state: "ok",
+              product: "Podman",
+              version: "5.8.11",
+              outdated: { found: "5.8.11", target: "6.2.1", scope: "legacy", upgradeAvailable: true },
+            };
           return { state: "ok", product: "Podman", version: "6.2.1" };
+        case "upgrade_podman":
+          await sleep(1500);
+          upgraded = true;
+          return "Podman wurde auf Version 6.2.1 aktualisiert. Funktionieren danach die Grenzen der Prüf-Container nicht (Podman-Maschine aus der alten Version), bitte „Podman-Umgebung reparieren“ wählen.";
         case "start_engine":
           await sleep(800);
           // ?engine=stopfail: the automatic start fails (header shows „… starten“).

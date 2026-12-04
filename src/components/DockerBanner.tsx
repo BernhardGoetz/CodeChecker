@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ENGINE_NAME, type DockerStatus, type EngineChoice } from "../api";
+import { ENGINE_NAME, type DockerStatus, type EngineChoice, type PodmanOutdated } from "../api";
 
 // The only URLs the app may open (synced with capabilities/default.json by a
 // test in src-tauri/src/lib.rs – keep the literals in this file).
@@ -54,7 +54,8 @@ export function RepairAction({ onRepair, disabled }: { onRepair: () => void; dis
     <span className="repair-confirm">
       {" "}
       Die Podman-Maschine wird gelöscht und neu angelegt (ihre Container und Images gehen verloren; die
-      Prüf-Umgebungen lädt der Code-Prüfer danach neu). Das kann einige Minuten dauern.{" "}
+      Prüf-Umgebungen lädt der Code-Prüfer danach neu). Ein veraltetes Podman wird vorher aktualisiert (ist es für alle
+      Benutzer installiert, fragt Windows nach Administratorrechten). Das kann einige Minuten dauern.{" "}
       <button
         className="attention"
         onClick={() => {
@@ -63,6 +64,66 @@ export function RepairAction({ onRepair, disabled }: { onRepair: () => void; dis
         }}
       >
         Jetzt neu anlegen
+      </button>
+      <button onClick={() => setAsking(false)}>Abbrechen</button>
+    </span>
+  );
+}
+
+/** The outdated Podman of a status (Windows), if any. */
+export function outdatedOf(status: DockerStatus | null): PodmanOutdated | undefined {
+  return status !== null && status.state !== "notInstalled" ? status.outdated : undefined;
+}
+
+/** What the update of an outdated Podman does, by where it is installed (German). */
+export function upgradeExplanation(o: PodmanOutdated): string {
+  if (o.scope === "perUser")
+    return `Podman wird für Ihr Benutzerkonto auf ${o.target} aktualisiert (ohne Administratorrechte).`;
+  if (o.scope === "legacy")
+    return `Podman ${o.found} wurde mit dem älteren Podman-Setup für alle Benutzer installiert. Es wird zuerst deinstalliert (Container, Images und Maschinen bleiben erhalten), danach wird Podman ${o.target} für alle Benutzer installiert. Windows fragt dafür einmal nach Administratorrechten.`;
+  return `Podman ist für alle Benutzer installiert und wird für alle Benutzer auf ${o.target} aktualisiert. Windows fragt dafür einmal nach Administratorrechten.`;
+}
+
+/**
+ * „Podman auf <Version> aktualisieren“ with an inline confirmation (where it is
+ * installed; machine-wide with an administrator prompt), or the podman.io link
+ * when this build has no installer.
+ */
+export function UpgradeAction({
+  outdated,
+  onUpgrade,
+  disabled,
+}: {
+  outdated: PodmanOutdated;
+  onUpgrade: () => void;
+  disabled?: boolean;
+}) {
+  const [asking, setAsking] = useState(false);
+  if (!outdated.upgradeAvailable)
+    return (
+      <span>
+        {" "}
+        Bitte Podman {outdated.target} oder neuer installieren: <ExtLink href={PODMAN_URL}>podman.io</ExtLink>.
+      </span>
+    );
+  if (!asking)
+    return (
+      <button onClick={() => setAsking(true)} disabled={disabled}>
+        Podman auf {outdated.target} aktualisieren …
+      </button>
+    );
+  return (
+    <span className="repair-confirm">
+      {" "}
+      {upgradeExplanation(outdated)} Die Podman-Maschine wird dafür angehalten.{" "}
+      <button
+        className="attention"
+        onClick={() => {
+          setAsking(false);
+          onUpgrade();
+        }}
+      >
+        Jetzt aktualisieren
       </button>
       <button onClick={() => setAsking(false)}>Abbrechen</button>
     </span>
@@ -82,8 +143,10 @@ export interface EngineState {
   /** Status message while the engine is being started, otherwise null. */
   starting: string | null;
   startError: string | null;
-  /** Podman is being installed (Windows, bundled installer). */
+  /** Podman is being installed or updated (Windows, bundled installer). */
   installing: boolean;
+  /** The running installation is the update of an outdated Podman. */
+  upgrading?: boolean;
   /** Result of the last installation (German). */
   installNote: { text: string; error: boolean } | null;
   /** Probe container or a run could not apply the sandbox limits (German). */
@@ -99,11 +162,13 @@ type Tone = "ok" | "warn" | "error" | "busy" | "neutral";
 
 const name = ENGINE_NAME;
 
-function summary({ status, starting, installing, repairing }: EngineState): { tone: Tone; text: string } {
-  if (installing) return { tone: "busy", text: "Podman wird installiert …" };
+function summary({ status, starting, installing, upgrading, repairing }: EngineState): { tone: Tone; text: string } {
+  if (installing) return { tone: "busy", text: upgrading ? "Podman wird aktualisiert …" : "Podman wird installiert …" };
   if (repairing) return { tone: "busy", text: "Podman-Umgebung wird repariert …" };
   if (starting !== null) return { tone: "busy", text: starting };
   if (status === null) return { tone: "neutral", text: "Suche Podman …" };
+  const old = outdatedOf(status);
+  if (old) return { tone: "warn", text: `Podman ${old.found} ist veraltet` };
   if (status.state === "ok") return { tone: "ok", text: `${status.product} ${status.version} läuft` };
   if (status.state === "notRunning") return { tone: "warn", text: `${name} ist nicht gestartet` };
   return { tone: "error", text: `${name} ist nicht installiert` };
@@ -140,10 +205,13 @@ export function EngineNotices({
   onInstall,
   onAcknowledge,
   onRepair,
+  onUpgrade,
 }: {
   state: EngineState;
   onRetry: () => void;
   onInstall: () => void;
+  /** „Podman auf … aktualisieren“ (after the inline confirmation). */
+  onUpgrade?: () => void;
   /** „Podman-Umgebung reparieren“ (after the inline confirmation). */
   onRepair: () => void;
   /** Confirms the one-time notice „Ab 1.2.0 nutzt der Code-Prüfer Podman“. */
@@ -181,13 +249,27 @@ export function EngineNotices({
         <button onClick={onAcknowledge}>Verstanden</button>
       </p>,
     );
+  const old = outdatedOf(status);
   if (installing) {
     notices.push(
       <p key="inst" className="note busy">
-        Podman wird installiert … <span className="muted">Das kann einige Minuten dauern.</span>
+        {state.upgrading ? "Podman wird aktualisiert …" : "Podman wird installiert …"}{" "}
+        <span className="muted">Das kann einige Minuten dauern.</span>
       </p>,
     );
-  } else if (installNote) {
+  } else if (old && onUpgrade && !repairing) {
+    notices.push(
+      <p key="old" className="note warn">
+        <strong>
+          Podman {old.found} ist veraltet.
+        </strong>{" "}
+        Der Code-Prüfer braucht Podman {old.target} oder neuer: Erst damit bekommen neue Podman-Maschinen unter
+        WSL die Grenzen für Speicher, Prozesse und CPU.{" "}
+        <UpgradeAction outdated={old} onUpgrade={onUpgrade} disabled={starting !== null} />
+      </p>,
+    );
+  }
+  if (!installing && installNote) {
     notices.push(
       <p key="instn" className={installNote.error ? "note error" : "note ok"}>
         {installNote.text}

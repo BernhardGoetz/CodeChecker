@@ -7,5 +7,9 @@ fn main() {
     if let Some(code) = code_pruefer_lib::docs::worker::run_if_requested() {
         std::process::exit(code);
     }
+    // The NSIS installer updates an outdated Podman through the app.
+    if let Some(code) = code_pruefer_lib::podman_setup::upgrade_cli_if_requested() {
+        std::process::exit(code);
+    }
     code_pruefer_lib::run()
 }

@@ -14,12 +14,22 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   jetzt installieren (empfohlen)“ an; in der App gibt es dafür den Knopf „Podman
   installieren“. Installiert wird für den aktuellen Benutzer, ohne Administratorrechte
   und ohne Download. Bei einem Update (Passiv-Modus) wird nichts still installiert.
+- Windows: **Veraltetes Podman (vor 6.2) wird erkannt.** Die App zeigt dann oben
+  „Podman X ist veraltet“ mit dem Knopf „Podman auf 6.2.1 aktualisieren“ (nur nach
+  Rückfrage). Aktualisiert wird dort, wo Podman installiert ist: pro Benutzer ohne
+  Administratorrechte, für alle Benutzer (z. B. eine frühere winget-Installation) für
+  alle Benutzer mit einer Administrator-Abfrage; ein älteres Podman-Setup (`setup.exe`,
+  `Program Files\RedHat\Podman`) wird dabei vorher deinstalliert, weil der neue
+  Installer sonst abbricht. Es entsteht nie ein zweites Podman daneben. Danach prüft die
+  App, dass der verwendete `podman`-Befehl wirklich 6.2 oder neuer ist. Der Installer
+  zeigt die Podman-Seite bei veraltetem Podman ebenfalls („auf 6.2.1 aktualisieren“,
+  angehakt); bei einem Update im Passiv-Modus aktualisiert er nichts.
 - Knopf **„Podman-Umgebung reparieren“** (Einstellungen → Container-Engine, außerdem im
   Hinweis bei fehlenden Grenzen), nur nach Bestätigung: Die Podman-Maschine wird
   gestoppt, gelöscht und neu angelegt; greifen die Grenzen danach immer noch nicht, wird
   sie „rootful“ betrieben. Anschließend lädt die App die Prüf-Umgebungen neu und prüft
-  die Grenzen erneut. Unter Windows wird ein älteres, pro Benutzer installiertes Podman
-  (vor 6.2) vorher aus dem mitgelieferten Installer aktualisiert.
+  die Grenzen erneut. Unter Windows wird ein älteres Podman (vor 6.2) vorher aus dem
+  mitgelieferten Installer dort aktualisiert, wo es installiert ist (siehe oben).
 - Vorabprüfung der Container-Grenzen: Vor der ersten Prüfung bzw. nach dem Laden der
   Images startet die App einmal einen Prüf-Container mit genau den Grenzen der
   Sandbox (Speicher, Prozesse, CPU). Fehlen in der Podman-Maschine die

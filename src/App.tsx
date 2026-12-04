@@ -24,6 +24,7 @@ import {
   onProgress,
   prepareImages,
   repairPodman,
+  upgradePodman,
   isLimitsError,
   progressText,
   runTests,
@@ -106,6 +107,7 @@ export default function App() {
   const [starting, setStarting] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [installing, setInstalling] = useState(false);
+  const [upgrading, setUpgrading] = useState(false);
   const [installNote, setInstallNote] = useState<{ text: string; error: boolean } | null>(null);
   // Sandbox limits cannot be applied (probe container or a run): offer the repair.
   const [limitsError, setLimitsError] = useState<string | null>(null);
@@ -273,6 +275,27 @@ export default function App() {
       setInstallNote({ text: String(e), error: true });
     } finally {
       setInstalling(false);
+    }
+    refreshDocker();
+  }, [refreshDocker]);
+
+  // „Podman auf … aktualisieren“ (confirmed in the banner): updates an outdated
+  // Podman where it is installed, then checks again.
+  const doUpgrade = useCallback(async () => {
+    setInstallNote(null);
+    setStartError(null);
+    setInstalling(true);
+    setUpgrading(true);
+    try {
+      const text = await upgradePodman();
+      setInstallNote({ text, error: false });
+      autoStartTried.current = false;
+      imagesPrepared.current = false;
+    } catch (e) {
+      setInstallNote({ text: String(e), error: true });
+    } finally {
+      setInstalling(false);
+      setUpgrading(false);
     }
     refreshDocker();
   }, [refreshDocker]);
@@ -772,6 +795,7 @@ export default function App() {
     starting,
     startError,
     installing,
+    upgrading,
     installNote,
     limitsError,
     repairing,
@@ -803,6 +827,7 @@ export default function App() {
         onRetry={refreshDocker}
         onInstall={() => void doInstall()}
         onRepair={() => void doRepair()}
+        onUpgrade={() => void doUpgrade()}
         onAcknowledge={onAcknowledgeNotice}
       />
       <main>
