@@ -245,6 +245,9 @@ pub struct Stats {
     /// Model inputs outside the limits the task states (dropped before
     /// running, see [`super::limits`]).
     pub inputs_out_of_range: usize,
+    /// Model inputs that were really outputs (they contain a line of the
+    /// output format, see [`looks_like_output`]); dropped before running.
+    pub inputs_like_output: usize,
     /// Model tests dropped as a suspected integer overflow
     /// ([`overflow_suspect`]).
     pub tests_overflow: usize,
@@ -1409,6 +1412,47 @@ pub fn clean_inputs(raw: &[String], existing: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Shortest input line (characters) that [`looks_like_output`] compares.
+pub const MIN_OUTPUT_LINE_CHARS: usize = 8;
+
+/// Whether a generated input is really an output: one of its lines (at
+/// least [`MIN_OUTPUT_LINE_CHARS`] characters, at least three letters) is
+/// literally part of the output format or of an output template, e.g. the
+/// heading „Temperaturrechner“ of a whole transcript „Temperaturrechner\nGeben
+/// Sie … ein: 100 °C entspricht 373.15 K …“ that the model wrote as input
+/// (KI-Benchmark py-temperaturrechner, 1.2.0). Such an input is not one the
+/// task requires; every correct solution rejects it, and solutions with
+/// different error handling then never agree. Pure, unit-tested.
+pub fn looks_like_output(input: &str, output_texts: &[&str]) -> bool {
+    normalize_newlines(input)
+        .lines()
+        .map(str::trim)
+        .any(|line| {
+            line.chars().count() >= MIN_OUTPUT_LINE_CHARS
+                && line.chars().filter(|c| c.is_alphabetic()).count() >= 3
+                && output_texts.iter().any(|o| o.contains(line))
+        })
+}
+
+/// The input format, unless it says „no input“ while the task reads input
+/// (the model's `readsInput` or a verified example with input): such a
+/// contradiction made the model write whole output transcripts as test
+/// inputs (KI-Benchmark py-temperaturrechner, 1.2.0). Then the prompts get
+/// no input format. Pure, unit-tested.
+pub fn usable_input_format(s: &Structure, no_input: bool) -> &str {
+    let says_none = !s.input_format.trim().is_empty()
+        && !reads_input(&Structure {
+            input_format: s.input_format.clone(),
+            reads_input: None,
+            ..Structure::default()
+        });
+    if !no_input && says_none {
+        ""
+    } else {
+        &s.input_format
+    }
 }
 
 /// A usable run: exited normally, in time, output complete.
@@ -3384,8 +3428,9 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             .map(|e| (e.input.clone(), e.output.clone()))
             .collect();
         // The inputs prompt sees the verified sheet pairs (never model outputs).
+        let input_format = usable_input_format(&structure, no_input);
         let inputs_ctx = prompts::InputsContext {
-            input_format: &structure.input_format,
+            input_format,
             output_format: &structure.output_format,
             constraints: &structure.input_constraints,
             examples: &example_pairs,
@@ -3401,7 +3446,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             .then(|| prompts::class_name_from_task(&req.task_text))
             .flatten();
         let ctx = SolutionContext {
-            input_format: &structure.input_format,
+            input_format,
             output_format: &structure.output_format,
             examples: &example_pairs,
             output_templates: &templates,
@@ -3731,7 +3776,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                 } else {
                     templates.clone()
                 },
-                input_format: structure.input_format.clone(),
+                input_format: input_format.to_string(),
                 input_constraints: structure.input_constraints.clone(),
                 stats,
                 variation_suggested,
@@ -3783,6 +3828,17 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
         // the sheet's own examples break were misread: not used.
         let limits = super::limits::parse(&structure.input_constraints, &req.task_text)
             .filter(|l| example_inputs.iter().all(|e| super::limits::fits(e, l)));
+        // Inputs that are really outputs (see `looks_like_output`).
+        let output_texts: Vec<&str> = std::iter::once(structure.output_format.as_str())
+            .chain(templates.iter().map(|t| t.text.as_str()))
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        let before_outputs = generated.len();
+        let generated: Vec<String> = generated
+            .into_iter()
+            .filter(|i| !looks_like_output(i, &output_texts))
+            .collect();
+        let like_output = before_outputs - generated.len();
         let before = generated.len();
         let generated: Vec<String> = match &limits {
             Some(l) => generated
@@ -3795,6 +3851,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             let mut st = run.shared();
             st.stats.inputs_generated = generated.len();
             st.stats.inputs_out_of_range = before - generated.len();
+            st.stats.inputs_like_output = like_output;
         }
 
         // 6. Majority vote: every surviving solution runs the new inputs in its
@@ -4955,6 +5012,55 @@ mod tests {
                 ("1\n".into(), "42\n".into())
             ]
         );
+    }
+
+    #[test]
+    fn inputs_that_are_outputs_are_recognized() {
+        // KI-Benchmark py-temperaturrechner: the model wrote whole output
+        // transcripts as inputs.
+        let format =
+            "Temperaturrechner\nGeben Sie eine Temperatur in Grad Celsius ein: <celsius> °C \
+                      entspricht <kelvin> K und <fahrenheit> °F.";
+        let texts = [format];
+        assert!(looks_like_output(
+            "Temperaturrechner\nGeben Sie eine Temperatur in Grad Celsius ein: 100 °C entspricht \
+             373.15 K und 212.0 °F.\n",
+            &texts
+        ));
+        // Real inputs stay.
+        for input in ["25\n", "-40\n", "36.6\n", "abc\n", "25,5\n", "\n", "Grad\n"] {
+            assert!(!looks_like_output(input, &texts), "{input:?}");
+        }
+        // Short or number-only lines never count (they can be real inputs).
+        assert!(!looks_like_output("1 1 4 5\n", &["Fläche: 1 1 4 5"]));
+        assert!(!looks_like_output("Anna\n", &["Hallo Anna!"]));
+        // Without output texts nothing is dropped.
+        assert!(!looks_like_output("Temperaturrechner\n", &[]));
+    }
+
+    #[test]
+    fn contradictory_no_input_format_is_not_shown() {
+        let s = Structure {
+            input_format: "no input".into(),
+            reads_input: Some(true),
+            ..Structure::default()
+        };
+        assert_eq!(usable_input_format(&s, false), "");
+        // Without input the format is kept (it is not shown anyway).
+        assert_eq!(usable_input_format(&s, true), "no input");
+        let s = Structure {
+            input_format: "eine Zahl n".into(),
+            reads_input: Some(true),
+            ..Structure::default()
+        };
+        assert_eq!(usable_input_format(&s, false), "eine Zahl n");
+        let s = Structure {
+            input_format: "keine Eingabe".into(),
+            reads_input: Some(true),
+            ..Structure::default()
+        };
+        assert_eq!(usable_input_format(&s, false), "");
+        assert_eq!(usable_input_format(&Structure::default(), false), "");
     }
 
     #[test]

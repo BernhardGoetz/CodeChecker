@@ -123,6 +123,13 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   Aufgaben behalten ihre Prompts unverändert.
 - KI: Liest eine Aufgabe Eingaben und bleibt nur ein einziger Testfall übrig, zeigt die
   Ampel höchstens Gelb (mit Begründung) statt Grün.
+- KI: Widerspricht die Analyse sich selbst (die Aufgabe liest eine Eingabe, das erkannte
+  Eingabeformat lautet aber „keine Eingabe“), bekommen Lösungs- und Eingaben-Prompt kein
+  Eingabeformat mehr. Testeingaben, die in Wahrheit Ausgaben sind (sie enthalten eine
+  Zeile des erkannten Ausgabeformats, z. B. ganze Bildschirmausgaben
+  „Temperaturrechner …“), werden verworfen. Beides führte bei einem einfachen
+  Temperaturrechner mit `try`/`except` zu Rot („keine Mehrheit“ bzw. „Lösungen lesen die
+  Eingabe nicht“), obwohl alle Lösungen richtig waren.
 - KI: Bricht die Antwort mit den Testeingaben am Token-Limit ab, übernimmt die App die
   bis dahin vollständigen Eingaben, statt eine zweite Anfrage zu stellen (schneller,
   z. B. bei sehr langen Eingaben).

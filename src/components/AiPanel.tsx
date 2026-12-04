@@ -291,6 +291,8 @@ export function AiPanel({
               ` · ${result.stats.testsRedundant} gleichartige Testfälle weggelassen`}
             {(result.stats.inputsOutOfRange ?? 0) > 0 &&
               ` · ${result.stats.inputsOutOfRange} KI-Eingabe(n) außerhalb der Grenzen der Aufgabe verworfen`}
+            {(result.stats.inputsLikeOutput ?? 0) > 0 &&
+              ` · ${result.stats.inputsLikeOutput} KI-Eingabe(n) verworfen, weil sie Ausgaben statt Eingaben waren`}
             {(result.stats.testsOverflow ?? 0) > 0 &&
               ` · ${result.stats.testsOverflow} Testfall/-fälle mit vermutetem Überlauf verworfen`} ·{" "}
             {Math.round(result.stats.durationMs / 1000)} s

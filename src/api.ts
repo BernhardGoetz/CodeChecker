@@ -434,6 +434,8 @@ export interface GenerateStats {
   testsRedundant?: number;
   /** Model inputs outside the limits the task states (dropped). */
   inputsOutOfRange?: number;
+  /** Model "inputs" that were really outputs (contain a line of the output format; dropped). */
+  inputsLikeOutput?: number;
   /** Java tests dropped as a suspected int overflow. */
   testsOverflow?: number;
   /** The task reads no input (confirmed): no inputs were requested from the model. */

@@ -35,6 +35,14 @@ einer davon passt. Kategorien wie bei Programm-Aufgaben; ohne Podman
 "ungeprüft". Ältere Läufe (ohne Feld "taskKind") werden mit "previous_kind"
 der Aufgabe bewertet, damit alte Ergebnisdateien unverändert auswerten.
 
+Programm-Aufgaben mit "compare": "numbers" (Aufgaben, deren Blatt den
+Wortlaut der Ausgabe offen lässt, z. B. „in vollständigen Sätzen“): Ein Test
+stimmt, wenn die Zahlen der Referenzausgabe der Reihe nach in der Erwartung
+vorkommen (Toleranz 0,006 bzw. 1e-6 relativ, also auch auf zwei Stellen
+gerundet), die Erwartung sonst nur Zahlen aus der Eingabe wiederholt und jede
+Phrase aus "phrases" genau dann in der Erwartung steht, wenn sie in der
+Referenzausgabe steht (z. B. die Fehlermeldung).
+
 Selbstprüfung der Aufgaben (--check-tasks): "checks" einer Aufgabe nennt
 Eingaben mit erwarteter Ausgabe (Programm-Aufgaben) bzw. Testprogramme mit
 erwarteter Ausgabe (api_test). Geprüft werden die Referenz ("reference" bzw.
@@ -69,6 +77,40 @@ LOADER = os.path.join(REPO, "src-tauri", "src", "runner", "py_loader.py")
 CATEGORIES = ["korrekt", "falsch-grün", "falsch-gelb", "rot-leer", "api-ungeprüft", "ungeprüft",
               "fehler"]
 PHASES = ["structure", "solutions", "repairs", "inputs", "majority"]
+
+
+NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+
+def numbers(text):
+    return [float(m.group()) for m in NUMBER.finditer(text)]
+
+
+def close(a, b):
+    return abs(a - b) <= max(0.006, 1e-6 * abs(b))
+
+
+def numbers_match(task, stdin, expected, actual):
+    """Vergleich für "compare": "numbers" (siehe Modul-Doku)."""
+    want = numbers(actual)
+    got = numbers(expected)
+    echo = numbers(stdin)
+    i = 0
+    for g in got:
+        if i < len(want) and close(g, want[i]):
+            i += 1
+        elif not any(close(g, e) for e in echo):
+            return False
+    if i < len(want):
+        return False
+    return all((p in expected) == (p in actual) for p in task.get("phrases", []))
+
+
+def matches(task, stdin, expected, actual):
+    """Ob die Erwartung eines Tests zur Referenzausgabe passt."""
+    if task.get("compare") == "numbers":
+        return numbers_match(task, stdin, expected, actual)
+    return normalize(actual) == normalize(expected)
 
 
 def normalize(text):
@@ -438,7 +480,7 @@ def classify(run, tasks, ref, api=None):
         code, out = ref.output(run["task"], t["input"])
         if code != 0:
             wrong.append((t, f"Referenz lehnt die Eingabe ab (Exit {code})"))
-        elif normalize(out) != normalize(t["expected"]):
+        elif not matches(task, t["input"], t["expected"], out):
             wrong.append((t, out))
     if not wrong:
         return "korrekt", []

@@ -38,6 +38,13 @@ Prompts und Pipeline vorher/nachher verglichen werden können.
   (mit `solution_start`, Java voll qualifiziert, Python Startdatei) ist eine
   Musterlösung aus mehreren Dateien, mit der sich die Aufgabe selbst prüfen
   lässt. Freigegebene Schwelle: mindestens Gelb und korrekt in 2 von 3 Seeds.
+- `py-temperaturrechner` (ab 1.2.0-e4): echtes Übungsblatt „Temperaturrechner mit
+  Fehlerbehandlung“ (Text so, wie ihn der PDF-Import der App liefert), `try`/`except`
+  und freie Formulierung der Ausgabe („in vollständigen Sätzen“). Dafür gibt es
+  `"compare": "numbers"`: Ein Test stimmt, wenn die Zahlen der Referenzausgabe der Reihe
+  nach in der Erwartung stehen (Toleranz 0,006, auch gerundet), sonst nur Zahlen aus der
+  Eingabe wiederholt werden und jede Phrase aus `phrases` (hier die Fehlermeldung) genau
+  dann vorkommt, wenn sie in der Referenzausgabe steht.
 - `checks` (optional): Prüfungen der Referenzen – Eingabe und erwartete
   Ausgabe (`program`) bzw. Testprogramm und erwartete Ausgabe (`api_test`).
   `python3 -I scripts/ki-bench/evaluate.py --check-tasks` führt sie aus
