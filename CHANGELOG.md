@@ -194,6 +194,14 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   aus. `bankaccount` und `backwards` sind jetzt `api_test`; ältere Ergebnisdateien
   werten unverändert aus.
 
+### Behoben
+
+- PDF-Import: Bei Aufgabenblättern aus iOS/macOS (z. B. über „Drucken → als PDF“ oder
+  „Teilen“ auf iPhone/iPad) fehlten Leerzeichen zwischen Wörtern („solles“,
+  „Betragzur“, „Hinweis:Für“). Solche PDFs setzen Wortabstände als Zeichenabstand
+  innerhalb einer Zeichenkette; diese Abstände werden jetzt ebenfalls als Leerzeichen
+  erkannt. Der Text anderer PDFs (z. B. aus Word) bleibt unverändert.
+
 ## [1.1.2] - 2026-11-26
 
 ### Hinzugefügt

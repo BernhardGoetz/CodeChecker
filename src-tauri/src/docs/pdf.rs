@@ -11,7 +11,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pdf_extract::{Document, PlainTextOutput};
+use pdf_extract::{Document, MediaBox, OutputDev, OutputError, Transform};
 
 use super::{DocsError, MAX_PAGES};
 
@@ -95,11 +95,118 @@ pub fn page_count(doc: &Document) -> usize {
     doc.get_pages().len()
 }
 
+/// A gap inside one string of at least this many font sizes (ems) becomes
+/// a space (see [`TextOutput`]). Word gaps there are about a space wide
+/// (0.25–0.45 em); letter spacing of headings stays below.
+const INNER_GAP_EMS: f64 = 0.2;
+
+/// Plain text of a page: the rules of `pdf_extract::PlainTextOutput`
+/// (line break when the baseline moves, space for a gap between two
+/// strings), plus spaces for gaps *inside* a string.
+///
+/// `PlainTextOutput` only looks at the position of the first character of
+/// each string (`Tj`, or a part of a `TJ` array). PDFs from iOS/macOS
+/// (Quartz) often draw several words as one string and make the gaps with
+/// character spacing (`Tc`, e.g. `0.43 Tc [(:F) 429 (ü) …] TJ` for
+/// „: Für“); there the spaces were lost („solles“, „Betragzur“).
+struct TextOutput<'a> {
+    out: &'a mut String,
+    /// Height of the media box (PDF y grows upwards, ours downwards).
+    page_height: f64,
+    last_end: f64,
+    last_y: f64,
+    first_char: bool,
+}
+
+impl<'a> TextOutput<'a> {
+    fn new(out: &'a mut String) -> Self {
+        TextOutput {
+            out,
+            page_height: 0.0,
+            last_end: 100_000.0,
+            last_y: 0.0,
+            first_char: false,
+        }
+    }
+
+    fn ends_with_whitespace(&self) -> bool {
+        self.out.chars().next_back().is_none_or(char::is_whitespace)
+    }
+}
+
+impl OutputDev for TextOutput<'_> {
+    fn begin_page(
+        &mut self,
+        _page_num: u32,
+        media_box: &MediaBox,
+        _art_box: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), OutputError> {
+        self.page_height = media_box.ury - media_box.lly;
+        Ok(())
+    }
+
+    fn end_page(&mut self) -> Result<(), OutputError> {
+        Ok(())
+    }
+
+    fn output_character(
+        &mut self,
+        trm: &Transform,
+        width: f64,
+        _spacing: f64,
+        font_size: f64,
+        char: &str,
+    ) -> Result<(), OutputError> {
+        let (x, y) = (trm.m31, self.page_height - trm.m32);
+        // The vector (font_size, font_size) in device space; the side of
+        // the square with the same area is the effective font size.
+        let size_x = font_size * (trm.m11 + trm.m21);
+        let size_y = font_size * (trm.m12 + trm.m22);
+        let font_size = (size_x * size_y).sqrt();
+        if self.first_char {
+            // As PlainTextOutput.
+            if (y - self.last_y).abs() > font_size * 1.5 {
+                self.out.push('\n');
+            }
+            if x < self.last_end && (y - self.last_y).abs() > font_size * 0.5 {
+                self.out.push('\n');
+            }
+            if x > self.last_end + font_size * 0.1 {
+                self.out.push(' ');
+            }
+        } else if x > self.last_end + font_size * INNER_GAP_EMS
+            && (y - self.last_y).abs() <= font_size * 0.5
+            && !char.chars().all(char::is_whitespace)
+            && !self.ends_with_whitespace()
+        {
+            self.out.push(' ');
+        }
+        self.out.push_str(char);
+        self.first_char = false;
+        self.last_y = y;
+        self.last_end = x + width * font_size;
+        Ok(())
+    }
+
+    fn begin_word(&mut self) -> Result<(), OutputError> {
+        self.first_char = true;
+        Ok(())
+    }
+
+    fn end_word(&mut self) -> Result<(), OutputError> {
+        Ok(())
+    }
+
+    fn end_line(&mut self) -> Result<(), OutputError> {
+        Ok(())
+    }
+}
+
 /// Text layer of page `number` (1-based); `None` if it cannot be read.
 pub fn page_text(doc: &Document, number: u32) -> Option<String> {
     guarded(|| {
         let mut s = String::new();
-        let mut output = PlainTextOutput::new(&mut s);
+        let mut output = TextOutput::new(&mut s);
         pdf_extract::output_doc_page(doc, &mut output, number).map(|_| s)
     })
     .ok()?
@@ -127,7 +234,31 @@ pub(crate) mod tests {
     /// entry as a Helvetica text line. An empty entry gives a page without
     /// text (like a scan).
     pub(crate) fn pdf(pages: &[&str]) -> Vec<u8> {
-        let n = pages.len();
+        let streams: Vec<String> = pages
+            .iter()
+            .map(|text| {
+                let mut stream = String::new();
+                if !text.is_empty() {
+                    stream.push_str("BT /F1 12 Tf 14 TL 72 760 Td\n");
+                    for line in text.lines() {
+                        let escaped = line
+                            .replace('\\', "\\\\")
+                            .replace('(', "\\(")
+                            .replace(')', "\\)");
+                        stream.push_str(&format!("({escaped}) Tj T*\n"));
+                    }
+                    stream.push_str("ET\n");
+                }
+                stream
+            })
+            .collect();
+        pdf_from_streams(&streams)
+    }
+
+    /// Builds a small, valid PDF with one page per content stream; the
+    /// font `/F1` is Helvetica (WinAnsi).
+    pub(crate) fn pdf_from_streams(streams: &[String]) -> Vec<u8> {
+        let n = streams.len();
         // Objects: 1 catalog, 2 pages, 3 font, then per page: page + content.
         let mut objects: Vec<String> = Vec::new();
         let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
@@ -140,19 +271,7 @@ pub(crate) mod tests {
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
                 .into(),
         );
-        for (i, text) in pages.iter().enumerate() {
-            let mut stream = String::new();
-            if !text.is_empty() {
-                stream.push_str("BT /F1 12 Tf 14 TL 72 760 Td\n");
-                for line in text.lines() {
-                    let escaped = line
-                        .replace('\\', "\\\\")
-                        .replace('(', "\\(")
-                        .replace(')', "\\)");
-                    stream.push_str(&format!("({escaped}) Tj T*\n"));
-                }
-                stream.push_str("ET\n");
-            }
+        for (i, stream) in streams.iter().enumerate() {
             objects.push(format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] \
                  /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
@@ -199,6 +318,54 @@ pub(crate) mod tests {
         assert!(needs_ocr(text.pages[1].as_deref()));
         assert!(needs_ocr(text.pages[2].as_deref()));
         assert!(needs_ocr(None));
+    }
+
+    /// Lines as iOS/macOS (Quartz) writes them: font size 1, scaled by the
+    /// text matrix, every glyph with character spacing (`Tc`) that the
+    /// next `TJ` number takes back – except at a word gap, which then lies
+    /// inside one string (`(:F)`, `(nS)`).
+    #[test]
+    fn gaps_inside_a_string_become_spaces() {
+        let stream = "BT 12 0 0 12 72 700 Tm /F1 1 Tf 0.4 Tc \
+             [(H) 400 (i) 400 (n) 400 (w) 400 (e) 400 (i) 400 (s) 400 (:F) 400 (\\374) 400 (r) \
+             400 (b) 400 (a) 400 (l) 400 (a) 400 (n) 400 (c) 400 (e)] TJ ET\n\
+             BT 12 0 0 12 72 680 Tm /F1 1 Tf 0.4 Tc \
+             [(e) 400 (i) 400 (nS) 400 (t) 400 (r) 400 (i) 400 (n) 400 (g)] TJ ET\n\
+             BT 12 0 0 12 72 660 Tm /F1 1 Tf 0.4 Tc \
+             [(d) 400 (i) 400 (e) -1 (e) 400 (i) 400 (n) 400 (e)] TJ ET\n";
+        let text = extract(&pdf_from_streams(&[stream.to_string()])).unwrap();
+        let text = text.pages[0].as_deref().unwrap();
+        assert!(text.contains("Hinweis: Für"), "{text:?}");
+        assert!(text.contains("ein String"), "{text:?}");
+        assert!(text.contains("die eine"), "{text:?}");
+    }
+
+    /// Ordinary text layers do not change: no spaces inside words, slight
+    /// letter spacing stays one word, word spacing (`Tw`) on real spaces
+    /// gives no second space, gaps between strings stay spaces.
+    #[test]
+    fn ordinary_text_keeps_its_spaces() {
+        let stream = "BT /F1 12 Tf 72 700 Td (Normaler Text, keine Extras.) Tj ET\n\
+             BT /F1 12 Tf 72 680 Td 0.6 Tc (Titel) Tj ET\n\
+             BT /F1 12 Tf 72 660 Td 4 Tw (Blocksatz mit Wortabstand) Tj ET\n\
+             BT /F1 12 Tf 72 640 Td [(Zwei) -400 (Teile)] TJ ET\n";
+        let text = extract(&pdf_from_streams(&[stream.to_string()])).unwrap();
+        let lines: Vec<&str> = text.pages[0]
+            .as_deref()
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Normaler Text, keine Extras.",
+                "Titel",
+                "Blocksatz mit Wortabstand",
+                "Zwei Teile"
+            ]
+        );
     }
 
     #[test]
