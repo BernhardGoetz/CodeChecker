@@ -4,7 +4,7 @@
 //   npm run test:site
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkHref, findUnfinished, jsonLdScript, renderMarkdown } from "./build-site.mjs";
+import { assetNames, checkHref, downloads, findUnfinished, jsonLdScript, renderMarkdown, resolveRelease, verificationMeta } from "./build-site.mjs";
 
 const doc = { src: "README.md", slug: "doku/anleitung/", title: "Anleitung", lang: "de" };
 const render = (md) => renderMarkdown(md, doc).html;
@@ -84,4 +84,106 @@ test("JSON-LD kann das script-Element nicht beenden", () => {
   assert.equal((html.match(/<\/script>/g) ?? []).length, 1);
   const json = html.slice('<script type="application/ld+json">'.length, -"</script>".length);
   assert.equal(JSON.parse(json).name, "</script><script>alert(1)</script>");
+});
+
+// GitHub-API ohne Netzwerk: Antworten je URL-Ende.
+function mockFetch(routes, calls = []) {
+  return async (url, opts) => {
+    calls.push({ url, opts });
+    for (const [suffix, r] of Object.entries(routes)) {
+      if (url.endsWith(suffix)) {
+        if (r instanceof Error) throw r;
+        return { status: r.status, json: async () => r.body };
+      }
+    }
+    return { status: 404, json: async () => ({}) };
+  };
+}
+const release = (version, names = Object.values(assetNames(version))) => ({
+  tag_name: `v${version}`,
+  draft: false,
+  prerelease: false,
+  assets: names.map((name) => ({ name })),
+});
+
+test("Release der konfigurierten Version veröffentlicht: diese Version", async () => {
+  const warnings = [];
+  const calls = [];
+  const r = await resolveRelease("1.2.0", {
+    fetchImpl: mockFetch({ "/tags/v1.2.0": { status: 200, body: release("1.2.0") } }, calls),
+    token: "t",
+    warn: (m) => warnings.push(m),
+  });
+  assert.equal(r.version, "1.2.0");
+  assert.equal(r.source, "release");
+  assert.deepEqual(r.files, assetNames("1.2.0"));
+  assert.deepEqual(warnings, []);
+  assert.equal(calls[0].opts.headers.Authorization, "Bearer t");
+  assert.equal(downloads(r.version, r.files)["dl.windows"], "https://github.com/BernhardGoetz/CodeChecker/releases/download/v1.2.0/Code-Pruefer_1.2.0_x64-setup.exe");
+});
+
+test("Release fehlt noch: neueste veröffentlichte Version, mit Warnung", async () => {
+  const warnings = [];
+  const r = await resolveRelease("1.2.0", {
+    fetchImpl: mockFetch({ "/tags/v1.2.0": { status: 404 }, "/latest": { status: 200, body: release("1.1.2") } }),
+    token: "",
+    warn: (m) => warnings.push(m),
+  });
+  assert.equal(r.version, "1.1.2");
+  assert.equal(r.configured, "1.2.0");
+  assert.equal(r.source, "latest");
+  assert.equal(r.files.macArm, "Code-Pruefer_1.1.2_aarch64.dmg");
+  assert.match(warnings.join("\n"), /v1\.2\.0 ist noch nicht veröffentlicht.*1\.1\.2/);
+  const vars = downloads(r.version, r.files);
+  assert.equal(vars.release, "https://github.com/BernhardGoetz/CodeChecker/releases/tag/v1.1.2");
+});
+
+test("Entwurf oder Vorabversion zählen nicht als veröffentlicht", async () => {
+  const r = await resolveRelease("1.2.0", {
+    fetchImpl: mockFetch({ "/tags/v1.2.0": { status: 200, body: { ...release("1.2.0"), prerelease: true } }, "/latest": { status: 200, body: release("1.1.2") } }),
+    warn: () => {},
+  });
+  assert.equal(r.version, "1.1.2");
+});
+
+test("abweichende Asset-Namen werden aus dem Release gelesen", async () => {
+  const warnings = [];
+  const r = await resolveRelease("2.0.0", {
+    fetchImpl: mockFetch({ "/tags/v2.0.0": { status: 200, body: release("2.0.0", ["CodePruefer-2.0.0_x64-setup.exe", "CodePruefer-2.0.0_aarch64.dmg", "SHA256SUMS.txt"]) } }),
+    warn: (m) => warnings.push(m),
+  });
+  assert.equal(r.files.windows, "CodePruefer-2.0.0_x64-setup.exe");
+  assert.equal(r.files.macArm, "CodePruefer-2.0.0_aarch64.dmg");
+  assert.equal(r.files.macIntel, "Code-Pruefer_2.0.0_x64.dmg");
+  assert.match(warnings.join("\n"), /keine Datei Code-Pruefer_2\.0\.0_x64\.dmg/);
+});
+
+test("GitHub nicht erreichbar: konfigurierte Version, deutliche Warnung, kein Fehler", async () => {
+  for (const routes of [{ "/tags/v1.2.0": new TypeError("fetch failed") }, { "/tags/v1.2.0": { status: 403 } }, { "/tags/v1.2.0": { status: 404 }, "/latest": { status: 503 } }]) {
+    const warnings = [];
+    const r = await resolveRelease("1.2.0", { fetchImpl: mockFetch(routes), warn: (m) => warnings.push(m) });
+    assert.equal(r.version, "1.2.0");
+    assert.equal(r.source, "configured");
+    assert.deepEqual(r.files, assetNames("1.2.0"));
+    assert.match(warnings.join("\n"), /^WARNUNG: GitHub-Releases nicht abrufbar/);
+  }
+});
+
+test("Bestätigungs-Meta-Tags nur mit Wert", () => {
+  assert.deepEqual(verificationMeta({ google: "", bing: "" }, {}), []);
+  assert.deepEqual(verificationMeta({ google: "abc-DEF_123", bing: "" }, {}), ['<meta name="google-site-verification" content="abc-DEF_123">']);
+  assert.deepEqual(verificationMeta({ google: "" }, { BING_SITE_VERIFICATION: "0A1B" }), ['<meta name="msvalidate.01" content="0A1B">']);
+  assert.throws(() => verificationMeta({ google: '"><script>' }, {}), /ungültig/);
+});
+
+test("ungültiger Token: erneut ohne Anmeldung", async () => {
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push(opts.headers.Authorization ?? null);
+    if (opts.headers.Authorization) return { status: 401, json: async () => ({}) };
+    return { status: 200, json: async () => release("1.1.2") };
+  };
+  const r = await resolveRelease("1.1.2", { fetchImpl, token: "kaputt", warn: () => {} });
+  assert.equal(r.source, "release");
+  assert.deepEqual(calls, ["Bearer kaputt", null]);
 });

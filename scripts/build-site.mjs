@@ -10,7 +10,10 @@
 //   (README.md, CONTRIBUTING.md, docs/...). Relative Links zeigen danach auf
 //   die passende Unterseite oder auf die Datei bei GitHub. Ein Link auf eine
 //   Datei, die es nicht gibt, bricht den Build ab.
-// - Version und Download-Links kommen aus src-tauri/tauri.conf.json.
+// - Version und Download-Links kommen aus src-tauri/tauri.conf.json, sofern
+//   das Release dieser Version auf GitHub veröffentlicht ist; sonst gilt die
+//   neueste veröffentlichte Version (siehe resolveRelease).
+// - Bestätigungs-Tags für Suchmaschinen aus site/verification.json.
 // - Dazu sitemap.xml (mit lastmod aus dem Git-Datum der Quelle, wenn die
 //   Historie vollständig ist), robots.txt, OpenGraph-/Twitter-Tags, App-Icon
 //   und strukturierte Daten (JSON-LD: WebSite, SoftwareApplication,
@@ -121,7 +124,7 @@ const UI = {
       { label: "Anleitung", href: "doku/anleitung/" },
       { label: "Alle Dokumente", href: "doku/" },
       { label: "Wie du uns erreichst", href: "kontakt/" },
-      { label: "Datenschutz", href: "kontakt/#website" },
+      { label: "Datenschutz", href: "doku/datenschutz/", hreflang: "en" },
       { label: "Impressum", href: "impressum/" },
       { label: "Quellcode auf GitHub", href: `${REPO}` },
       { label: "English", href: "en/", lang: "en" },
@@ -204,14 +207,90 @@ async function readVersion() {
 }
 
 /** Asset-Namen wie in scripts/release-notes.sh bzw. release.yml. */
-function downloads(version) {
-  const tag = `v${version}`;
-  const files = {
+export function assetNames(version) {
+  return {
     windows: `Code-Pruefer_${version}_x64-setup.exe`,
     macArm: `Code-Pruefer_${version}_aarch64.dmg`,
     macIntel: `Code-Pruefer_${version}_x64.dmg`,
     sums: "SHA256SUMS.txt",
   };
+}
+
+// Erkennt die Installer unter den Assets eines Releases, falls sich die
+// Namen einmal ändern (dann gelten die Namen aus dem Release).
+const ASSET_PATTERNS = {
+  windows: /_x64-setup\.exe$/,
+  macArm: /_aarch64\.dmg$/,
+  macIntel: /_x64\.dmg$/,
+  sums: /^SHA256SUMS\.txt$/,
+};
+
+const API = "https://api.github.com/repos/BernhardGoetz/CodeChecker/releases";
+
+/**
+ * Welche Version die Download-Links zeigen. Die Version aus tauri.conf.json
+ * kann auf main schon erhöht sein, bevor ihr Release veröffentlicht ist; die
+ * Links würden dann ins Leere zeigen. Deshalb:
+ * - Release v<Version> veröffentlicht: diese Version, Dateinamen aus den
+ *   Assets des Releases.
+ * - Release fehlt (404, auch Entwurf): neueste veröffentlichte Version
+ *   (releases/latest), mit Warnung.
+ * - GitHub nicht erreichbar (offline, 403 Rate-Limit, 5xx ...): die
+ *   konfigurierte Version, mit deutlicher Warnung; der Build scheitert nicht.
+ * `fetchImpl` und `token` sind für Tests bzw. den Workflow (GITHUB_TOKEN).
+ */
+export async function resolveRelease(configured, { fetchImpl = globalThis.fetch, token = process.env.GITHUB_TOKEN, warn = console.warn } = {}) {
+  const headers = { Accept: "application/vnd.github+json", "User-Agent": "code-pruefer-site-build" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const get = async (url) => {
+    let res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(15000) });
+    if (res.status === 401 && headers.Authorization) {
+      // Ungültiger Token: ohne Anmeldung erneut (öffentliche Daten).
+      delete headers.Authorization;
+      res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(15000) });
+    }
+    return { status: res.status, body: res.status === 200 ? await res.json() : null };
+  };
+  const fromRelease = (rel, version) => {
+    const expected = assetNames(version);
+    const names = (rel.assets ?? []).map((a) => a.name);
+    const files = {};
+    for (const [k, name] of Object.entries(expected)) {
+      const found = names.includes(name) ? name : names.find((n) => ASSET_PATTERNS[k].test(n));
+      if (!found) warn(`Warnung: Release v${version} hat keine Datei ${name}; der Link darauf wird ins Leere zeigen.`);
+      files[k] = found ?? name;
+    }
+    return files;
+  };
+  const offline = (why) => {
+    warn(
+      `WARNUNG: GitHub-Releases nicht abrufbar (${why}). Die Download-Links nutzen ungeprüft die konfigurierte Version ${configured}; ` +
+        "ist deren Release noch nicht veröffentlicht, zeigen sie ins Leere.",
+    );
+    return { version: configured, configured, files: assetNames(configured), source: "configured" };
+  };
+  try {
+    const tagged = await get(`${API}/tags/v${configured}`);
+    if (tagged.status === 200 && !tagged.body.draft && !tagged.body.prerelease) {
+      return { version: configured, configured, files: fromRelease(tagged.body, configured), source: "release" };
+    }
+    if (tagged.status !== 200 && tagged.status !== 404) return offline(`HTTP ${tagged.status}`);
+    const latest = await get(`${API}/latest`);
+    if (latest.status !== 200) return offline(`releases/latest: HTTP ${latest.status}`);
+    const version = String(latest.body.tag_name ?? "").replace(/^v/, "");
+    if (!/^\d+\.\d+\.\d+$/.test(version)) return offline(`unerwarteter Tag ${excerpt(latest.body.tag_name)}`);
+    warn(
+      `Warnung: Release v${configured} ist noch nicht veröffentlicht. Die Website zeigt bis dahin Version ${version} ` +
+        "(Download-Links, Versionsangabe, JSON-LD).",
+    );
+    return { version, configured, files: fromRelease(latest.body, version), source: "latest" };
+  } catch (err) {
+    return offline(err instanceof Error ? err.message : String(err));
+  }
+}
+
+export function downloads(version, files = assetNames(version)) {
+  const tag = `v${version}`;
   const vars = {
     version,
     repo: REPO,
@@ -458,6 +537,24 @@ export function jsonLdScript(data) {
   return `<script type="application/ld+json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`;
 }
 
+// Bestätigung der Website bei Suchmaschinen (Search Console, Bing Webmaster
+// Tools): Wert aus site/verification.json oder der Umgebungsvariablen, als
+// <meta> nur auf der deutschen Startseite. Leer = kein Tag.
+const VERIFICATION = [
+  { key: "google", env: "GOOGLE_SITE_VERIFICATION", meta: "google-site-verification" },
+  { key: "bing", env: "BING_SITE_VERIFICATION", meta: "msvalidate.01" },
+];
+
+/** <meta>-Tags zur Bestätigung; `config` wie site/verification.json. */
+export function verificationMeta(config = {}, env = process.env) {
+  return VERIFICATION.flatMap(({ key, env: name, meta }) => {
+    const value = String(env[name] ?? config[key] ?? "").trim();
+    if (!value) return [];
+    if (!/^[A-Za-z0-9_-]{1,200}$/.test(value)) throw new Error(`Bestätigungswert für ${key} ungültig (nur Buchstaben, Ziffern, - und _): ${excerpt(value)}`);
+    return [`<meta name="${meta}" content="${value}">`];
+  });
+}
+
 /** WebSite + SoftwareApplication für die Startseiten (DE und EN). */
 function softwareJsonLd({ lang, description, version, vars }) {
   return {
@@ -513,7 +610,7 @@ function breadcrumbJsonLd(items) {
  * Fußzeile ein eigenes lang-Attribut. `noindex`: kein Canonical, nicht in
  * Suchmaschinen (404-Seite).
  */
-function layout({ urlPath, title, description, lang = "de", ui: uiLang = lang, nav, body, version, alternates = false, absoluteRoot = false, script = false, noindex = false, jsonLd = [] }) {
+function layout({ urlPath, title, description, lang = "de", ui: uiLang = lang, nav, body, version, alternates = false, absoluteRoot = false, script = false, noindex = false, jsonLd = [], extraMeta = [] }) {
   const root = absoluteRoot ? SITE_PATH : rootFor(urlPath);
   const ui = UI[uiLang] ?? UI.de;
   const locale = (UI[lang] ?? UI.de).locale;
@@ -525,6 +622,7 @@ function layout({ urlPath, title, description, lang = "de", ui: uiLang = lang, n
     : "";
   const indexing = noindex ? `\n  <meta name="robots" content="noindex">` : `\n  <link rel="canonical" href="${canonical}">${alt}`;
   const ld = jsonLd.map((d) => `\n  ${jsonLdScript(d)}`).join("");
+  const extra = extraMeta.map((m) => `\n  ${m}`).join("");
   return `<!doctype html>
 <html lang="${lang}">
 <head>
@@ -532,7 +630,7 @@ function layout({ urlPath, title, description, lang = "de", ui: uiLang = lang, n
   <meta http-equiv="Content-Security-Policy" content="${CSP}">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(title)}</title>
-  <meta name="description" content="${escapeHtml(description)}">${indexing}
+  <meta name="description" content="${escapeHtml(description)}">${indexing}${extra}
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
@@ -587,7 +685,13 @@ ${body}
 `;
 }
 
-function docBody(doc, rendered, version) {
+function docBody(doc, rendered, sourceVersion, releasedVersion) {
+  // Die Doku entsteht aus dem Quellcode; ist dessen Version noch nicht
+  // veröffentlicht, steht das dabei.
+  const stand =
+    sourceVersion === releasedVersion
+      ? `Version ${escapeHtml(sourceVersion)}`
+      : `Quellcode für Version ${escapeHtml(sourceVersion)}, noch nicht veröffentlicht; aktuell zum Download: ${escapeHtml(releasedVersion)}`;
   const root = rootFor(doc.slug);
   const langAttr = doc.lang !== "de" ? ` lang="${doc.lang}"` : "";
   const deAttr = doc.lang !== "de" ? ' lang="de"' : "";
@@ -616,7 +720,7 @@ ${rendered.toc.map((t) => `            <li><a href="#${escapeHtml(t.id)}">${esca
 ${rendered.html}
         <p class="doc-meta" lang="de">Diese Seite wird automatisch aus
           <a href="${REPO}/blob/main/${doc.src.split("/").map(encodeURIComponent).join("/")}"><code>${escapeHtml(doc.src)}</code></a>
-          im Repository erzeugt (Stand: Version ${escapeHtml(version)}).</p>
+          im Repository erzeugt (Stand: ${stand}).</p>
       </article>
       </div>
     </div>`;
@@ -697,8 +801,11 @@ async function write(rel, content) {
 }
 
 export async function build() {
-  const version = await readVersion();
-  const vars = downloads(version);
+  const configured = await readVersion();
+  const release = await resolveRelease(configured);
+  // Ab hier: die veröffentlichte Version (Links, Anzeige, JSON-LD).
+  const version = release.version;
+  const vars = downloads(version, release.files);
   await rm(OUT, { recursive: true, force: true });
   await mkdir(OUT, { recursive: true });
 
@@ -711,6 +818,7 @@ export async function build() {
   await writeFile(path.join(OUT, ".nojekyll"), "");
 
   const pages = [];
+  const verification = verificationMeta(JSON.parse(await readFile(path.join(SRC, "verification.json"), "utf8")));
   // Quelldateien je Seite (für lastmod in der Sitemap).
   const sources = new Map();
 
@@ -738,6 +846,7 @@ export async function build() {
         noindex: absoluteRoot,
         script: body.includes("data-download"),
         jsonLd: home ? [softwareJsonLd({ lang, description: meta.description, version, vars })] : [],
+        extraMeta: rel === "index.html" ? verification : [],
       }),
     );
     if (!absoluteRoot) {
@@ -773,7 +882,7 @@ export async function build() {
         lang: doc.lang,
         ui: "de",
         nav: "doku",
-        body: docBody(doc, rendered, version),
+        body: docBody(doc, rendered, configured, version),
         version,
         script: true,
         jsonLd: [breadcrumbJsonLd([["Start", ""], ["Doku", "doku/"], [doc.title, doc.slug]])],
@@ -803,7 +912,9 @@ ${urls
   for (const f of ["img/og-image.png"]) {
     if (!(await stat(path.join(OUT, f)).catch(() => null))) throw new Error(`${f} fehlt (scripts/site-screenshots.mjs)`);
   }
-  console.log(`Website gebaut: ${path.relative(ROOT, OUT)}/ (${urls.length} Seiten, Version ${version})`);
+  const note = version === configured ? "" : `; konfiguriert ${configured}, noch nicht veröffentlicht`;
+  const checked = release.source === "configured" ? " (ungeprüft, GitHub nicht erreichbar)" : "";
+  console.log(`Website gebaut: ${path.relative(ROOT, OUT)}/ (${urls.length} Seiten, Version ${version}${checked}${note})`);
   for (const rel of await listHtml(SRC)) {
     const lines = findUnfinished(await readFile(path.join(SRC, rel), "utf8"));
     if (lines.length) {
