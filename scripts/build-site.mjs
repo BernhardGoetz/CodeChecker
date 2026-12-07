@@ -146,6 +146,7 @@ const UI = {
       { label: "Privacy policy", href: "doku/datenschutz/" },
       { label: "Code signing policy", href: "doku/code-signing-policy/" },
       { label: "How to reach us (German)", href: "kontakt/", hreflang: "de" },
+      { label: "Legal notice (Impressum)", href: "impressum/", hreflang: "de" },
       { label: "Source code on GitHub", href: `${REPO}` },
     ],
     footerLine: (v) => `Code-Prüfer ${v} · <a href="${REPO}/blob/main/LICENSE">MIT License</a> · private, non-commercial open-source project`,
