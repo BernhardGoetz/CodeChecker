@@ -4,7 +4,7 @@
 //   npm run test:site
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkHref, renderMarkdown } from "./build-site.mjs";
+import { checkHref, findUnfinished, jsonLdScript, renderMarkdown } from "./build-site.mjs";
 
 const doc = { src: "README.md", slug: "doku/anleitung/", title: "Anleitung", lang: "de" };
 const render = (md) => renderMarkdown(md, doc).html;
@@ -59,4 +59,29 @@ test("normale Links und Code-Spans funktionieren", () => {
   assert.match(html, /<code>Code-Pruefer_&lt;Version&gt;_x64-setup\.exe<\/code>/);
   assert.match(html, /&lt;script&gt;im Codeblock&lt;\/script&gt;/);
   assert.doesNotMatch(html, /<script/);
+});
+
+test("Abschnitte Inhalt und About (English summary) entfallen, eigene h1", () => {
+  const md =
+    "# Code-Prüfer\n\nEinleitung\n\n---\n\n## About (English summary)\n\nEnglish text\n\n---\n\n## Inhalt\n\n1. [A](#1-a)\n\n---\n\n## 1. A\n\nText\n";
+  const r = renderMarkdown(md, { ...doc, h1: "Anleitung zum Code-Prüfer" });
+  assert.doesNotMatch(r.html, /English text|About/);
+  assert.doesNotMatch(r.html, /<h2[^>]*>Inhalt/);
+  assert.equal((r.html.match(/<hr>/g) ?? []).length, 1);
+  assert.match(r.html, /<h1 id="anleitung-zum-code-prüfer">Anleitung zum Code-Prüfer<\/h1>/);
+  assert.equal(r.h1, "Anleitung zum Code-Prüfer");
+  assert.deepEqual(r.toc, [{ id: "1-a", text: "1. A" }]);
+});
+
+test("Platzhalter für fehlende Angaben werden gefunden", () => {
+  assert.deepEqual(findUnfinished("a\nName: [[BITTE AUSFÜLLEN: Name]]\nb\n[[BITTE AUSFÜLLEN: Ort]]"), [2, 4]);
+  assert.deepEqual(findUnfinished("fertig\n[[Andere Klammern]]"), []);
+});
+
+test("JSON-LD kann das script-Element nicht beenden", () => {
+  const html = jsonLdScript({ "@context": "https://schema.org", name: "</script><script>alert(1)</script>" });
+  assert.match(html, /^<script type="application\/ld\+json">\{.*\}<\/script>$/);
+  assert.equal((html.match(/<\/script>/g) ?? []).length, 1);
+  const json = html.slice('<script type="application/ld+json">'.length, -"</script>".length);
+  assert.equal(JSON.parse(json).name, "</script><script>alert(1)</script>");
 });
