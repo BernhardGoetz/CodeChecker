@@ -55,6 +55,10 @@ Prompts und Pipeline vorher/nachher verglichen werden können.
   eine JSON-Zeile nach `src-tauri/target/ki-bench/<label>.jsonl`.
 - `evaluate.py`: prüft die erzeugten Tests gegen die Referenzen.
 - `results/`: eingecheckte Messungen (z. B. `1.1.1-baseline.jsonl`).
+  `1.2.0-e5a.jsonl` ist ein einzelner Zwischenlauf (`java-klassen-mehrdatei`, Seed 2)
+  mit dem Stand vor der Einstimmigkeitsregel für Testprogramme. Nach der Reparatur stimmte
+  dort die richtige Lösung wieder ab, verlor aber 1:2, also falsch-gelb statt
+  falsch-grün. Daraus entstand die Regel, die in `1.2.0-e5` gemessen ist.
 
 ## Vorbereitung (Linux)
 
