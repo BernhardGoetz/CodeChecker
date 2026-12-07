@@ -4,7 +4,16 @@ name: Website (GitHub Pages)
 # und veröffentlicht sie unter https://bernhardgoetz.github.io/CodeChecker/.
 # Voraussetzung: Settings -> Pages -> Source "GitHub Actions".
 # Kein Build der App; die Download-Links folgen der Version in
-# src-tauri/tauri.conf.json.
+# src-tauri/tauri.conf.json, solange deren Release veröffentlicht ist (sonst
+# der neuesten veröffentlichten Version, siehe scripts/build-site.mjs).
+#
+# Auch beim Veröffentlichen eines Releases (nicht bei Vorabversionen wie den
+# QAS-Ständen), damit die Download-Links sofort auf die neue Version zeigen.
+# Ein Release-Ereignis läuft auf dem Tag; gebaut wird trotzdem der Stand des
+# Standard-Branchs (main). Die Bereitstellung selbst läuft dann aber auf dem
+# Tag-Ref: Die Umgebung github-pages muss Tags v* zulassen (Settings ->
+# Environments -> github-pages -> Deployment branches and tags), sonst lehnt
+# GitHub das Veröffentlichen ab.
 
 on:
   push:
@@ -20,6 +29,8 @@ on:
       - "src-tauri/icons/**"
       - "package*.json"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions: {}
@@ -32,6 +43,8 @@ concurrency:
 jobs:
   build:
     name: Website bauen
+    # Vorabversionen (QAS) ändern die Download-Links nicht.
+    if: github.event_name != 'release' || !github.event.release.prerelease
     runs-on: ubuntu-latest
     permissions:
       contents: read # Checkout
@@ -39,6 +52,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Beim Release-Ereignis den Stand von main bauen, nicht den Tag.
+          ref: ${{ github.event_name == 'release' && github.event.repository.default_branch || github.ref }}
           # Volle Historie: lastmod in sitemap.xml kommt aus dem Git-Datum der
           # Quelldateien (bei flacher Historie lässt build-site.mjs es weg).
           fetch-depth: 0
