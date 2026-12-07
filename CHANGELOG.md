@@ -82,6 +82,11 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   auch wenn die beiden anderen übersetzt wurden: Ohne sie könnten zwei Lösungen mit
   demselben Fehler die erwarteten Ausgaben allein bestimmen (im KI-Benchmark verglich
   gerade die Lösung mit fehlendem `import` die Studenten richtig nach Matrikelnummer).
+  Liefern die Lösungen bei einem Testprogramm verschiedene Ausgaben (oder bricht eine
+  ab), wird es verworfen statt die 2:1-Mehrheit zu übernehmen; die Konfidenz ist dann
+  höchstens Gelb mit dem Hinweis, dieses Verhalten selbst zu prüfen. Im Benchmark lag die
+  Mehrheit dort falsch, weil zwei Lösungen denselben Fehler machten
+  (`HashSet.contains` ohne `equals`).
 - Reparaturrunde auch bei Laufzeitfehlern, die jede Eingabe trifft: Bricht eine
   KI-Musterlösung bei allen Beispielen des Aufgabenblatts mit einem Fehler ab, der nicht
   von der Eingabe abhängt (Python `NameError`, `ImportError`, `ModuleNotFoundError`;

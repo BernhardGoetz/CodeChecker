@@ -3088,7 +3088,8 @@ where
         stats.phase_ms.majority = matrix_ms;
         stats.programs_generated = evidence.programs;
         stats.programs_discarded = evidence.programs - evidence.vote.tests.len();
-        stats.tests_dropped = evidence.vote.dropped;
+        // Without a clear majority or with a split (not unanimous).
+        stats.tests_dropped = evidence.vote.dropped + evidence.vote.split;
         stats.tests_redundant = evidence.vote.redundant;
         stats.tokens_per_second = (shared.tps_n > 0).then(|| shared.tps_sum / shared.tps_n as f64);
         stats.duration_ms = ms(started.elapsed());
@@ -5601,9 +5602,11 @@ mod tests {
 
     #[test]
     fn disagreeing_solution_makes_test_programs_yellow() {
+        // „Uni“: 2 × „inU“, 1 × „UNI“ – dropped since 1.2.0-e5 instead of
+        // taking the 2:1 majority; upper-case palindromes agree.
         let llm = MockLlm::new(api_model(
             vec!["rev", "rev", "upper"],
-            blocks("java", &["call:Uni", "call:abc", "call:xy"]),
+            blocks("java", &["call:Uni", "call:ABA", "call:XYX", "call:OTTO"]),
             String::new(),
         ));
         let r = generate_with(&llm, java_req(no_input::tests::BANK_ACCOUNT), 3).unwrap();
@@ -5614,13 +5617,13 @@ mod tests {
             r.confidence
         );
         assert_eq!(r.tests.len(), 3);
-        assert!((r.tests[0].agreement - 2.0 / 3.0).abs() < 1e-9);
-        assert_eq!(r.tests[0].alternatives[0].output, "UNI\n");
+        assert!(r.tests.iter().all(|t| t.agreement == 1.0));
+        assert!(r.tests.iter().all(|t| !t.expected.contains("inU")));
         assert!(
             r.confidence
                 .reasons
                 .iter()
-                .any(|x| x.contains("nicht einig")),
+                .any(|x| x.starts_with("1 Testprogramm(e) verworfen, weil")),
             "{:?}",
             r.confidence
         );

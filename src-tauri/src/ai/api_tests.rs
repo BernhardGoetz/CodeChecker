@@ -5,7 +5,9 @@
 //! and a few test programs that call them. Every test program runs against
 //! every solution that compiled (a matrix); its expected output is the
 //! majority's output, never text of the model. A test program that does
-//! not compile against the majority of the solutions is discarded.
+//! not compile against the majority of the solutions is discarded, and
+//! since 1.2.0-e5 also one on which the solutions that ran it disagree (a
+//! different output or a crash): it would only give a 2:1 guess.
 //!
 //! Confidence (#59): green only with at least [`GREEN_MIN_TESTS`] test
 //! program tests, all unanimous, every requested solution compiled (and at
@@ -19,7 +21,11 @@
 //! number lacked an import, and the two others agreed on the same mistake
 //! (`HashSet.contains` without `equals`) – green with wrong expected
 //! outputs. A test program on which two voters split (dropped) also shows
-//! that the solutions behave differently.
+//! that the solutions behave differently. After the repair the correct
+//! solution voted again, but lost 1:2 (1.2.0-e5, seed 2); therefore such a
+//! program is now dropped ([`ProgramVote::split`]) instead of taking the
+//! majority, and the confidence is at most yellow with a hint to check that
+//! behaviour by hand.
 
 use super::api_task::ApiKind;
 use super::pipeline::{
@@ -62,7 +68,12 @@ pub struct ProgramVote {
     /// Programs left out because [`MAX_TESTS_PER_OUTPUT`] tests had the
     /// same expected output already.
     pub redundant: usize,
-    /// Tests on which not every solution agreed.
+    /// Programs with a majority on which another solution that ran them
+    /// printed something else or crashed: dropped (since 1.2.0-e5), at most
+    /// yellow.
+    pub split: usize,
+    /// Tests on which not every solution voted (the program did not compile
+    /// against one of them); the others agreed.
     pub disagreeing: usize,
 }
 
@@ -106,6 +117,15 @@ pub fn vote_programs(
         };
         if members.len() * 2 <= voters {
             v.dropped += 1;
+            continue;
+        }
+        // Unanimity among the solutions that ran the program (1.2.0-e5): a
+        // different output or a crash means the solutions behave
+        // differently there, and a majority of solutions from the same
+        // model can share a mistake (see the module documentation).
+        let ran = outputs.iter().flatten().count();
+        if members.len() < ran {
+            v.split += 1;
             continue;
         }
         let expected = outputs[rep].map(|o| o.stdout.clone()).unwrap_or_default();
@@ -195,6 +215,7 @@ pub fn decide_api_confidence(e: &ApiEvidence, note: &str) -> Confidence {
     } else if tests >= GREEN_MIN_TESTS
         && v.disagreeing == 0
         && v.dropped == 0
+        && v.split == 0
         && e.compiled >= 2
         && e.compiled >= e.solutions
     {
@@ -212,8 +233,8 @@ pub fn decide_api_confidence(e: &ApiEvidence, note: &str) -> Confidence {
         }
         if v.disagreeing > 0 {
             reasons.push(format!(
-                "Bei {} Testprogramm(en) waren sich die Lösungen nicht einig (Mehrheit \
-                 übernommen) – bitte prüfen.",
+                "{} Testprogramm(e) ließen sich nur gegen einen Teil der Lösungen übersetzen \
+                 (die übrigen waren sich einig) – bitte prüfen.",
                 v.disagreeing
             ));
         }
@@ -258,6 +279,19 @@ pub fn decide_api_confidence(e: &ApiEvidence, note: &str) -> Confidence {
             if tests > 0 {
                 " – dort verhalten sich die Lösungen unterschiedlich, deshalb höchstens Gelb; \
                  bitte prüfen"
+            } else {
+                ""
+            }
+        ));
+    }
+    if v.split > 0 {
+        reasons.push(format!(
+            "{} Testprogramm(e) verworfen, weil die Lösungen dort verschiedene Ausgaben \
+             lieferten oder abbrachen{} – dieses Verhalten der Klassen bitte selbst prüfen \
+             (z. B. mit einem eigenen Testprogramm).",
+            v.split,
+            if tests > 0 {
+                ", deshalb höchstens Gelb"
             } else {
                 ""
             }
@@ -346,18 +380,28 @@ mod tests {
             Some(vec![ok("5\n"), ok("2\n"), crash(), ok("c\n"), ok("x\n")]),
         ];
         let v = vote_programs(&MODE, &programs(5), &results);
-        // p0 compiles only once: discarded; p1: 2 of 3; p2 crashes
-        // everywhere; p3 has no majority; p4 compiles twice (kept, 2 of 3).
+        // p0 compiles only once: discarded; p1: 2 of 3 agree, the third
+        // printed something else (split, dropped since 1.2.0-e5); p2 crashes
+        // everywhere; p3 has no majority; p4 compiles twice and both agree
+        // (kept, 2 of 3 voted).
         assert_eq!(v.discarded, 1);
         assert_eq!(v.invalid, 1);
         assert_eq!(v.dropped, 1);
-        assert_eq!(v.tests.len(), 2);
-        assert_eq!(v.tests[0].expected, "1\n");
+        assert_eq!(v.split, 1);
+        assert_eq!(v.tests.len(), 1);
+        assert_eq!(v.tests[0].expected, "x\n");
         assert!((v.tests[0].agreement - 2.0 / 3.0).abs() < 1e-9);
-        assert_eq!(v.tests[0].alternatives.len(), 1);
-        assert_eq!(v.tests[1].expected, "x\n");
-        assert_eq!(v.disagreeing, 2);
-        assert_eq!(v.wins, vec![1, 2, 1]);
+        assert!(v.tests[0].alternatives.is_empty());
+        assert_eq!(v.disagreeing, 1);
+        assert_eq!(v.wins, vec![0, 1, 1]);
+        // A crash of one solution is a split as well.
+        let results = vec![
+            Some(vec![ok("1\n")]),
+            Some(vec![ok("1\n")]),
+            Some(vec![crash()]),
+        ];
+        let v = vote_programs(&MODE, &programs(1), &results);
+        assert_eq!((v.split, v.tests.len()), (1, 0));
     }
 
     #[test]
@@ -417,6 +461,18 @@ mod tests {
             c.reasons
                 .iter()
                 .any(|r| r.starts_with("1 von 3 Lösungen") && r.contains("höchstens Gelb")),
+            "{c:?}"
+        );
+        // A program dropped because the solutions split: yellow (1.2.0-e5).
+        let mut split = e.clone();
+        split.vote.split = 1;
+        let c = decide_api_confidence(&split, &note);
+        assert_eq!(c.level, ConfidenceLevel::Yellow, "{c:?}");
+        assert!(
+            c.reasons
+                .iter()
+                .any(|r| r.starts_with("1 Testprogramm(e) verworfen, weil")
+                    && r.contains("höchstens Gelb")),
             "{c:?}"
         );
         // A program dropped without a majority: yellow (1.2.0-e5).

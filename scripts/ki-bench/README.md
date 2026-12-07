@@ -109,3 +109,23 @@ Referenz), `falsch-grün`, `falsch-gelb` (mindestens ein Test weicht ab),
 abgebrochen). Dazu je Aufgabe die mittleren
 Zeiten je Phase, Prompt-, Cache- und Ausgabe-Tokens und die Zahl der am
 Token-Limit abgeschnittenen Lösungen.
+
+## Bekannte Grenzen
+
+- `py-temperaturtabelle` (Tabelle ohne Eingabe, ohne vollständiges Beispiel): In
+  1.2.0-e2 bis -e4 meist Rot, in 1.2.0-e4 einmal Falsch-Gelb. Die Rohdaten zeigen keine
+  gemeinsame Ursache, sondern verschiedene Fehler des Modells: Es rollt die Schleife
+  von Hand aus und hört nach 3 oder 4 Zeilen auf (50 °C fehlt), addiert den
+  Fahrenheit-Wert des Schritts (`fahrenheit_start + fahrenheit_step`, also 73 statt 41),
+  nimmt nur die Werte -10, 15, 50 oder gibt ganze Zahlen statt `-10.0` aus. Weil das Blatt
+  nur die erste Zeile vorgibt, kann kein Beispiel die falschen Lösungen aussortieren.
+  Rot ist hier die ehrliche Antwort. Das Falsch-Gelb (e4, Seed 3) entsteht, weil zwei von
+  drei Lösungen dieselbe Zeile weglassen; die Abweichung steht beim Testfall. Eine
+  allgemeine, risikoarme Korrektur gibt es dafür nicht: Ein Prompt-Hinweis wie „Schleife
+  statt Ausrollen, Grenzen einschließen“ würde die Prompts aller Einzeldatei-Aufgaben
+  ändern und bräuchte eine volle Messung. Deshalb bleibt das eine bekannte Grenze.
+- Klassen-Aufgaben (`api_test`): Seit 1.2.0-e5 wird ein Testprogramm verworfen, sobald
+  die Lösungen, die es ausgeführt haben, nicht einstimmig sind; Grün braucht alle
+  Lösungen, und eine nicht übersetzte Lösung wird immer repariert. Machen alle drei
+  Lösungen denselben Fehler, hilft das nicht. Kein Mehrheitsentscheid kann das
+  erkennen.
