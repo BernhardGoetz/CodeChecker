@@ -8,12 +8,16 @@
 // - Eingebundene Ressourcen (Stylesheets, Skripte, Bilder, Icons) liegen alle
 //   auf der Website selbst: keine externen Ressourcen (Datenschutz).
 // - Jede Seite trägt die Content-Security-Policy aus build-site.mjs und
-//   enthält keine Inline-Styles, <style>-Blöcke oder Inline-Skripte.
+//   enthält keine Inline-Styles, <style>-Blöcke oder Inline-Skripte. Erlaubt
+//   sind nur JSON-LD-Datenblöcke (<script type="application/ld+json">, gültiges
+//   JSON); der Browser führt sie nicht aus.
+// - Kein Platzhalter "[[BITTE AUSFÜLLEN: ...]]" (z. B. im Impressum) steht
+//   noch auf der Website: Solange Angaben fehlen, schlägt die Prüfung fehl.
 // Externe Links (<a href="https://...">) werden nicht abgerufen.
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CSP } from "./build-site.mjs";
+import { CSP, findUnfinished, UNFINISHED_MARK } from "./build-site.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = path.join(ROOT, "site-dist");
@@ -55,6 +59,15 @@ const idCache = new Map();
 const errors = [];
 let checked = 0;
 
+// Unfertige Angaben (Platzhalter) in irgendeiner Textdatei der Website.
+for (const file of files.filter((f) => /\.(html|xml|txt|css|js|json)$/.test(f))) {
+  const lines = findUnfinished(await readFile(file, "utf8"));
+  if (lines.length) {
+    const rel = path.relative(OUT, file).split(path.sep).join("/");
+    errors.push(`${rel}: Platzhalter ${UNFINISHED_MARK} …]] in Zeile ${lines.join(", ")}: Angaben fehlen noch, so darf die Seite nicht veröffentlicht werden`);
+  }
+}
+
 for (const file of htmlFiles) {
   const html = await readFile(file, "utf8");
   const rel = path.relative(OUT, file).split(path.sep).join("/");
@@ -70,6 +83,18 @@ for (const file of htmlFiles) {
   if (/<style[\s>]/i.test(html)) errors.push(`${rel}: <style>-Block`);
   if (/<[a-z][^>]*\son[a-z]+\s*=/i.test(html)) errors.push(`${rel}: Event-Handler-Attribut (on...=)`);
   for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    if (/^\s*type="application\/ld\+json"\s*$/i.test(m[1])) {
+      // Datenblock: wird nicht ausgeführt (CSP script-src gilt nicht dafür).
+      try {
+        const data = JSON.parse(m[2]);
+        if (typeof data !== "object" || data === null || !String(data["@context"] ?? "").startsWith("https://schema.org")) {
+          errors.push(`${rel}: JSON-LD ohne @context https://schema.org`);
+        }
+      } catch {
+        errors.push(`${rel}: JSON-LD ist kein gültiges JSON`);
+      }
+      continue;
+    }
     if (!/\ssrc="/i.test(m[1]) || m[2].trim()) errors.push(`${rel}: Inline-Skript`);
   }
 
