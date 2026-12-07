@@ -10,12 +10,19 @@
 //   (README.md, CONTRIBUTING.md, docs/...). Relative Links zeigen danach auf
 //   die passende Unterseite oder auf die Datei bei GitHub. Ein Link auf eine
 //   Datei, die es nicht gibt, bricht den Build ab.
-// - Version und Download-Links kommen aus src-tauri/tauri.conf.json.
-// - Dazu sitemap.xml, robots.txt, OpenGraph-/Twitter-Tags, App-Icon.
+// - Version und Download-Links kommen aus src-tauri/tauri.conf.json, sofern
+//   das Release dieser Version auf GitHub veröffentlicht ist; sonst gilt die
+//   neueste veröffentlichte Version (siehe resolveRelease).
+// - Bestätigungs-Tags für Suchmaschinen aus site/verification.json.
+// - Dazu sitemap.xml (mit lastmod aus dem Git-Datum der Quelle, wenn die
+//   Historie vollständig ist), robots.txt, OpenGraph-/Twitter-Tags, App-Icon
+//   und strukturierte Daten (JSON-LD: WebSite, SoftwareApplication,
+//   BreadcrumbList).
 //
 // Keine externen Ressourcen: alles liegt unter site-dist/.
 import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Marked, Renderer } from "marked";
@@ -34,7 +41,10 @@ const OG_IMAGE = "img/og-image.png";
 // Inline-Styles, <style>-Blöcke, Inline-Skripte oder data:-Bilder, deshalb
 // weder 'unsafe-inline' noch data:. frame-ancestors wirkt in <meta> nicht
 // und fehlt deshalb. scripts/check-site-links.mjs prüft, dass jede Seite
-// diese Richtlinie trägt und nichts Inline enthält.
+// diese Richtlinie trägt und nichts Inline enthält. Einzige Ausnahme sind
+// JSON-LD-Datenblöcke (<script type="application/ld+json">): Der Browser
+// führt sie nicht aus, script-src gilt für sie nicht, deshalb braucht die
+// Richtlinie dafür keine Lockerung.
 export const CSP = [
   "default-src 'none'",
   "img-src 'self'",
@@ -52,6 +62,11 @@ const DOCS = [
     src: "README.md",
     slug: "doku/anleitung/",
     title: "Anleitung",
+    // <title> der Seite (sonst "<H1> – Code-Prüfer"). Die README beginnt mit
+    // "# Code-Prüfer"; auf der Website heißt die Überschrift deshalb anders
+    // (h1), auf GitHub bleibt die README unverändert.
+    pageTitle: "Anleitung: Installation und Bedienung – Code-Prüfer",
+    h1: "Anleitung zum Code-Prüfer",
     description: "Benutzerhandbuch des Code-Prüfers: Installation, erster Start, Bedienung, häufige Probleme und Datenschutz.",
     lang: "de",
   },
@@ -59,6 +74,7 @@ const DOCS = [
     src: "docs/WARNUNG_BEIM_INSTALLIEREN.md",
     slug: "doku/warnung-beim-installieren/",
     title: "Warnung beim Installieren",
+    pageTitle: "Windows-/macOS-Warnung beim Installieren – Code-Prüfer",
     description: "Warum Windows bzw. macOS beim Installieren warnt, wie du die Warnung sicher umgehst und die Echtheit der Datei prüfst.",
     lang: "de",
   },
@@ -66,20 +82,27 @@ const DOCS = [
     src: "docs/Privacy Policy.md",
     slug: "doku/datenschutz/",
     title: "Privacy policy",
+    pageTitle: "Privacy policy – Code-Prüfer",
     description: "Verbindliche Datenschutzerklärung des Programms (englisch): welche Verbindungen es gibt und welche Daten nie den Computer verlassen.",
+    // <meta name="description"> in der Sprache der Seite (description steht
+    // in der deutschen Übersicht unter /doku/).
+    metaDescription: "Privacy policy of the Code-Prüfer desktop app: which network connections it makes and which data never leaves your computer.",
     lang: "en",
   },
   {
     src: "docs/CODE_SIGNING_POLICY.md",
     slug: "doku/code-signing-policy/",
     title: "Code signing policy",
+    pageTitle: "Code signing policy – Code-Prüfer",
     description: "Was signiert wird, wer welche Rolle hat und wie ein Release entsteht (englisch).",
+    metaDescription: "Code signing policy of Code-Prüfer: what is signed, who holds which role and how a release is built and approved.",
     lang: "en",
   },
   {
     src: "CONTRIBUTING.md",
     slug: "doku/mitmachen/",
     title: "Mitmachen",
+    pageTitle: "Mitmachen und selbst bauen – Code-Prüfer",
     description: "Für Entwicklerinnen und Entwickler: Aufbau des Programms, selbst bauen, Tests, Release-Ablauf und Beitragsregeln.",
     lang: "de",
   },
@@ -101,6 +124,8 @@ const UI = {
       { label: "Anleitung", href: "doku/anleitung/" },
       { label: "Alle Dokumente", href: "doku/" },
       { label: "Wie du uns erreichst", href: "kontakt/" },
+      { label: "Datenschutz", href: "doku/datenschutz/", hreflang: "en" },
+      { label: "Impressum", href: "impressum/" },
       { label: "Quellcode auf GitHub", href: `${REPO}` },
       { label: "English", href: "en/", lang: "en" },
     ],
@@ -121,6 +146,7 @@ const UI = {
       { label: "Privacy policy", href: "doku/datenschutz/" },
       { label: "Code signing policy", href: "doku/code-signing-policy/" },
       { label: "How to reach us (German)", href: "kontakt/", hreflang: "de" },
+      { label: "Legal notice (Impressum)", href: "impressum/", hreflang: "de" },
       { label: "Source code on GitHub", href: `${REPO}` },
     ],
     footerLine: (v) => `Code-Prüfer ${v} · <a href="${REPO}/blob/main/LICENSE">MIT License</a> · private, non-commercial open-source project`,
@@ -128,6 +154,18 @@ const UI = {
     ogAlt: "Code-Prüfer: check programming exercises locally",
   },
 };
+
+// Platzhalter für Angaben, die noch fehlen (z. B. im Impressum). Solange einer
+// irgendwo auf der Website steht, schlägt scripts/check-site-links.mjs fehl,
+// damit nichts Unfertiges veröffentlicht wird.
+export const UNFINISHED_MARK = "[[BITTE AUSFÜLLEN";
+
+/** Zeilennummern (ab 1), in denen ein Platzhalter UNFINISHED_MARK steht. */
+export function findUnfinished(text) {
+  return String(text)
+    .split("\n")
+    .flatMap((line, i) => (line.includes(UNFINISHED_MARK) ? [i + 1] : []));
+}
 
 const escapeHtml = (s) =>
   String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -168,14 +206,90 @@ async function readVersion() {
 }
 
 /** Asset-Namen wie in scripts/release-notes.sh bzw. release.yml. */
-function downloads(version) {
-  const tag = `v${version}`;
-  const files = {
+export function assetNames(version) {
+  return {
     windows: `Code-Pruefer_${version}_x64-setup.exe`,
     macArm: `Code-Pruefer_${version}_aarch64.dmg`,
     macIntel: `Code-Pruefer_${version}_x64.dmg`,
     sums: "SHA256SUMS.txt",
   };
+}
+
+// Erkennt die Installer unter den Assets eines Releases, falls sich die
+// Namen einmal ändern (dann gelten die Namen aus dem Release).
+const ASSET_PATTERNS = {
+  windows: /_x64-setup\.exe$/,
+  macArm: /_aarch64\.dmg$/,
+  macIntel: /_x64\.dmg$/,
+  sums: /^SHA256SUMS\.txt$/,
+};
+
+const API = "https://api.github.com/repos/BernhardGoetz/CodeChecker/releases";
+
+/**
+ * Welche Version die Download-Links zeigen. Die Version aus tauri.conf.json
+ * kann auf main schon erhöht sein, bevor ihr Release veröffentlicht ist; die
+ * Links würden dann ins Leere zeigen. Deshalb:
+ * - Release v<Version> veröffentlicht: diese Version, Dateinamen aus den
+ *   Assets des Releases.
+ * - Release fehlt (404, auch Entwurf): neueste veröffentlichte Version
+ *   (releases/latest), mit Warnung.
+ * - GitHub nicht erreichbar (offline, 403 Rate-Limit, 5xx ...): die
+ *   konfigurierte Version, mit deutlicher Warnung; der Build scheitert nicht.
+ * `fetchImpl` und `token` sind für Tests bzw. den Workflow (GITHUB_TOKEN).
+ */
+export async function resolveRelease(configured, { fetchImpl = globalThis.fetch, token = process.env.GITHUB_TOKEN, warn = console.warn } = {}) {
+  const headers = { Accept: "application/vnd.github+json", "User-Agent": "code-pruefer-site-build" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const get = async (url) => {
+    let res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(15000) });
+    if (res.status === 401 && headers.Authorization) {
+      // Ungültiger Token: ohne Anmeldung erneut (öffentliche Daten).
+      delete headers.Authorization;
+      res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(15000) });
+    }
+    return { status: res.status, body: res.status === 200 ? await res.json() : null };
+  };
+  const fromRelease = (rel, version) => {
+    const expected = assetNames(version);
+    const names = (rel.assets ?? []).map((a) => a.name);
+    const files = {};
+    for (const [k, name] of Object.entries(expected)) {
+      const found = names.includes(name) ? name : names.find((n) => ASSET_PATTERNS[k].test(n));
+      if (!found) warn(`Warnung: Release v${version} hat keine Datei ${name}; der Link darauf wird ins Leere zeigen.`);
+      files[k] = found ?? name;
+    }
+    return files;
+  };
+  const offline = (why) => {
+    warn(
+      `WARNUNG: GitHub-Releases nicht abrufbar (${why}). Die Download-Links nutzen ungeprüft die konfigurierte Version ${configured}; ` +
+        "ist deren Release noch nicht veröffentlicht, zeigen sie ins Leere.",
+    );
+    return { version: configured, configured, files: assetNames(configured), source: "configured" };
+  };
+  try {
+    const tagged = await get(`${API}/tags/v${configured}`);
+    if (tagged.status === 200 && !tagged.body.draft && !tagged.body.prerelease) {
+      return { version: configured, configured, files: fromRelease(tagged.body, configured), source: "release" };
+    }
+    if (tagged.status !== 200 && tagged.status !== 404) return offline(`HTTP ${tagged.status}`);
+    const latest = await get(`${API}/latest`);
+    if (latest.status !== 200) return offline(`releases/latest: HTTP ${latest.status}`);
+    const version = String(latest.body.tag_name ?? "").replace(/^v/, "");
+    if (!/^\d+\.\d+\.\d+$/.test(version)) return offline(`unerwarteter Tag ${excerpt(latest.body.tag_name)}`);
+    warn(
+      `Warnung: Release v${configured} ist noch nicht veröffentlicht. Die Website zeigt bis dahin Version ${version} ` +
+        "(Download-Links, Versionsangabe, JSON-LD).",
+    );
+    return { version, configured, files: fromRelease(latest.body, version), source: "latest" };
+  } catch (err) {
+    return offline(err instanceof Error ? err.message : String(err));
+  }
+}
+
+export function downloads(version, files = assetNames(version)) {
+  const tag = `v${version}`;
   const vars = {
     version,
     repo: REPO,
@@ -311,6 +425,9 @@ function checkTokens(tokens, marked, doc) {
   });
 }
 
+// Abschnitte (## ...), die auf der Website entfallen.
+const SKIPPED_SECTIONS = new Set(["Inhalt", "About (English summary)"]);
+
 export function renderMarkdown(source, doc) {
   const md = source;
   const marked = new Marked({ gfm: true });
@@ -346,11 +463,12 @@ export function renderMarkdown(source, doc) {
   checkTokens(tokens, marked, doc);
 
   // Handgeschriebene Inhaltsverzeichnisse ("## Inhalt") entfallen; die Seite
-  // bekommt ein erzeugtes Inhaltsverzeichnis.
+  // bekommt ein erzeugtes Inhaltsverzeichnis. Die englische Zusammenfassung
+  // der README ist für GitHub gedacht; die Website hat dafür /en/.
   const out = [];
   let skipping = false;
   for (const t of tokens) {
-    if (t.type === "heading" && t.depth <= 2) skipping = t.depth === 2 && t.text.trim() === "Inhalt";
+    if (t.type === "heading" && t.depth <= 2) skipping = t.depth === 2 && SKIPPED_SECTIONS.has(t.text.trim());
     if (!skipping) out.push(t);
   }
   // Doppelte Trennlinien (vor und nach dem entfernten Abschnitt) zusammenfassen.
@@ -366,6 +484,12 @@ export function renderMarkdown(source, doc) {
   // Ohne Überschrift erster Ebene wird die erste Überschrift zur h1.
   const headings = tokens.filter((t) => t.type === "heading");
   if (!headings.some((h) => h.depth === 1) && headings.length > 0) headings[0].depth = 1;
+  // Eigene Überschrift für die Website (doc.h1), z. B. für die README.
+  const h1Token = headings.find((h) => h.depth === 1);
+  if (doc.h1 && h1Token) {
+    h1Token.text = doc.h1;
+    h1Token.tokens = marked.Lexer.lexInline(doc.h1);
+  }
 
   const slug = makeSlugger();
   const toc = [];
@@ -404,14 +528,100 @@ function navLinks(items, root, current) {
     .join("\n          ");
 }
 
-function layout({ urlPath, title, description, lang = "de", nav, body, version, alternates = false, absoluteRoot = false, script = false }) {
+/**
+ * JSON-LD-Datenblock. "<" wird als \u003c geschrieben, damit kein Text im
+ * Block das <script>-Element beenden kann.
+ */
+export function jsonLdScript(data) {
+  return `<script type="application/ld+json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`;
+}
+
+// Bestätigung der Website bei Suchmaschinen (Search Console, Bing Webmaster
+// Tools): Wert aus site/verification.json oder der Umgebungsvariablen, als
+// <meta> nur auf der deutschen Startseite. Leer = kein Tag.
+const VERIFICATION = [
+  { key: "google", env: "GOOGLE_SITE_VERIFICATION", meta: "google-site-verification" },
+  { key: "bing", env: "BING_SITE_VERIFICATION", meta: "msvalidate.01" },
+];
+
+/** <meta>-Tags zur Bestätigung; `config` wie site/verification.json. */
+export function verificationMeta(config = {}, env = process.env) {
+  return VERIFICATION.flatMap(({ key, env: name, meta }) => {
+    const value = String(env[name] ?? config[key] ?? "").trim();
+    if (!value) return [];
+    if (!/^[A-Za-z0-9_-]{1,200}$/.test(value)) throw new Error(`Bestätigungswert für ${key} ungültig (nur Buchstaben, Ziffern, - und _): ${excerpt(value)}`);
+    return [`<meta name="${meta}" content="${value}">`];
+  });
+}
+
+/** WebSite + SoftwareApplication für die Startseiten (DE und EN). */
+function softwareJsonLd({ lang, description, version, vars }) {
+  return {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "@id": `${SITE_URL}#website`,
+        name: "Code-Prüfer",
+        url: SITE_URL,
+        inLanguage: ["de", "en"],
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": `${SITE_URL}#software`,
+        name: "Code-Prüfer",
+        description,
+        url: lang === "en" ? `${SITE_URL}en/` : SITE_URL,
+        image: new URL(OG_IMAGE, SITE_URL).href,
+        screenshot: new URL("img/ergebnis-hell.webp", SITE_URL).href,
+        operatingSystem: "Windows 10, Windows 11, macOS",
+        applicationCategory: "EducationalApplication",
+        softwareVersion: version,
+        downloadUrl: vars.release,
+        license: `${REPO}/blob/main/LICENSE`,
+        // Sprache der Programmoberfläche.
+        inLanguage: "de",
+        isAccessibleForFree: true,
+        offers: { "@type": "Offer", price: "0", priceCurrency: "EUR" },
+      },
+    ],
+  };
+}
+
+/** BreadcrumbList: [[Name, Pfad], ...] (Pfade relativ zu SITE_URL). */
+function breadcrumbJsonLd(items) {
+  return {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: items.map(([name, urlPath], i) => ({
+      "@type": "ListItem",
+      position: i + 1,
+      name,
+      item: new URL(urlPath, SITE_URL).href,
+    })),
+  };
+}
+
+/**
+ * Seitenrahmen. `lang` ist die Sprache des Inhalts (<html lang>, og:locale),
+ * `ui` die Sprache von Navigation und Fußzeile (Standard: wie `lang`). Weicht
+ * sie ab (englische Doku-Seiten mit deutscher Navigation), tragen Kopf und
+ * Fußzeile ein eigenes lang-Attribut. `noindex`: kein Canonical, nicht in
+ * Suchmaschinen (404-Seite).
+ */
+function layout({ urlPath, title, description, lang = "de", ui: uiLang = lang, nav, body, version, alternates = false, absoluteRoot = false, script = false, noindex = false, jsonLd = [], extraMeta = [] }) {
   const root = absoluteRoot ? SITE_PATH : rootFor(urlPath);
-  const ui = UI[lang] ?? UI.de;
+  const ui = UI[uiLang] ?? UI.de;
+  const locale = (UI[lang] ?? UI.de).locale;
+  const uiAttr = uiLang !== lang ? ` lang="${uiLang}"` : "";
   const canonical = new URL(urlPath, SITE_URL).href;
   const ogImage = new URL(OG_IMAGE, SITE_URL).href;
   const alt = alternates
-    ? `\n  <link rel="alternate" hreflang="de" href="${SITE_URL}">\n  <link rel="alternate" hreflang="en" href="${SITE_URL}en/">`
+    ? `\n  <link rel="alternate" hreflang="de" href="${SITE_URL}">\n  <link rel="alternate" hreflang="en" href="${SITE_URL}en/">\n  <link rel="alternate" hreflang="x-default" href="${SITE_URL}">`
     : "";
+  const indexing = noindex ? `\n  <meta name="robots" content="noindex">` : `\n  <link rel="canonical" href="${canonical}">${alt}`;
+  const ld = jsonLd.map((d) => `\n  ${jsonLdScript(d)}`).join("");
+  const extra = extraMeta.map((m) => `\n  ${m}`).join("");
   return `<!doctype html>
 <html lang="${lang}">
 <head>
@@ -419,8 +629,7 @@ function layout({ urlPath, title, description, lang = "de", nav, body, version, 
   <meta http-equiv="Content-Security-Policy" content="${CSP}">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(title)}</title>
-  <meta name="description" content="${escapeHtml(description)}">
-  <link rel="canonical" href="${canonical}">${alt}
+  <meta name="description" content="${escapeHtml(description)}">${indexing}${extra}
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
@@ -430,11 +639,10 @@ function layout({ urlPath, title, description, lang = "de", nav, body, version, 
   <link rel="stylesheet" href="${root}assets/site.css">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Code-Prüfer">
-  <meta property="og:locale" content="${ui.locale}">
+  <meta property="og:locale" content="${locale}">
   <meta property="og:title" content="${escapeHtml(title)}">
   <meta property="og:description" content="${escapeHtml(description)}">
-  <meta property="og:url" content="${canonical}">
-  <meta property="og:image" content="${ogImage}">
+${noindex ? "" : `  <meta property="og:url" content="${canonical}">\n`}  <meta property="og:image" content="${ogImage}">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -443,11 +651,11 @@ function layout({ urlPath, title, description, lang = "de", nav, body, version, 
   <meta name="twitter:title" content="${escapeHtml(title)}">
   <meta name="twitter:description" content="${escapeHtml(description)}">
   <meta name="twitter:image" content="${ogImage}">
-  <meta name="twitter:image:alt" content="${escapeHtml(ui.ogAlt)}">${script ? `\n  <script src="${root}assets/site.js" defer></script>` : ""}
+  <meta name="twitter:image:alt" content="${escapeHtml(ui.ogAlt)}">${script ? `\n  <script src="${root}assets/site.js" defer></script>` : ""}${ld}
 </head>
 <body>
-  <a class="skip-link" href="#inhalt">${ui.skip}</a>
-  <header class="site-header">
+  <a class="skip-link" href="#inhalt"${uiAttr}>${ui.skip}</a>
+  <header class="site-header"${uiAttr}>
     <div class="container">
       <a class="brand" href="${lang === "en" ? `${root}en/` : root}">
         <img src="${root}img/icon.png" alt="" width="32" height="32">
@@ -463,7 +671,7 @@ function layout({ urlPath, title, description, lang = "de", nav, body, version, 
   <main id="inhalt" tabindex="-1">
 ${body}
   </main>
-  <footer class="site-footer">
+  <footer class="site-footer"${uiAttr}>
     <div class="container">
       <ul>
         ${navLinks(ui.footer, root, null)}
@@ -476,12 +684,19 @@ ${body}
 `;
 }
 
-function docBody(doc, rendered, version) {
+function docBody(doc, rendered, sourceVersion, releasedVersion) {
+  // Die Doku entsteht aus dem Quellcode; ist dessen Version noch nicht
+  // veröffentlicht, steht das dabei.
+  const stand =
+    sourceVersion === releasedVersion
+      ? `Version ${escapeHtml(sourceVersion)}`
+      : `Quellcode für Version ${escapeHtml(sourceVersion)}, noch nicht veröffentlicht; aktuell zum Download: ${escapeHtml(releasedVersion)}`;
   const root = rootFor(doc.slug);
   const langAttr = doc.lang !== "de" ? ` lang="${doc.lang}"` : "";
+  const deAttr = doc.lang !== "de" ? ' lang="de"' : "";
   const toc =
     rendered.toc.length >= 3
-      ? `<nav class="doc-toc" aria-label="Inhalt dieser Seite">
+      ? `<nav class="doc-toc" aria-label="Inhalt dieser Seite"${deAttr}>
         <details data-toc>
           <summary>Inhalt dieser Seite</summary>
           <ol>
@@ -504,7 +719,7 @@ ${rendered.toc.map((t) => `            <li><a href="#${escapeHtml(t.id)}">${esca
 ${rendered.html}
         <p class="doc-meta" lang="de">Diese Seite wird automatisch aus
           <a href="${REPO}/blob/main/${doc.src.split("/").map(encodeURIComponent).join("/")}"><code>${escapeHtml(doc.src)}</code></a>
-          im Repository erzeugt (Stand: Version ${escapeHtml(version)}).</p>
+          im Repository erzeugt (Stand: ${stand}).</p>
       </article>
       </div>
     </div>`;
@@ -554,6 +769,30 @@ function parsePage(raw, file) {
   return { meta: JSON.parse(m[1]), content: raw.slice(m[0].length) };
 }
 
+/**
+ * Liefert eine Funktion, die zu Quelldateien das Datum (JJJJ-MM-TT) des
+ * letzten Commits ermittelt. Ohne Git oder bei flacher Historie (Checkout mit
+ * fetch-depth 1: jede Datei hätte das Datum des letzten Commits) gibt es kein
+ * Datum; dann fehlt lastmod, statt falsch zu sein.
+ */
+function gitDates() {
+  const git = (args) => execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  try {
+    if (git(["rev-parse", "--is-shallow-repository"]) !== "false") return () => null;
+  } catch {
+    return () => null;
+  }
+  return (files) => {
+    if (files.length === 0) return null;
+    try {
+      const d = git(["log", "-1", "--format=%cs", "--", ...files]);
+      return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : null;
+    } catch {
+      return null;
+    }
+  };
+}
+
 async function write(rel, content) {
   const file = path.join(OUT, rel);
   await mkdir(path.dirname(file), { recursive: true });
@@ -561,8 +800,11 @@ async function write(rel, content) {
 }
 
 export async function build() {
-  const version = await readVersion();
-  const vars = downloads(version);
+  const configured = await readVersion();
+  const release = await resolveRelease(configured);
+  // Ab hier: die veröffentlichte Version (Links, Anzeige, JSON-LD).
+  const version = release.version;
+  const vars = downloads(version, release.files);
   await rm(OUT, { recursive: true, force: true });
   await mkdir(OUT, { recursive: true });
 
@@ -575,6 +817,9 @@ export async function build() {
   await writeFile(path.join(OUT, ".nojekyll"), "");
 
   const pages = [];
+  const verification = verificationMeta(JSON.parse(await readFile(path.join(SRC, "verification.json"), "utf8")));
+  // Quelldateien je Seite (für lastmod in der Sitemap).
+  const sources = new Map();
 
   for (const rel of await listHtml(SRC)) {
     const { meta, content } = parsePage(await readFile(path.join(SRC, rel), "utf8"), `site/${rel}`);
@@ -583,22 +828,30 @@ export async function build() {
     const root = absoluteRoot ? SITE_PATH : rootFor(urlPath);
     const body = fillPlaceholders(content, { ...vars, root }, `site/${rel}`);
     const title = meta.fullTitle ? meta.title : `${meta.title} – Code-Prüfer`;
+    const lang = meta.lang ?? "de";
+    const home = rel === "index.html" || rel === "en/index.html";
     await write(
       rel,
       layout({
         urlPath,
         title,
         description: meta.description,
-        lang: meta.lang ?? "de",
+        lang,
         nav: meta.nav,
         body,
         version,
-        alternates: rel === "index.html" || rel === "en/index.html",
+        alternates: home,
         absoluteRoot,
+        noindex: absoluteRoot,
         script: body.includes("data-download"),
+        jsonLd: home ? [softwareJsonLd({ lang, description: meta.description, version, vars })] : [],
+        extraMeta: rel === "index.html" ? verification : [],
       }),
     );
-    if (!absoluteRoot) pages.push(urlPath);
+    if (!absoluteRoot) {
+      pages.push(urlPath);
+      sources.set(urlPath, home ? [`site/${rel}`, "src-tauri/tauri.conf.json"] : [`site/${rel}`]);
+    }
   }
 
   await write(
@@ -610,9 +863,11 @@ export async function build() {
       nav: "doku",
       body: docsIndexBody(),
       version,
+      jsonLd: [breadcrumbJsonLd([["Start", ""], ["Doku", "doku/"]])],
     }),
   );
   pages.push("doku/");
+  sources.set("doku/", ["scripts/build-site.mjs"]);
 
   for (const doc of DOCS) {
     const source = await readFile(path.join(ROOT, doc.src), "utf8");
@@ -621,23 +876,33 @@ export async function build() {
       `${doc.slug}index.html`,
       layout({
         urlPath: doc.slug,
-        title: `${rendered.h1} – Code-Prüfer`,
-        description: doc.description,
+        title: doc.pageTitle ?? `${rendered.h1} – Code-Prüfer`,
+        description: doc.metaDescription ?? doc.description,
+        lang: doc.lang,
+        ui: "de",
         nav: "doku",
-        body: docBody(doc, rendered, version),
+        body: docBody(doc, rendered, configured, version),
         version,
         script: true,
+        jsonLd: [breadcrumbJsonLd([["Start", ""], ["Doku", "doku/"], [doc.title, doc.slug]])],
       }),
     );
     pages.push(doc.slug);
+    sources.set(doc.slug, [doc.src]);
   }
 
   const urls = [...new Set(pages)].sort((a, b) => a.length - b.length || a.localeCompare(b));
+  const dated = gitDates();
   await write(
     "sitemap.xml",
     `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-${urls.map((u) => `  <url><loc>${escapeHtml(new URL(u, SITE_URL).href)}</loc></url>`).join("\n")}
+${urls
+  .map((u) => {
+    const lastmod = dated(sources.get(u) ?? []);
+    return `  <url><loc>${escapeHtml(new URL(u, SITE_URL).href)}</loc>${lastmod ? `<lastmod>${lastmod}</lastmod>` : ""}</url>`;
+  })
+  .join("\n")}
 </urlset>
 `,
   );
@@ -646,7 +911,15 @@ ${urls.map((u) => `  <url><loc>${escapeHtml(new URL(u, SITE_URL).href)}</loc></u
   for (const f of ["img/og-image.png"]) {
     if (!(await stat(path.join(OUT, f)).catch(() => null))) throw new Error(`${f} fehlt (scripts/site-screenshots.mjs)`);
   }
-  console.log(`Website gebaut: ${path.relative(ROOT, OUT)}/ (${urls.length} Seiten, Version ${version})`);
+  const note = version === configured ? "" : `; konfiguriert ${configured}, noch nicht veröffentlicht`;
+  const checked = release.source === "configured" ? " (ungeprüft, GitHub nicht erreichbar)" : "";
+  console.log(`Website gebaut: ${path.relative(ROOT, OUT)}/ (${urls.length} Seiten, Version ${version}${checked}${note})`);
+  for (const rel of await listHtml(SRC)) {
+    const lines = findUnfinished(await readFile(path.join(SRC, rel), "utf8"));
+    if (lines.length) {
+      console.warn(`Achtung: site/${rel} enthält noch ${UNFINISHED_MARK} …]] (Zeile ${lines.join(", ")}); npm run check:site schlägt fehl, bis die Angaben eingetragen sind.`);
+    }
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
