@@ -136,6 +136,7 @@ const UI = {
     nav: [
       { key: "en", label: "Home", href: "en/" },
       { key: "download", label: "Download", href: "en/#download" },
+      { key: "faq", label: "FAQ", href: "en/#faq" },
       { key: "doku", label: "Manual (German)", href: "doku/anleitung/", hreflang: "de" },
       { key: "start", label: "Deutsch", href: "", lang: "de" },
     ],
@@ -143,6 +144,7 @@ const UI = {
       { label: "Privacy policy", href: "doku/datenschutz/" },
       { label: "Code signing policy", href: "doku/code-signing-policy/" },
       { label: "How to reach us (German)", href: "kontakt/", hreflang: "de" },
+      { label: "Legal notice (Impressum)", href: "impressum/", hreflang: "de" },
       { label: "Source code on GitHub", href: `${REPO}` },
     ],
     footerLine: (v) => `Code-Prüfer ${v} · <a href="${REPO}/blob/main/LICENSE">MIT License</a> · private, non-commercial open-source project`,
