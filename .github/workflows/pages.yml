@@ -48,6 +48,10 @@ jobs:
       # Gebraucht wird nur marked; Install-Skripte der übrigen Pakete laufen nicht.
       - run: npm ci --ignore-scripts
       - name: Website bauen
+        # Token nur zum Lesen der Releases (Download-Links auf die zuletzt
+        # veröffentlichte Version, falls v<Version> noch fehlt).
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: npm run build:site
       - name: Links prüfen
         run: npm run check:site
