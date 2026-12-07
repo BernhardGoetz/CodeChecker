@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Nimmt die Screenshots der Website neu auf (site/img/*.webp) und erzeugt das
-// Vorschaubild für soziale Netzwerke (site/img/og-image.png).
+// Vorschaubild für soziale Netzwerke (site/img/og-image.png). Vom Bild im
+// Kopf der Startseite (ergebnis-*) entstehen zusätzlich verkleinerte
+// Fassungen für srcset (ergebnis-hell-1280.webp, ergebnis-hell-640.webp ...).
 //
 //   node scripts/site-screenshots.mjs
 //
@@ -21,6 +23,8 @@ const { chromium } = require("playwright");
 
 const VIEWPORT = { width: 1280, height: 800 };
 const WEBP_QUALITY = 0.8;
+// Verkleinerte Fassungen (Breite in Pixeln) je Motiv, für srcset/sizes.
+const SMALLER = { ergebnis: [1280, 640] };
 
 async function startDevServer() {
   process.env.VITE_MOCK = "1";
@@ -36,12 +40,23 @@ async function startDevServer() {
   return { server, url };
 }
 
-/** PNG -> WebP mit dem Encoder von Chromium (keine weiteren Werkzeuge). */
-async function toWebp(page, png) {
+/**
+ * PNG -> WebP mit dem Encoder von Chromium (keine weiteren Werkzeuge).
+ * Mit `width` wird dabei verkleinert (Seitenverhältnis bleibt).
+ */
+async function toWebp(page, png, width = null) {
   const b64 = await page.evaluate(
-    async ({ data, quality }) => {
+    async ({ data, quality, width }) => {
       const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
-      const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+      const blob0 = new Blob([bytes], { type: "image/png" });
+      const full = await createImageBitmap(blob0);
+      const bitmap = width
+        ? await createImageBitmap(blob0, {
+            resizeWidth: width,
+            resizeHeight: Math.round((full.height * width) / full.width),
+            resizeQuality: "high",
+          })
+        : full;
       const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
       canvas.getContext("2d").drawImage(bitmap, 0, 0);
       const blob = await canvas.convertToBlob({ type: "image/webp", quality });
@@ -50,7 +65,7 @@ async function toWebp(page, png) {
       for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode(...buf.subarray(i, i + 0x8000));
       return btoa(s);
     },
-    { data: png.toString("base64"), quality: WEBP_QUALITY },
+    { data: png.toString("base64"), quality: WEBP_QUALITY, width },
   );
   return Buffer.from(b64, "base64");
 }
@@ -92,6 +107,9 @@ async function capture(browser, appUrl, scheme) {
   await page.getByRole("tab", { name: /Testfälle/ }).click();
   await page.getByRole("button", { name: "Testfälle mit KI erzeugen" }).click();
   await page.getByText(/Konfidenz: Grün/).waitFor();
+  // Nach dem Erzeugen folgt der Schalter dem Vorschlag der KI (im
+  // Mock-Backend: aus); für das Motiv mit Variationstest wieder einschalten.
+  await page.getByLabel(/Variationstest/).check();
   await settle(page);
   shots.testfaelle = await page.screenshot();
 
@@ -109,6 +127,12 @@ async function capture(browser, appUrl, scheme) {
     await writeFile(file, webp);
     out[name] = png;
     console.log(`${path.relative(ROOT, file)}: ${(webp.length / 1024).toFixed(0)} KB`);
+    for (const w of SMALLER[name] ?? []) {
+      const small = await toWebp(page, png, w);
+      const smallFile = path.join(IMG, `${name}-${suffix}-${w}.webp`);
+      await writeFile(smallFile, small);
+      console.log(`${path.relative(ROOT, smallFile)}: ${(small.length / 1024).toFixed(0)} KB`);
+    }
   }
   await ctx.close();
   return out;
