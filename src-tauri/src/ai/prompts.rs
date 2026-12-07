@@ -754,6 +754,41 @@ pub fn repair_messages_in(
     conversation
 }
 
+/// Longest error excerpt in [`runtime_repair_messages_in`] (characters, the
+/// end of the message: Python and Java name the error in the last lines).
+pub const RUNTIME_ERROR_CHARS: usize = 1500;
+
+/// Follow-up after a program compiled but stopped with an error that does
+/// not depend on the input (`NameError`, missing import, class not found –
+/// see `pipeline::startup_error`) on every example: the previous answer
+/// plus the end of the error message (German meaning: „Das Programm
+/// bricht mit diesem Fehler ab, bei jeder Eingabe; behebe den Fehler“).
+pub fn runtime_repair_messages_in(
+    mut conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    error_output: &str,
+    language: &str,
+    format: SolutionFormat,
+) -> Vec<ChatMessage> {
+    let chars: Vec<char> = error_output.trim().chars().collect();
+    let error: String = chars[chars.len().saturating_sub(RUNTIME_ERROR_CHARS)..]
+        .iter()
+        .collect();
+    let error = if error.trim().is_empty() {
+        "(no error message)".to_string()
+    } else {
+        error
+    };
+    conversation.push(ChatMessage::assistant(previous_answer));
+    conversation.push(ChatMessage::user(format!(
+        "The program compiles, but it stops with this error before it does its work, \
+         whatever the input:\n```\n{}\n```\nFix the error. {}",
+        error.trim_end(),
+        answer_sentence(format, language, "complete corrected program")
+    )));
+    conversation
+}
+
 /// Repair hint for a solution answer cut off at the token limit (German
 /// meaning: „Die Antwort war zu lang; schreibe das Programm kürzer“).
 pub const TRUNCATED_REPAIR: &str = "The answer was too long and was cut off before the program \
@@ -1653,6 +1688,10 @@ mod tests {
                     no_input_repair_messages_in(m.clone(), "```\nx\n```", lang, files),
                 ));
                 steps.push((
+                    "files runtime error",
+                    runtime_repair_messages_in(m.clone(), "```\nx\n```", "err", lang, files),
+                ));
+                steps.push((
                     "files input ignored",
                     input_ignored_repair_messages_in(m.clone(), "```\nx\n```", lang, &[], files),
                 ));
@@ -2304,5 +2343,37 @@ public class Main {",
             .content
             .starts_with(&format!("{}{API_SOLUTION_RULES}", shared_prefix("t"))));
         assert!(m[1].content.contains("Put every class into its own file"));
+    }
+
+    /// Repair after an error that every input hits (1.2.0, py-package:
+    /// `NameError: name 'Punkt' is not defined`): the end of the message is
+    /// shown, the answer format matches the solution.
+    #[test]
+    fn runtime_repair_shows_the_end_of_the_error() {
+        let m = vec![ChatMessage::system("s"), ChatMessage::user("u")];
+        let long = format!(
+            "{}\nNameError: name 'Punkt' is not defined\n",
+            "Traceback line\n".repeat(200)
+        );
+        let r = runtime_repair_messages_in(
+            m.clone(),
+            "```python\nx\n```",
+            &long,
+            "python",
+            SolutionFormat::Files,
+        );
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[2].content, "```python\nx\n```");
+        let c = &r[3].content;
+        assert!(c.starts_with("The program compiles, but it stops with this error"));
+        assert!(
+            c.contains("NameError: name 'Punkt' is not defined\n```"),
+            "{c}"
+        );
+        assert!(c.chars().count() < RUNTIME_ERROR_CHARS + 400, "{}", c.len());
+        assert!(c.ends_with("each starting with its `# File:` line."));
+        let r = runtime_repair_messages_in(m, "a", "  ", "java", SolutionFormat::Single);
+        assert!(r[3].content.contains("(no error message)"));
+        assert!(r[3].content.ends_with("in exactly one ```java code block."));
     }
 }

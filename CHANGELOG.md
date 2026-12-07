@@ -76,7 +76,20 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   weiterhin nur durch Ausführen der drei KI-Musterlösungen mit Mehrheitsentscheid je
   Testprogramm; ein Testprogramm, das sich gegen die Mehrheit der Lösungen nicht
   übersetzen lässt, wird verworfen. Konfidenz Grün nur bei mindestens drei
-  Testprogrammen, alle einstimmig und mindestens zwei übersetzten Lösungen.
+  Testprogrammen, alle einstimmig, und nur, wenn sich alle drei Lösungen übersetzen ließen
+  und bei keinem Testprogramm ohne klare Mehrheit auseinanderliefen. Eine Lösung, die
+  sich nicht übersetzen lässt, bekommt bei Klassen-Aufgaben immer eine Reparaturrunde,
+  auch wenn die beiden anderen übersetzt wurden: Ohne sie könnten zwei Lösungen mit
+  demselben Fehler die erwarteten Ausgaben allein bestimmen (im KI-Benchmark verglich
+  gerade die Lösung mit fehlendem `import` die Studenten richtig nach Matrikelnummer).
+- Reparaturrunde auch bei Laufzeitfehlern, die jede Eingabe trifft: Bricht eine
+  KI-Musterlösung bei allen Beispielen des Aufgabenblatts mit einem Fehler ab, der nicht
+  von der Eingabe abhängt (Python `NameError`, `ImportError`, `ModuleNotFoundError`;
+  Java z. B. `NoClassDefFoundError` oder „Could not find or load main class“), bekommt die
+  KI die Fehlermeldung (gekürzt auf das Ende) und repariert die Lösung einmal – etwa
+  einen vergessenen `import` im Hauptprogramm. Wie bei Übersetzungsfehlern höchstens eine
+  Runde, nur ohne klare Mehrheit bestandener Lösungen und mit höchstens 3 gleichzeitigen
+  KI-Anfragen; die reparierte Lösung muss die Beispiele danach bestehen.
 - Testprogramme lassen sich auch von Hand anlegen: Im Testfall-Editor kann ein Testfall
   statt „Eingabe (stdin)“ ein „Testprogramm“ haben (Java: Klasse mit `main`, z. B.
   `CodePrueferTest`, oder nur Anweisungen; Python: Skript). Der Code der Abgabe – auch

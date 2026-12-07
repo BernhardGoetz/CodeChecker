@@ -8,8 +8,18 @@
 //! not compile against the majority of the solutions is discarded.
 //!
 //! Confidence (#59): green only with at least [`GREEN_MIN_TESTS`] test
-//! program tests, all unanimous, and at least two compiled solutions;
-//! yellow with at least one test; red without tests.
+//! program tests, all unanimous, every requested solution compiled (and at
+//! least two), and no test program dropped for lack of a majority; yellow
+//! with at least one test; red without tests.
+//!
+//! Since 1.2.0-e5 a solution that does not compile is repaired even if
+//! the others compiled ([`repairs_needed`]), and green needs every
+//! solution: in the KI-Benchmark (`java-klassen-mehrdatei`, seed 2 in
+//! 1.2.0-e3 and -e4) the only solution that compared students by their
+//! number lacked an import, and the two others agreed on the same mistake
+//! (`HashSet.contains` without `equals`) – green with wrong expected
+//! outputs. A test program on which two voters split (dropped) also shows
+//! that the solutions behave differently.
 
 use super::api_task::ApiKind;
 use super::pipeline::{
@@ -21,6 +31,15 @@ use crate::runner::{ProgramOutcome, StepOutput};
 
 /// Test program tests needed for green.
 pub const GREEN_MIN_TESTS: usize = 3;
+
+/// Repair round for a class or method task: whenever a solution did not
+/// compile. Unlike a program task (`pipeline::repairs_needed`) there are no
+/// sheet examples that weed out wrong solutions, so every solution's vote
+/// counts; a missing voter lets two solutions with the same mistake decide.
+/// Pure.
+pub fn repairs_needed(solutions: usize, compiled: usize) -> bool {
+    compiled < solutions
+}
 
 /// Name of the `k`-th test program test (1-based).
 pub fn test_name(k: usize) -> String {
@@ -173,7 +192,12 @@ pub fn decide_api_confidence(e: &ApiEvidence, note: &str) -> Confidence {
             e.programs
         ));
         ConfidenceLevel::Red
-    } else if tests >= GREEN_MIN_TESTS && v.disagreeing == 0 && e.compiled >= 2 {
+    } else if tests >= GREEN_MIN_TESTS
+        && v.disagreeing == 0
+        && v.dropped == 0
+        && e.compiled >= 2
+        && e.compiled >= e.solutions
+    {
         reasons.push(format!(
             "{tests} Testprogramme; alle {} übersetzten Lösungen lieferten jeweils dieselbe \
              Ausgabe.",
@@ -204,9 +228,15 @@ pub fn decide_api_confidence(e: &ApiEvidence, note: &str) -> Confidence {
     };
     if e.compiled > 0 && e.compiled < e.solutions {
         reasons.push(format!(
-            "{} von {} Lösungen ließen sich nicht übersetzen.",
+            "{} von {} Lösungen ließen sich nicht übersetzen{}.",
             e.solutions - e.compiled,
-            e.solutions
+            e.solutions,
+            if e.compiled >= 2 && tests > 0 {
+                " – ohne sie bestätigen weniger Lösungen die erwarteten Ausgaben, deshalb \
+                 höchstens Gelb; bitte prüfen"
+            } else {
+                ""
+            }
         ));
     }
     if v.discarded > 0 {
@@ -223,8 +253,14 @@ pub fn decide_api_confidence(e: &ApiEvidence, note: &str) -> Confidence {
     }
     if v.dropped > 0 {
         reasons.push(format!(
-            "{} Testprogramm(e) ohne klare Mehrheit verworfen.",
-            v.dropped
+            "{} Testprogramm(e) ohne klare Mehrheit verworfen{}.",
+            v.dropped,
+            if tests > 0 {
+                " – dort verhalten sich die Lösungen unterschiedlich, deshalb höchstens Gelb; \
+                 bitte prüfen"
+            } else {
+                ""
+            }
         ));
     }
     if v.redundant > 0 {
@@ -372,6 +408,29 @@ mod tests {
             decide_api_confidence(&d, &note).level,
             ConfidenceLevel::Yellow
         );
+        // Two of three solutions compiled: yellow (1.2.0-e5).
+        let mut two_of_three = e.clone();
+        two_of_three.compiled = 2;
+        let c = decide_api_confidence(&two_of_three, &note);
+        assert_eq!(c.level, ConfidenceLevel::Yellow, "{c:?}");
+        assert!(
+            c.reasons
+                .iter()
+                .any(|r| r.starts_with("1 von 3 Lösungen") && r.contains("höchstens Gelb")),
+            "{c:?}"
+        );
+        // A program dropped without a majority: yellow (1.2.0-e5).
+        let mut split = e.clone();
+        split.vote.dropped = 1;
+        let c = decide_api_confidence(&split, &note);
+        assert_eq!(c.level, ConfidenceLevel::Yellow, "{c:?}");
+        assert!(
+            c.reasons
+                .iter()
+                .any(|r| r.starts_with("1 Testprogramm(e) ohne klare Mehrheit")
+                    && r.contains("höchstens Gelb")),
+            "{c:?}"
+        );
         // One solution only: yellow.
         let mut one = e.clone();
         one.compiled = 1;
@@ -403,6 +462,14 @@ mod tests {
         let c = decide_api_confidence(&no_programs, &note);
         assert_eq!(c.level, ConfidenceLevel::Red);
         assert!(c.reasons[1].contains("keine brauchbaren Testprogramme"));
+    }
+
+    #[test]
+    fn every_failed_solution_is_repaired() {
+        assert!(repairs_needed(3, 2));
+        assert!(repairs_needed(3, 0));
+        assert!(!repairs_needed(3, 3));
+        assert!(!repairs_needed(1, 1));
     }
 
     #[test]

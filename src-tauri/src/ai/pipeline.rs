@@ -283,6 +283,10 @@ pub struct Stats {
     /// answers cut off in prose after complete files (see `Run::cut_off`),
     /// which are counted here too.
     pub solutions_truncated: usize,
+    /// Solution checks that ended on every example with an error that does
+    /// not depend on the input ([`startup_error`], first round and
+    /// repairs): reason for a repair round with the error message.
+    pub solutions_crashed: usize,
     /// The inputs answer was cut off at the token limit and its complete
     /// inputs were kept (see [`salvage_inputs`]). Only measured.
     pub inputs_salvaged: bool,
@@ -1490,6 +1494,46 @@ pub fn valid(o: &StepOutput) -> bool {
     o.exit_code == Some(0) && !o.timed_out && !o.stdout_truncated
 }
 
+/// Python errors that a program hits whatever its input: a name that was
+/// never defined or imported, an import that fails (last line of the
+/// traceback).
+const PYTHON_STARTUP_ERRORS: &[&str] = &["NameError:", "ImportError:", "ModuleNotFoundError:"];
+
+/// Java errors of the same kind: a class, method or field the program
+/// needs is missing at run time, or the start class cannot be started.
+const JAVA_STARTUP_ERRORS: &[&str] = &[
+    "java.lang.NoClassDefFoundError",
+    "java.lang.ClassNotFoundException",
+    "java.lang.NoSuchMethodError",
+    "java.lang.NoSuchFieldError",
+    "java.lang.ExceptionInInitializerError",
+    "java.lang.IncompatibleClassChangeError",
+    "java.lang.AbstractMethodError",
+    "Error: Could not find or load main class",
+    "Error: Main method not found",
+];
+
+/// The error message of a run that stopped with an error that does not
+/// depend on the input ([`PYTHON_STARTUP_ERRORS`], [`JAVA_STARTUP_ERRORS`]),
+/// e.g. `NameError: name 'Punkt' is not defined` because `main.py` forgot
+/// an import. `None` for a valid run, a time-out or any other error (a
+/// `ValueError` or an exception of the task's own logic can depend on the
+/// input). Pure.
+pub fn startup_error(language: &str, o: &StepOutput) -> Option<String> {
+    if o.timed_out || o.exit_code == Some(0) || o.exit_code.is_none() {
+        return None;
+    }
+    let found = match language {
+        "python" => o.stderr.lines().any(|l| {
+            let l = l.trim_start();
+            PYTHON_STARTUP_ERRORS.iter().any(|e| l.starts_with(e))
+        }),
+        "java" => JAVA_STARTUP_ERRORS.iter().any(|e| o.stderr.contains(e)),
+        _ => false,
+    };
+    found.then(|| o.stderr.trim().to_string())
+}
+
 /// Majority for one input over all surviving solutions (`None` = no valid
 /// output). Returns (index of a solution in the largest group, its group's
 /// members). Crashes count as disagreement.
@@ -2112,6 +2156,11 @@ struct Attempt<S> {
     /// The answer was cut off at the token limit: not compiled, reason for
     /// a repair round with [`prompts::TRUNCATED_REPAIR`].
     truncated: bool,
+    /// The program compiled but stopped on every example with an error that
+    /// does not depend on the input ([`startup_error`], kept in
+    /// `failure`): reason for a repair round with
+    /// [`prompts::runtime_repair_messages_in`].
+    crashed: bool,
 }
 
 impl<S> Attempt<S> {
@@ -2130,6 +2179,7 @@ impl<S> Attempt<S> {
             fatal: None,
             reads_input: false,
             truncated: false,
+            crashed: false,
         }
     }
 
@@ -2471,6 +2521,7 @@ where
         a.failure = None;
         a.passes = false;
         a.reads_input = false;
+        a.crashed = false;
         if a.truncated {
             // An incomplete program: compiling it only wastes time, the
             // repair asks for a shorter one.
@@ -2513,6 +2564,31 @@ where
                     && fits_templates(templates, o)
                     && example_mode.matches(&ex.output, &o.stdout)
             });
+        // Stopped on every example (sheet examples; without them the empty
+        // input and the probe of a task without input) with an error that no
+        // input avoids (missing import, unknown name, class not found): the
+        // solution fails, the error message is the reason for a repair. The
+        // repaired program has to pass the same checks again.
+        let checked: Vec<usize> = if !examples.is_empty() {
+            (0..examples.len()).collect()
+        } else {
+            no_input.map(|c| vec![c.empty, c.probe]).unwrap_or_default()
+        };
+        let errors: Vec<Option<String>> = checked
+            .iter()
+            .map(|&i| {
+                a.example_outputs
+                    .get(i)
+                    .and_then(|o| startup_error(self.lang.id, o))
+            })
+            .collect();
+        if !errors.is_empty() && errors.iter().all(Option::is_some) {
+            a.passes = false;
+            a.crashed = true;
+            a.failure = errors.into_iter().next().flatten();
+            self.shared().stats.solutions_crashed += 1;
+            return Ok(());
+        }
         // A task without input (recognised from the text): reading input
         // disqualifies the solution, the empty input and the probe must give
         // the same valid output.
@@ -2775,7 +2851,9 @@ where
             let phase = Instant::now();
             for _ in 0..settings.repair_rounds {
                 let passed = attempts.iter().filter(|a| a.passes).count();
-                if attempts.iter().any(|a| a.fatal.is_some()) || !repairs_needed(n, passed) {
+                if attempts.iter().any(|a| a.fatal.is_some())
+                    || !api_tests::repairs_needed(n, passed)
+                {
                     break;
                 }
                 let k = attempts
@@ -3600,8 +3678,10 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             let mut attempts = first_round.await;
             run.shared().stats.phase_ms.solutions = ms(phase.elapsed());
             let phase = Instant::now();
-            // Repair rounds only for programs that did not compile and only if
-            // no clear majority passed already.
+            // Repair rounds only for programs that did not compile, read input
+            // although the task has none or stopped on every example with an
+            // error independent of the input, and only if no clear majority
+            // passed already.
             for _ in 0..settings.repair_rounds {
                 let passed = attempts.iter().filter(|a| a.passes).count();
                 if attempts.iter().any(|a| a.fatal.is_some()) || !repairs_needed(n, passed) {
@@ -3642,6 +3722,14 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                                 prompts::no_input_repair_messages_in(
                                     std::mem::take(&mut a.messages),
                                     &answer,
+                                    lang.id,
+                                    format,
+                                )
+                            } else if a.crashed {
+                                prompts::runtime_repair_messages_in(
+                                    std::mem::take(&mut a.messages),
+                                    &answer,
+                                    &failure,
                                     lang.id,
                                     format,
                                 )
@@ -4421,7 +4509,15 @@ mod tests {
             .next()
             .and_then(|t| t.parse().ok())
             .unwrap_or(0);
-        if code.contains("crash") {
+        if code.contains("nameerror") {
+            // main.py forgot an import: stops at every input.
+            StepOutput {
+                stderr: "Traceback (most recent call last):\n  File \"/work/main.py\", line 4, \
+                         in <module>\nNameError: name 'Punkt' is not defined\n"
+                    .into(),
+                ..step("", 1)
+            }
+        } else if code.contains("crash") {
             step("", 1)
         } else if code.contains("constant") {
             // Prints the result of the sheet example for every input.
@@ -5623,6 +5719,53 @@ mod tests {
         assert!(r.tests.iter().all(|t| t.program.is_none()));
     }
 
+    /// 1.2.0-e5 (java-klassen-mehrdatei, seed 2): a class task repairs a
+    /// solution that did not compile also when the two others compiled, and
+    /// is green only when every solution voted.
+    #[test]
+    fn class_task_repairs_every_failed_solution() {
+        let programs = blocks(
+            "java",
+            &["call:Uni", "call:abc", "call:Hallo Welt", "call:x"],
+        );
+        // The repair (4th solution answer) compiles: all 3 vote, green.
+        let llm = MockLlm::new(api_model(
+            vec!["rev", "SYNTAX", "rev"],
+            programs.clone(),
+            String::new(),
+        ));
+        let r = generate_with(&llm, java_req(no_input::tests::BANK_ACCOUNT), 3).unwrap();
+        assert_eq!(r.stats.solutions_repaired, 1);
+        assert_eq!(r.stats.solutions_compiled, 3);
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        // The repair fails as well: 2 of 3 voted, at most yellow.
+        let llm = MockLlm::new(api_model(
+            vec!["rev", "SYNTAX", "rev", "SYNTAX"],
+            programs,
+            String::new(),
+        ));
+        let r = generate_with(&llm, java_req(no_input::tests::BANK_ACCOUNT), 3).unwrap();
+        assert_eq!(r.stats.solutions_repaired, 1);
+        assert_eq!(r.stats.solutions_compiled, 2);
+        assert!(!r.tests.is_empty());
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Yellow,
+            "{:?}",
+            r.confidence
+        );
+        assert!(r
+            .confidence
+            .reasons
+            .iter()
+            .any(|x| x.starts_with("1 von 3 Lösungen") && x.contains("höchstens Gelb")));
+    }
+
     #[test]
     fn class_task_without_compiling_solution_or_programs_is_red() {
         // Every solution fails to compile, also after the repair.
@@ -5801,6 +5944,89 @@ mod tests {
         assert_eq!(r.confidence.level, ConfidenceLevel::Green);
     }
 
+    /// 1.2.0 (py-package): a program that compiles but stops on every
+    /// example with an error no input avoids (`NameError`) is repaired with
+    /// the error message; an ordinary crash or a wrong output is not.
+    #[test]
+    fn startup_error_on_every_example_is_repaired() {
+        let llm = MockLlm::new({
+            let s = structure_json(&[("21", "42")], "lines");
+            move |r: &ChatRequest, _| {
+                if is_structure(r) {
+                    Ok(s.clone())
+                } else if is_inputs(r) {
+                    Ok(r#"{"inputs": ["3"]}"#.into())
+                } else if is_repair(r) {
+                    let c = &r.messages[3].content;
+                    assert!(c.starts_with("The program compiles, but it stops"), "{c}");
+                    assert!(c.contains("NameError: name 'Punkt' is not defined"), "{c}");
+                    Ok(program("double"))
+                } else {
+                    Ok(program("nameerror"))
+                }
+            }
+        });
+        let r = generate_with(&llm, req(None), 3).unwrap();
+        assert_eq!(r.stats.solutions_crashed, 3);
+        assert_eq!(r.stats.solutions_repaired, 3);
+        assert_eq!(r.stats.solutions_passed, 3);
+        assert_eq!(r.confidence.level, ConfidenceLevel::Green);
+        // Still broken after the one repair round: red, no second round.
+        let llm = MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["nameerror"],
+            r#"{"inputs": ["3"]}"#,
+        ));
+        let r = generate_with(&llm, req(None), 3).unwrap();
+        assert_eq!(r.stats.solutions_repaired, 3);
+        assert_eq!(r.stats.solutions_crashed, 6);
+        assert_eq!(r.stats.llm_calls, 6);
+        assert_eq!(r.confidence.level, ConfidenceLevel::Red);
+        // A clear majority passed: no repair (as for compile errors).
+        let llm = MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["double", "nameerror", "double"],
+            r#"{"inputs": ["3"]}"#,
+        ));
+        let r = generate_with(&llm, req(None), 3).unwrap();
+        assert_eq!(r.stats.solutions_repaired, 0);
+        assert_eq!(r.stats.solutions_crashed, 1);
+    }
+
+    #[test]
+    fn startup_errors_are_recognised() {
+        let err = |stderr: &str, code: i64| StepOutput {
+            stderr: stderr.into(),
+            ..step("", code)
+        };
+        let py = "Traceback (most recent call last):\n  File \"main.py\", line 1\n\
+                  ModuleNotFoundError: No module named 'geometrie.punk'\n";
+        assert!(startup_error("python", &err(py, 1))
+            .unwrap()
+            .ends_with("No module named 'geometrie.punk'"));
+        assert!(startup_error("python", &err("NameError: name 'x' is not defined", 1)).is_some());
+        assert!(startup_error("python", &err("ImportError: cannot import name 'A'", 1)).is_some());
+        // Errors that can depend on the input, a valid run, a time-out.
+        assert!(startup_error("python", &err("ValueError: invalid literal", 1)).is_none());
+        assert!(startup_error("python", &err("EOFError: EOF when reading a line", 1)).is_none());
+        assert!(startup_error("python", &err("NameError: x", 0)).is_none());
+        let mut slow = err("NameError: x", 1);
+        slow.timed_out = true;
+        assert!(startup_error("python", &slow).is_none());
+        // A line that only mentions the error inside other text.
+        assert!(startup_error("python", &err("print: NameError: x", 1)).is_none());
+        let java = "Exception in thread \"main\" java.lang.NoClassDefFoundError: bank/Konto\n";
+        assert!(startup_error("java", &err(java, 1)).is_some());
+        assert!(startup_error(
+            "java",
+            &err("Error: Could not find or load main class Main", 1)
+        )
+        .is_some());
+        let npe = "Exception in thread \"main\" java.lang.NullPointerException\n";
+        assert!(startup_error("java", &err(npe, 1)).is_none());
+        assert!(startup_error("java", &err(java, 0)).is_none());
+    }
+
     #[test]
     fn only_one_repair_round() {
         let llm = MockLlm::new(scripted(
@@ -5831,6 +6057,9 @@ mod tests {
         assert!(r.tests.is_empty());
         assert_eq!(r.stats.solutions_compiled, 3);
         assert_eq!(r.stats.solutions_passed, 0);
+        // Wrong outputs and a crash without a startup error: no repair.
+        assert_eq!(r.stats.solutions_repaired, 0);
+        assert_eq!(r.stats.solutions_crashed, 0);
     }
 
     #[test]
