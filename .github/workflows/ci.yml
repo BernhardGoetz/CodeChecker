@@ -78,7 +78,12 @@ jobs:
             sleep 1
           done
           sudo test -S "$sock" || { sudo cat "$RUNNER_TEMP/podman-service.log"; exit 1; }
+          # Das Podman-Paket legt /run/podman per tmpfiles.d mit 0700 root an
+          # (Ubuntu 26.04). Ohne Suchrecht auf das Verzeichnis sieht der
+          # Runner-Benutzer den Socket nicht, bollard meldet dann „Socket fehlt“.
+          sudo chmod 755 /run/podman
           sudo chown "$(id -u):$(id -g)" "$sock"
+          test -S "$sock" || { ls -ld /run/podman "$sock"; exit 1; }
           printf '#!/bin/sh\nexec sudo podman "$@"\n' | sudo tee /usr/local/bin/podman-root >/dev/null
           sudo chmod 755 /usr/local/bin/podman-root
           echo "CONTAINER_HOST=unix://$sock" >> "$GITHUB_ENV"
