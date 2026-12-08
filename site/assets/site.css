@@ -802,6 +802,109 @@ th {
   color: var(--color-text-muted);
 }
 
+/* Sitemap für Besucher (/sitemap/, /en/sitemap/): verschachtelte Listen,
+   die Linien des Baums zeichnen ::before (Abzweig) und ::after (Linie zu den
+   folgenden Geschwistern). */
+
+.sitemap {
+  --tree-indent: var(--space-6);
+  --tree-line: 2px solid var(--color-border);
+  --tree-branch-y: calc(var(--space-3) + 0.85em);
+  max-width: var(--text-width);
+  margin-top: var(--space-6);
+}
+
+.sitemap ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.sitemap ul ul {
+  margin-left: var(--space-4);
+}
+
+.sitemap ul ul > li {
+  position: relative;
+  padding-left: var(--tree-indent);
+}
+
+.sitemap ul ul > li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: calc(var(--tree-indent) - var(--space-1));
+  height: var(--tree-branch-y);
+  border-left: var(--tree-line);
+  border-bottom: var(--tree-line);
+  border-bottom-left-radius: var(--radius-lg);
+}
+
+.sitemap ul ul > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-left: var(--tree-line);
+}
+
+.sitemap-tree > li + li {
+  margin-top: var(--space-8);
+}
+
+.sitemap-entry {
+  margin-bottom: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-muted);
+  border-radius: var(--radius-lg);
+}
+
+.sitemap-tree > li > .sitemap-entry {
+  border-color: var(--color-border);
+  border-left: 4px solid var(--color-accent);
+}
+
+.sitemap-entry a {
+  font-weight: 600;
+  font-size: 1.0625rem;
+  margin-right: var(--space-3);
+}
+
+.sitemap-entry a[aria-current="page"] {
+  color: var(--color-text);
+}
+
+.sitemap-path {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.sitemap-entry p {
+  margin: var(--space-1) 0 0;
+  color: var(--color-text-muted);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+@media (max-width: 600px) {
+  .sitemap {
+    --tree-indent: var(--space-4);
+  }
+
+  .sitemap ul ul {
+    margin-left: var(--space-2);
+  }
+
+  .sitemap-path {
+    display: block;
+  }
+}
+
 /* Fußzeile */
 
 .site-footer {
