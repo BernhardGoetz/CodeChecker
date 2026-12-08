@@ -44,12 +44,22 @@ jobs:
           echo "image=ghcr.io/${owner}/code-pruefer-${LANGUAGE}" >> "$GITHUB_OUTPUT"
 
       # Gebaut wird mit Podman (wie die App die Images betreibt). arm64 über
-      # QEMU-Emulation (binfmt aus dem Ubuntu-Paket qemu-user-static).
+      # QEMU-Emulation (binfmt aus dem Ubuntu-Paket qemu-user-binfmt; ab
+      # Ubuntu 26.04 ist qemu-user-static nur noch ein virtuelles Paket).
       - name: Podman und QEMU
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y podman skopeo qemu-user-static
+          sudo apt-get install -y podman skopeo qemu-user-binfmt
+          # Registrierung explizit anstoßen und prüfen: arm64-RUN-Schritte im
+          # Podman-Build brauchen das F-Flag (statisches qemu, fix-binary).
+          sudo systemctl restart systemd-binfmt
+          binfmt=/proc/sys/fs/binfmt_misc/qemu-aarch64
+          cat "$binfmt"
+          if ! grep -Eq '^flags:.*F' "$binfmt"; then
+            echo "::error::qemu-aarch64 ist ohne F-Flag registriert (arm64-Build würde scheitern)"
+            exit 1
+          fi
           podman version
           skopeo --version
 
