@@ -976,7 +976,8 @@ impl Sandbox {
     /// Runs user code (`cmd`, compile step or test) with stdin redirected
     /// from `stdin_file` (if given). Afterwards every remaining process of
     /// the sandbox user is killed, so nothing the program left running in
-    /// the background survives into the next test.
+    /// the background survives into the next test; if that fails, the
+    /// result is [`RunnerError::Isolation`].
     pub async fn exec_with_stdin_file(
         &self,
         cmd: &[&str],
@@ -986,12 +987,16 @@ impl Sandbox {
         let script = format!("exec \"$@\" < {}", stdin_file.unwrap_or("/dev/null"));
         let mut full = vec!["sh", "-c", &script, "sh"];
         full.extend_from_slice(cmd);
-        let out = self.exec(&full, timeout).await;
-        // `exec` already killed everything after a timeout.
-        if !matches!(&out, Ok(o) if o.timed_out) {
-            self.kill_user_processes().await;
+        match self.exec(&full, timeout).await {
+            // `exec` already killed everything after a timeout.
+            Ok(out) if out.timed_out => Ok(out),
+            Ok(out) => self.kill_user_processes().await.map(|()| out),
+            Err(e) => {
+                // Best effort; the engine error is what counts.
+                let _ = self.kill_user_processes().await;
+                Err(e)
+            }
         }
-        out
     }
 
     /// Runs a command, collecting capped stdout/stderr. If it does not end
@@ -999,6 +1004,15 @@ impl Sandbox {
     /// it counts as timed out and all sandbox user processes (except PID 1)
     /// are killed.
     pub async fn exec(&self, cmd: &[&str], timeout: Duration) -> Result<ExecOutput, RunnerError> {
+        let out = self.exec_raw(cmd, timeout).await?;
+        if out.timed_out {
+            self.kill_user_processes().await?;
+        }
+        Ok(out)
+    }
+
+    /// [`Sandbox::exec`] without killing anything after a timeout.
+    async fn exec_raw(&self, cmd: &[&str], timeout: Duration) -> Result<ExecOutput, RunnerError> {
         let config = ExecConfig {
             attach_stdin: Some(false),
             attach_stdout: Some(true),
@@ -1049,7 +1063,6 @@ impl Sandbox {
         };
         if exit_code.is_none() {
             timed_out = true;
-            self.kill_user_processes().await;
         }
         let duration_ms = started.elapsed().as_millis() as u64;
         Ok(ExecOutput {
@@ -1086,32 +1099,135 @@ impl Sandbox {
 
     /// `kill -9 -1` signals every process of the sandbox user except PID 1
     /// (the idle `sleep`), so the container stays usable for the next test.
-    async fn kill_user_processes(&self) {
-        let config = ExecConfig {
-            cmd: Some(vec!["sh".into(), "-c".into(), "kill -9 -1".into()]),
-            user: Some(SANDBOX_USER.to_string()),
-            // Podman refuses an exec without any attached stream („must
-            // provide at least one stream to attach to“); Docker accepts it.
-            attach_stdout: Some(true),
-            attach_stderr: Some(true),
-            ..Default::default()
-        };
-        if let Ok(created) = self.docker.create_exec(&self.id, config).await {
-            if let Ok(StartExecResults::Attached { mut output, .. }) =
-                self.docker.start_exec(&created.id, None).await
-            {
-                let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                    while output.next().await.is_some() {}
-                })
-                .await;
-            }
-        }
+    /// Afterwards [`KILL_SCRIPT`] checks that no such process is left alive
+    /// (zombies of PID 1 do not count); otherwise the sandbox is no longer
+    /// isolated between test cases and this fails instead of going on.
+    async fn kill_user_processes(&self) -> Result<(), RunnerError> {
+        let out = self
+            .exec_raw(&["sh", "-c", KILL_SCRIPT], KILL_TIMEOUT)
+            .await
+            .map_err(|e| RunnerError::Isolation(e.to_string()))?;
+        kill_outcome(&out).map_err(RunnerError::Isolation)
     }
+}
+
+/// Upper bound for [`KILL_SCRIPT`] (it gives up after about one second).
+const KILL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Kills every process of the sandbox user except PID 1 and itself, then
+/// lists the processes still alive (from `/proc`, zombies excluded). A
+/// process still in its exit (e.g. a JVM releasing its memory) gets up to
+/// ten rounds of 0.1 s. Only shell builtins run between kill and check
+/// (no subshells, which `kill -1` would hit), so the shell itself is the
+/// only process besides PID 1. Exit 0: nothing left; exit 3: the survivors
+/// as „PID (Name) Zustand“ lines on stdout.
+const KILL_SCRIPT: &str = r#"i=0
+while :; do
+  kill -9 -1
+  left=
+  for d in /proc/[0-9]*; do
+    p=${d#/proc/}
+    [ "$p" = 1 ] && continue
+    [ "$p" = "$$" ] && continue
+    read -r s 2>/dev/null < "$d/stat" || continue
+    t=${s##*) }
+    t=${t%% *}
+    [ "$t" = Z ] && continue
+    c=${s#*(}
+    left="$left$p (${c%)*}) $t
+"
+  done
+  [ -z "$left" ] && exit 0
+  i=$((i + 1))
+  if [ "$i" -ge 10 ]; then
+    printf '%s' "$left"
+    exit 3
+  fi
+  sleep 0.1
+done
+"#;
+
+/// Evaluates the run of [`KILL_SCRIPT`]: `Err` with a German detail if
+/// processes survived or the check itself did not finish.
+pub fn kill_outcome(out: &ExecOutput) -> Result<(), String> {
+    if out.exit_code == Some(0) {
+        return Ok(());
+    }
+    let first = |text: &str| text.lines().next().unwrap_or("").trim().to_string();
+    let survivors: Vec<&str> = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut detail = match out.exit_code {
+        Some(3) if !survivors.is_empty() => {
+            format!("noch aktiv: {}", survivors.join(", "))
+        }
+        None => "die Prüfung lief nicht zu Ende".to_string(),
+        Some(code) => format!("Prüfung endete mit Code {code}"),
+    };
+    let err = first(&out.stderr);
+    if !err.is_empty() {
+        detail.push_str(&format!("; Meldung: {err}"));
+    }
+    Err(detail)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kill_run(stdout: &str, stderr: &str, exit_code: Option<i64>) -> ExecOutput {
+        ExecOutput {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            exit_code,
+            timed_out: exit_code.is_none(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn kill_outcome_accepts_only_a_clean_sandbox() {
+        assert_eq!(kill_outcome(&kill_run("", "", Some(0))), Ok(()));
+
+        let survivors = kill_outcome(&kill_run(
+            "23 (sleep) S\n31 (python3) R\n",
+            "sh: 3: kill: Operation not permitted\nmehr\n",
+            Some(3),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            survivors,
+            "noch aktiv: 23 (sleep) S, 31 (python3) R; Meldung: sh: 3: kill: Operation not permitted"
+        );
+
+        let hung = kill_outcome(&kill_run("", "", None)).unwrap_err();
+        assert_eq!(hung, "die Prüfung lief nicht zu Ende");
+        let broken = kill_outcome(&kill_run("", "sh: not found", Some(127))).unwrap_err();
+        assert_eq!(
+            broken,
+            "Prüfung endete mit Code 127; Meldung: sh: not found"
+        );
+    }
+
+    #[test]
+    fn isolation_error_says_what_happened() {
+        let e = RunnerError::Isolation("noch aktiv: 23 (sleep) S".into()).to_string();
+        assert!(e.starts_with("Prozesse eines Testfalls ließen sich im Prüf-Container nicht beenden (noch aktiv: 23 (sleep) S)."));
+        assert!(e.contains("weiteren Tests wurden nicht ausgeführt"));
+    }
+
+    #[test]
+    fn kill_script_spawns_no_subshell_before_the_check() {
+        // `kill -1` would hit a subshell's parent, and a running subshell
+        // would count as a survivor.
+        // `$((…))` is arithmetic, not a command substitution.
+        assert!(!KILL_SCRIPT.replace("$((", "").contains("$("));
+        assert!(!KILL_SCRIPT.contains('`'));
+        assert!(!KILL_SCRIPT.replace("||", "").contains('|'));
+    }
 
     #[test]
     fn sandbox_config_is_hardened() {

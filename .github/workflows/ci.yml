@@ -31,7 +31,12 @@ jobs:
         run: npm run build
 
   rust:
-    runs-on: ubuntu-latest
+    # Fest auf 24.04: Unter Ubuntu 26.04 (AppArmor 5) bekommen Exec-Prozesse
+    # gestapelte Profile (containers-default//&crun); das Profil von Podman
+    # 5.7 erlaubt Signale nur an den Basisnamen, „kill“ im Container wirkt
+    # dann nicht (upstream behoben in containers/container-libs 6506a4c7f).
+    # Zurück auf ubuntu-latest, sobald Ubuntu den Fix ausliefert.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

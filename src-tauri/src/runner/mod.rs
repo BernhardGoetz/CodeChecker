@@ -67,6 +67,14 @@ pub enum RunnerError {
     Limits(String),
     #[error("{0}")]
     Other(String),
+    /// Processes of a test case could not be ended, so later test cases
+    /// would not run in a clean sandbox (detail from
+    /// [`docker::kill_outcome`]).
+    #[error(
+        "Prozesse eines Testfalls ließen sich im Prüf-Container nicht beenden ({0}). Die \
+         weiteren Tests wurden nicht ausgeführt, damit sie nicht verfälscht werden."
+    )]
+    Isolation(String),
 }
 
 impl RunnerError {
@@ -885,15 +893,25 @@ async fn run_in_sandbox(
     let mode = req.mode();
     let programs = test_program::context(lang, plan);
     let mut results = Vec::with_capacity(req.tests.len());
+    // Set once left-over processes could not be ended: the remaining tests
+    // are not run in the no longer clean sandbox.
+    let mut isolation: Option<String> = None;
     for (index, test) in req.tests.iter().enumerate() {
-        on_progress(Progress::Phase {
-            message: format!("Test {} von {} …", index + 1, req.tests.len()),
-        });
         let name = if test.name.trim().is_empty() {
             format!("Test {}", index + 1)
         } else {
             test.name.clone()
         };
+        if let Some(message) = &isolation {
+            results.push(TestResult {
+                program: test.program.clone(),
+                ..error_result(index, name, message.clone())
+            });
+            continue;
+        }
+        on_progress(Progress::Phase {
+            message: format!("Test {} von {} …", index + 1, req.tests.len()),
+        });
         if let Some(program) = &test.program {
             let result = match run_test_program(sandbox, lang, &programs, index, program).await {
                 Ok(run) => evaluate_program(
@@ -905,7 +923,12 @@ async fn run_in_sandbox(
                     req.forbid_trailing_newline,
                     lang,
                 ),
-                Err(e) => error_result(index, name, e.to_string()),
+                Err(e) => {
+                    if matches!(e, RunnerError::Isolation(_)) {
+                        isolation = Some(e.to_string());
+                    }
+                    error_result(index, name, e.to_string())
+                }
             };
             results.push(TestResult {
                 program: Some(program.clone()),
@@ -929,7 +952,12 @@ async fn run_in_sandbox(
                 req.forbid_trailing_newline,
                 lang,
             ),
-            Err(e) => error_result(index, name, e.to_string()),
+            Err(e) => {
+                if matches!(e, RunnerError::Isolation(_)) {
+                    isolation = Some(e.to_string());
+                }
+                error_result(index, name, e.to_string())
+            }
         };
         let cleaned = if test.origin == Some(TestOrigin::Ai) {
             tolerate_prompts(
