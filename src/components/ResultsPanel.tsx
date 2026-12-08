@@ -10,6 +10,7 @@ const LABEL: Record<TestStatus, string> = {
   error: "Fehler",
   formatMismatch: "Ausgabeformat weicht von Vorlage ab",
   wrongLogic: "Nur für die gegebenen Werte richtig",
+  apiMismatch: "Testprogramm passt nicht zum Code",
 };
 
 function Output({ title, text, truncated }: { title: string; text: string; truncated: boolean }) {
@@ -56,6 +57,12 @@ function TestRow({ t }: { t: TestResult }) {
       )}
       <DiffView diff={t.diff} />
       {t.output && <StepOutputs out={t.output} />}
+      {t.program && (
+        <details className="test-program">
+          <summary>Testprogramm</summary>
+          <pre className="output">{t.program}</pre>
+        </details>
+      )}
     </li>
   );
 }
@@ -166,6 +173,8 @@ export function ResultsPanel({
           <p className={allPassed ? "summary ok" : "summary fail"}>
             {report.passed} von {report.total} Tests bestanden
           </p>
+          {/* Compiled for the test programs, but the stdin tests cannot start. */}
+          {report.hint && <p className="note warn small">Testfälle mit Eingabe: {report.hint}</p>}
           <VariationBlock variation={variation} busy={variationBusy} onCancel={onCancelVariation} />
           <ol className="result-list">
             {report.tests.map((t) => (
@@ -174,6 +183,22 @@ export function ResultsPanel({
           </ol>
         </>
       )}
+      {(report.files?.length ?? 0) > 1 && (
+        <p className="muted small">
+          Geprüft: {report.files?.length} Dateien
+          {report.entry && (
+            <>
+              {" "}
+              · gestartet: <code>{report.entry}</code>
+            </>
+          )}
+        </p>
+      )}
+      {report.warnings?.map((w) => (
+        <p key={w} className="note warn small">
+          {w}
+        </p>
+      ))}
       <p className="muted small">Image: {report.image}</p>
     </div>
   );

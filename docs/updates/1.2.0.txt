@@ -1,0 +1,10 @@
+Code-Prüfer 1.2.0 – Abgaben aus mehreren Dateien, Testprogramme für Klassen-Aufgaben, nur noch Podman.
+
+- Der Code-Prüfer arbeitet jetzt nur noch mit Podman; Docker Desktop wird nicht mehr unterstützt. Unter Windows bringt der Code-Prüfer Podman 6.2.1 mit und aktualisiert ein veraltetes Podman auf Wunsch. Die Prüf-Umgebungen werden einmalig neu in Podman geladen.
+- Abgaben aus mehreren Dateien: Über „Öffnen“ lädst du Dateien, einen Ordner oder eine ZIP-Datei; jede Datei erscheint in einem eigenen Tab. Java-Packages und Python-Module funktionieren.
+- Für Aufgaben, die nur eine Klasse oder Methode verlangen (z. B. „BankAccount“), schreibt die KI jetzt Testprogramme, die die Methoden direkt aufrufen.
+- Die KI-Ampel ist vorsichtiger: Grün gibt es nur, wenn sich alle Lösungen einig sind. Die KI repariert Lösungen jetzt auch bei Laufzeitfehlern und erkennt das Eingabeformat zuverlässiger.
+- Höchstens 3 Prüf-Container und 3 KI-Anfragen laufen gleichzeitig; Prüf-Container werden sofort beendet. Fehlen in Podman die Container-Grenzen, hilft der Knopf „Podman-Umgebung reparieren“.
+- PDFs aus iPhone, iPad oder Mac werden jetzt mit Leerzeichen zwischen den Wörtern gelesen.
+
+Alle Änderungen stehen auf der Release-Seite auf GitHub.

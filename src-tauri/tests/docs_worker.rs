@@ -2,7 +2,7 @@
 //! audit PoCs (decompression bomb, self-drawing XObject) and every way the
 //! worker can misbehave end with a German error while this process – the
 //! "app" – keeps running. Uses the `code-pruefer` binary cargo builds for
-//! integration tests; no Docker needed. `cargo test --release --test
+//! integration tests; no Podman needed. `cargo test --release --test
 //! docs_worker` checks the release binary (without the debug-only
 //! self-test modes).
 

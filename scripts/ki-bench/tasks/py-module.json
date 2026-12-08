@@ -1,0 +1,32 @@
+{
+  "name": "py-module",
+  "language": "python",
+  "kind": "program",
+  "multi_file": true,
+  "text": "Textstatistik mit Modul\n\nSchreiben Sie das Modul `textwerkzeuge` (Datei textwerkzeuge.py) mit den Funktionen woerter_zaehlen(text), die die Zahl der Wörter zurückgibt, und laengstes_wort(text), die das längste Wort zurückgibt (bei gleicher Länge das erste). Wörter sind durch Leerzeichen getrennt. Das Hauptprogramm main.py importiert beide Funktionen aus textwerkzeuge, liest eine Zeile Text und gibt zwei Zeilen aus: „Wörter: <Anzahl>“ und „Längstes Wort: <Wort>“.\n\nBeispiel\nEingabe:\nDer Hund bellt laut\nAusgabe:\nWörter: 4\nLängstes Wort: bellt",
+  "reference": "zeile = input()\nw = zeile.split()\nl = ''\nfor x in w:\n    if len(x) > len(l):\n        l = x\nprint(f\"Wörter: {len(w)}\")\nprint(f\"Längstes Wort: {l}\")\n",
+  "note": "Neu in 1.2.0-e2 (P5): ein Python-Modul neben main.py. Eine leere Zeile ist nicht verlangt (Referenz: 0 Wörter, leeres Wort).",
+  "solution_start": "main.py",
+  "solution_files": {
+    "textwerkzeuge.py": "def woerter_zaehlen(text):\n    return len(text.split())\n\n\ndef laengstes_wort(text):\n    laengstes = \"\"\n    for wort in text.split():\n        if len(wort) > len(laengstes):\n            laengstes = wort\n    return laengstes\n",
+    "main.py": "from textwerkzeuge import woerter_zaehlen, laengstes_wort\n\nzeile = input()\nprint(f\"Wörter: {woerter_zaehlen(zeile)}\")\nprint(f\"Längstes Wort: {laengstes_wort(zeile)}\")\n"
+  },
+  "checks": [
+    {
+      "input": "Der Hund bellt laut\n",
+      "expected": "Wörter: 4\nLängstes Wort: bellt\n"
+    },
+    {
+      "input": "eins\n",
+      "expected": "Wörter: 1\nLängstes Wort: eins\n"
+    },
+    {
+      "input": "ab cd ef\n",
+      "expected": "Wörter: 3\nLängstes Wort: ab\n"
+    },
+    {
+      "input": "Programmieren macht   Spaß\n",
+      "expected": "Wörter: 3\nLängstes Wort: Programmieren\n"
+    }
+  ]
+}

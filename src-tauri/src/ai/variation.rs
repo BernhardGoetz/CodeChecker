@@ -23,6 +23,8 @@
 //! plus a quote that must occur in the student's code); it decides nothing.
 
 use serde::{Deserialize, Serialize};
+
+use crate::runner::sources::SourceFile;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -65,9 +67,18 @@ const GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 pub struct VariationRequest {
     pub task_text: String,
     pub language: String,
+    #[serde(default)]
     pub student_code: String,
+    /// The submission as files (see `RunRequest::files`); one file is used
+    /// like `student_code`, several are not supported yet (skipped).
+    #[serde(default)]
+    pub student_files: Vec<SourceFile>,
     #[serde(default)]
     pub reference_solution: Option<String>,
+    /// The reference solution as files (`GenerateResult.referenceFiles`):
+    /// several are not supported yet (skipped).
+    #[serde(default)]
+    pub reference_files: Vec<SourceFile>,
     #[serde(default)]
     pub compare_mode: Option<CompareMode>,
     #[serde(default)]
@@ -83,6 +94,12 @@ pub struct VariationRequest {
     #[serde(default)]
     pub input_constraints: String,
 }
+
+/// Note when the submission has several files (not supported in 1.2.0).
+pub const MULTI_FILE_SKIP: &str = "Der Variationstest ist bei mehreren Dateien noch nicht möglich.";
+/// Skip note when every test is a test program (issue #59): they call
+/// methods with values of their own, there is no input to vary.
+pub const TEST_PROGRAM_SKIP: &str = "Bei Testprogrammen gibt es keinen Variationstest.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,6 +160,12 @@ impl VariationResult {
 impl VariationRequest {
     /// Why the check cannot run at all (German), before anything starts.
     pub fn skip_reason(&self) -> Option<String> {
+        if self.student_files.len() > 1 || self.reference_files.len() > 1 {
+            return Some(MULTI_FILE_SKIP.into());
+        }
+        if !self.tests.is_empty() && self.tests.iter().all(|t| t.program.is_some()) {
+            return Some(TEST_PROGRAM_SKIP.into());
+        }
         let reference = self.reference_solution.as_deref().unwrap_or("");
         if reference.trim().is_empty() {
             return Some(
@@ -151,7 +174,7 @@ impl VariationRequest {
                     .into(),
             );
         }
-        if self.student_code.trim().is_empty() {
+        if self.student().trim().is_empty() {
             return Some("Kein Code zum Prüfen.".into());
         }
         if self.task_text.trim().is_empty() {
@@ -160,13 +183,22 @@ impl VariationRequest {
         if languages::get(&self.language).is_none() {
             return Some(format!("Unbekannte Sprache: {}", self.language));
         }
-        if self.student_code.len() > MAX_INPUT_BYTES || reference.len() > MAX_INPUT_BYTES {
+        if self.student().len() > MAX_INPUT_BYTES || reference.len() > MAX_INPUT_BYTES {
             return Some("Der Code ist zu groß für den Variationstest.".into());
         }
         if let Some(Err(e)) = self.compare_mode.map(|m| m.validate()) {
             return Some(e);
         }
         None
+    }
+
+    /// The student's code: the only file of `student_files`, else
+    /// `student_code`.
+    pub fn student(&self) -> &str {
+        match self.student_files.as_slice() {
+            [only] => &only.content,
+            _ => &self.student_code,
+        }
     }
 
     fn reference(&self) -> &str {
@@ -176,7 +208,7 @@ impl VariationRequest {
     /// Distinct test inputs (stdin form), at most [`MAX_TESTS`].
     fn test_inputs(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for t in &self.tests {
+        for t in self.tests.iter().filter(|t| t.program.is_none()) {
             let i = as_stdin(&t.input);
             if i.len() <= MAX_INPUT_BYTES && !out.contains(&i) && out.len() < MAX_TESTS {
                 out.push(i);
@@ -186,7 +218,9 @@ impl VariationRequest {
     }
 
     fn has_inputs(&self) -> bool {
-        self.tests.iter().any(|t| !t.input.trim().is_empty())
+        self.tests
+            .iter()
+            .any(|t| t.program.is_none() && !t.input.trim().is_empty())
     }
 }
 
@@ -1056,7 +1090,7 @@ async fn check_scenarios<L: Llm + Sync, E: Executor>(
                 ),
             )
         });
-        let student = substitute(&ctx.req.student_code, lang, changes);
+        let student = substitute(ctx.req.student(), lang, changes);
         let reference = substitute(ctx.req.reference(), lang, changes);
         let description = describe(changes, &student.idents);
         let replaceable = student
@@ -1181,7 +1215,7 @@ async fn check_inner<L: Llm + Sync, E: Executor>(
         reference: &reference,
     };
     let result = async {
-        if !ctx.compile(&student, &req.student_code).await?.ok {
+        if !ctx.compile(&student, req.student()).await?.ok {
             return Ok(VariationResult::skipped(
                 "Der Code lässt sich nicht übersetzen.",
             ));
@@ -1204,13 +1238,13 @@ async fn check_inner<L: Llm + Sync, E: Executor>(
 
     // Explanation only, never a decision.
     if result.state == VariationState::Failed
-        && req.student_code.chars().count() <= MAX_CODE_EXPLAIN_CHARS
+        && req.student().chars().count() <= MAX_CODE_EXPLAIN_CHARS
     {
         on_progress(AiProgress::new(Phase::Variation, "KI erklärt den Befund …"));
         let answer = ask::<L, ExplainAnswer>(
             llm,
             json_request(
-                explain_messages(&task, &req.language, &req.student_code, &result.findings),
+                explain_messages(&task, &req.language, req.student(), &result.findings),
                 explain_schema(),
                 EXPLAIN_TEMPERATURE,
             ),
@@ -1220,7 +1254,7 @@ async fn check_inner<L: Llm + Sync, E: Executor>(
         match answer {
             Err(AiError::Cancelled) => return Err(AiError::Cancelled),
             Ok(Some(a)) => {
-                if let Some((explanation, quote)) = validate_explanation(&req.student_code, &a) {
+                if let Some((explanation, quote)) = validate_explanation(req.student(), &a) {
                     result.explanation = Some(explanation);
                     result.explanation_quote = Some(quote);
                 }
@@ -1619,7 +1653,9 @@ mod tests {
             task_text: TASK.into(),
             language: "python".into(),
             student_code: student.into(),
+            student_files: Vec::new(),
             reference_solution: Some(REFERENCE.into()),
+            reference_files: Vec::new(),
             compare_mode: None,
             output_templates: Vec::new(),
             tests: vec![TestCase {
@@ -1627,6 +1663,7 @@ mod tests {
                 input: String::new(),
                 expected: String::new(),
                 origin: None,
+                program: None,
             }],
             input_format: String::new(),
             input_constraints: String::new(),
@@ -1767,6 +1804,62 @@ mod tests {
     }
 
     #[test]
+    fn test_programs_are_skipped() {
+        let mut req = request(MODULO);
+        for t in &mut req.tests {
+            t.program = Some("print(1)\n".into());
+        }
+        let model = scenario_model("[]", "x");
+        let (r, (opened, _)) = run_check(Some(&model), &req);
+        assert_eq!(r.state, VariationState::Skipped);
+        assert_eq!(r.note.as_deref(), Some(TEST_PROGRAM_SKIP));
+        assert_eq!(opened, 0);
+        assert!(model.calls.lock().unwrap().is_empty());
+        // Mixed: only the stdin tests count.
+        let mut req = request(MODULO);
+        let mut extra = req.tests[0].clone();
+        extra.input = "99\n".into();
+        extra.program = Some("print(1)\n".into());
+        req.tests.push(extra);
+        assert!(req.skip_reason().is_none());
+        assert!(!req.test_inputs().contains(&"99\n".to_string()));
+    }
+
+    #[test]
+    fn several_files_are_skipped_one_file_is_used() {
+        let mut req = request(MODULO);
+        req.student_code = String::new();
+        req.student_files = vec![
+            SourceFile::new("main.py", MODULO),
+            SourceFile::new("hilfe.py", "x = 1\n"),
+        ];
+        let model = scenario_model("[]", "x");
+        let (r, (opened, _)) = run_check(Some(&model), &req);
+        assert_eq!(r.state, VariationState::Skipped);
+        assert_eq!(r.note.as_deref(), Some(MULTI_FILE_SKIP));
+        assert_eq!(opened, 0);
+        assert!(model.calls.lock().unwrap().is_empty());
+        // One file counts like `studentCode`.
+        req.student_files.truncate(1);
+        assert_eq!(req.skip_reason(), None);
+        // A reference solution of several files (P4) is skipped as well.
+        req.reference_files = vec![
+            SourceFile::new("main.py", REFERENCE),
+            SourceFile::new("hilfe.py", "x = 1\n"),
+        ];
+        assert_eq!(req.skip_reason().as_deref(), Some(MULTI_FILE_SKIP));
+        req.reference_files.truncate(1);
+        assert_eq!(req.skip_reason(), None);
+        assert_eq!(req.student(), MODULO);
+        let json: VariationRequest = serde_json::from_str(
+            r#"{"taskText":"t","language":"python","studentCode":"x","tests":[]}"#,
+        )
+        .unwrap();
+        assert!(json.student_files.is_empty());
+        assert_eq!(json.student(), "x");
+    }
+
+    #[test]
     fn model_errors_skip_and_cancel_is_an_error() {
         let model = llm(|_: &ChatRequest| Err(AiError::Http("weg".into())));
         let (r, (opened, closed)) = run_check(Some(&model), &request(MODULO));
@@ -1858,6 +1951,7 @@ mod tests {
             input: "21\n".into(),
             expected: "42\n".into(),
             origin: None,
+            program: None,
         }];
         req.input_format = "eine Zahl n".into();
         let (r, _) = run_check(Some(&model), &req);
@@ -1897,6 +1991,7 @@ mod tests {
             input: "21\n".into(),
             expected: "42\n".into(),
             origin: Some(crate::runner::TestOrigin::Ai),
+            program: None,
         }];
         req.input_format = "eine Zahl n".into();
         let (r, _) = run_check(Some(&model()), &req);

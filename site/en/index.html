@@ -1,44 +1,30 @@
-<!-- page: {"title": "Code-Prüfer – check programming exercises locally", "description": "Free, open-source desktop app for Windows and macOS that checks Python and Java exercises against test cases, entirely on your own computer.", "nav": "en", "lang": "en", "fullTitle": true} -->
+<!-- page: {"title": "Code-Prüfer – test Python and Java exercises offline", "description": "Free, open-source app for Windows and macOS: tests Python and Java programming exercises offline against test cases, with optional local AI test generation.", "nav": "en", "lang": "en", "fullTitle": true} -->
 <section class="hero" aria-labelledby="hero-title">
   <div class="container hero-grid">
     <div>
-      <h1 id="hero-title">Check programming exercises on your own computer</h1>
+      <h1 id="hero-title">Test programming exercises on your own computer</h1>
       <p class="lead">
-        Code-Prüfer is a free desktop application for Windows and macOS that checks programming exercises
-        (<strong>Python</strong> and <strong>Java</strong>) locally against test cases.
+        Code-Prüfer is a free desktop application for Windows and macOS. It runs your <strong>Python</strong> or
+        <strong>Java</strong> program against test cases and shows you whether it works, for example for an
+        exercise sheet or homework. Made for school students, university students and teachers.
       </p>
       <ul class="facts" aria-label="At a glance">
         <li>free</li>
         <li>open source</li>
         <li>everything stays local</li>
+        <li>works offline</li>
       </ul>
       <div class="actions">
         <a class="button primary" href="#download">Download</a>
-        <a class="button" href="{{root}}doku/anleitung/" hreflang="de">Manual (German)</a>
+        <a class="button" href="#how-it-works">How it works</a>
       </div>
     </div>
     <figure class="shot">
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="{{root}}img/ergebnis-dunkel.webp">
-        <img src="{{root}}img/ergebnis-hell.webp" width="1280" height="800" alt="The Code-Prüfer window (German user interface): a Python program in the editor and the result “2 von 3 Tests bestanden” (2 of 3 tests passed) with a comparison of expected and actual output.">
+        <source media="(prefers-color-scheme: dark)" srcset="{{root}}img/ergebnis-dunkel-640.webp 640w, {{root}}img/ergebnis-dunkel-1280.webp 1280w, {{root}}img/ergebnis-dunkel.webp 2560w" sizes="(min-width: 1120px) 568px, (min-width: 960px) calc((100vw - 80px) * 0.55), calc(100vw - 32px)">
+        <img src="{{root}}img/ergebnis-hell-1280.webp" srcset="{{root}}img/ergebnis-hell-640.webp 640w, {{root}}img/ergebnis-hell-1280.webp 1280w, {{root}}img/ergebnis-hell.webp 2560w" sizes="(min-width: 1120px) 568px, (min-width: 960px) calc((100vw - 80px) * 0.55), calc(100vw - 32px)" width="1280" height="800" fetchpriority="high" alt="The Code-Prüfer window (German user interface): a Python program in the editor and the result “2 von 3 Tests bestanden” (2 of 3 tests passed) with a comparison of expected and actual output.">
       </picture>
     </figure>
-  </div>
-</section>
-
-<section class="section" aria-labelledby="about-title">
-  <div class="container prose">
-    <h2 id="about-title">About</h2>
-    <p>
-      Each program runs in an isolated Docker or Podman container without network access, and no code ever leaves
-      the computer. Optional AI features use a local model (llama.cpp) to suggest test cases.
-    </p>
-    <p>
-      The project is open source under the <a href="{{repo}}/blob/main/LICENSE">MIT License</a>. See the
-      <a href="{{root}}doku/code-signing-policy/">Code signing policy</a> for what is signed, the team roles and the
-      <a href="{{root}}doku/datenschutz/">privacy policy</a>.
-    </p>
-    <p>The user interface and the full manual are in German.</p>
   </div>
 </section>
 
@@ -80,6 +66,128 @@
         </p>
       </div>
     </div>
-    <p>Requirements: Docker Desktop or Podman. The optional AI needs at least 12&nbsp;GB of RAM.</p>
+    <p class="section-intro">There is no ready-made installer for Linux; you can build the app yourself (instructions in German: <a href="{{root}}doku/mitmachen/" hreflang="de">Mitmachen</a>).</p>
+  </div>
+</section>
+
+<section class="section" id="how-it-works" aria-labelledby="steps-title">
+  <div class="container">
+    <h2 id="steps-title">How it works</h2>
+    <p class="section-intro">Three steps from your code to the result.</p>
+    <ol class="steps">
+      <li>
+        <h3>Enter your code</h3>
+        <p>Write your Python or Java program in the editor or open files, a folder or a ZIP file. If you like, add the exercise text, also as a photo, PDF or Word file.</p>
+      </li>
+      <li>
+        <h3>Add test cases</h3>
+        <p>A test case says: “this is what someone types in” and “this is what the program should answer”. Write test cases yourself or generate them automatically with the local AI.</p>
+      </li>
+      <li>
+        <h3>Check</h3>
+        <p>One click on “Prüfen” (check) runs your program in an isolated container without internet access. For every test case you see whether it passed and, if not, exactly what was different.</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section class="section" id="features" aria-labelledby="features-title">
+  <div class="container">
+    <h2 id="features-title">Features</h2>
+    <div class="columns">
+      <div>
+        <h3>Testing</h3>
+        <ul class="checklist">
+          <li>Runs <strong>Python</strong> and <strong>Java</strong> programs that read input (for example with <code>input()</code>) and print output.</li>
+          <li>Line-by-line comparison of expected and actual output, including invisible spaces and line breaks.</li>
+          <li>A variation test checks whether your program is only right <em>by chance</em>: it changes the values and compares your result with a reference solution.</li>
+          <li>Each program runs in an isolated Podman container without network access and cannot change anything on your computer.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Local AI (optional)</h3>
+        <ul class="checklist">
+          <li>Generates test cases automatically from the exercise text, with an estimate of how reliable they are.</li>
+          <li>Reads exercise sheets (photo, PDF, Word) on your computer and helps with poorly scanned pages.</li>
+          <li>Runs entirely on your computer with an open model (llama.cpp). Nothing is sent to a server.</li>
+          <li>Whether your code is correct is always decided by actually running it, never by the AI.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="requirements" aria-labelledby="req-title">
+  <div class="container">
+    <h2 id="req-title">System requirements</h2>
+    <ul class="checklist prose">
+      <li>An up-to-date <strong>Windows 10 or 11</strong> (64-bit) or an up-to-date <strong>macOS</strong> (Apple Silicon or Intel).</li>
+      <li><strong>Podman</strong> (open source) runs the containers. On Windows the installer includes Podman and can install it for you without administrator rights (setting up WSL&nbsp;2 the first time does need them). On a Mac, install Podman from <a href="https://podman.io/">podman.io</a> first. Docker Desktop is no longer supported.</li>
+      <li>At least <strong>8&nbsp;GB of RAM</strong> and about <strong>10&nbsp;GB</strong> of free disk space; the optional AI needs at least <strong>12&nbsp;GB of RAM</strong> and downloads its model (about 4.4&nbsp;GB) once.</li>
+      <li>Internet only for installing, updates and the AI model. Checking your code works offline.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="section faq" id="faq" aria-labelledby="faq-title">
+  <div class="container">
+    <h2 id="faq-title">Frequently asked questions</h2>
+    <details>
+      <summary>Does Code-Prüfer cost anything?</summary>
+      <div><p>No. The app is free and open source under the MIT License. You may use, change and share it freely.</p></div>
+    </details>
+    <details>
+      <summary>Is my code sent to the internet?</summary>
+      <div><p>No. Everything runs on your computer, including the AI. There is no server your code is sent to, no user account, no usage statistics and no crash reports.</p></div>
+    </details>
+    <details>
+      <summary>Which programming languages are supported?</summary>
+      <div><p>Python and Java. Your program reads input from the keyboard (for example with <code>input()</code>) and prints its result (for example with <code>print()</code>). That is exactly what Code-Prüfer checks.</p></div>
+    </details>
+    <details>
+      <summary>Does it work offline?</summary>
+      <div><p>Yes. Testing your program does not need the internet. You only need it for installing (including the one-time setup of the Podman machine), for updates and once for downloading the AI model.</p></div>
+    </details>
+    <details>
+      <summary>Why do I need Podman?</summary>
+      <div><p>Your program runs in a so-called container, a kind of “mini computer inside your computer”. Inside it, the program has no internet access and cannot change anything on your computer. Podman is the program that starts these containers. Code-Prüfer uses Podman; Docker Desktop is no longer supported.</p></div>
+    </details>
+    <details>
+      <summary>Why does Windows warn me during installation?</summary>
+      <div><p>The installer is not code-signed yet, so Windows does not know the file and shows a warning. Choose “More info” → “Run anyway” to continue. Details (in German): <a href="{{root}}doku/warnung-beim-installieren/" hreflang="de">Warum warnt Windows bzw. macOS?</a></p></div>
+    </details>
+    <details>
+      <summary>Do I need the AI?</summary>
+      <div><p>No. The AI is optional and needs at least 12&nbsp;GB of RAM. You can always write test cases yourself.</p></div>
+    </details>
+    <details>
+      <summary>Is my code saved?</summary>
+      <div><p>No. Code, exercise and test cases are gone when you close the app. Copy your code into a file of your own first if you want to keep it.</p></div>
+    </details>
+    <details>
+      <summary>Does it work on a school computer?</summary>
+      <div><p>On Windows, Code-Prüfer installs Podman for your user account without administrator rights. WSL&nbsp;2, which Podman needs on Windows, does require administrator rights the first time it is set up. Not everyone has those on a school computer; in that case, please ask your IT support.</p></div>
+    </details>
+    <details>
+      <summary>Is the app available in English?</summary>
+      <div><p>Not yet. The user interface and the full manual are in German. This page summarises the most important points in English.</p></div>
+    </details>
+    <details>
+      <summary>Something doesn’t work. Where can I get help?</summary>
+      <div><p>Many solutions are in the manual (German) under <a href="{{root}}doku/anleitung/#7-häufige-probleme-und-lösungen" hreflang="de">Häufige Probleme und Lösungen</a>. You can report bugs and wishes as an <a href="{{repo}}/issues">issue on GitHub</a>, in English or German.</p></div>
+    </details>
+  </div>
+</section>
+
+<section class="section" id="about" aria-labelledby="about-title">
+  <div class="container prose">
+    <h2 id="about-title">About</h2>
+    <p>
+      Code-Prüfer is a private, non-commercial open-source project under the
+      <a href="{{repo}}/blob/main/LICENSE">MIT License</a>. See the
+      <a href="{{root}}doku/code-signing-policy/">Code signing policy</a> for what is signed and the team roles, and the
+      <a href="{{root}}doku/datenschutz/">privacy policy</a> for which connections the app makes.
+    </p>
+    <p>The user interface and the full manual are in German: <a href="{{root}}doku/anleitung/" hreflang="de">Anleitung zum Code-Prüfer</a>.</p>
   </div>
 </section>

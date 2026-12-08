@@ -132,7 +132,7 @@ Diff-Tönungen (≥ 12:1). Rahmen von Eingabefeldern erreichen ≥ 3:1
   `--color-text-muted` (Hover: `surface-hover`, Text). Nur das Zahnrad;
   Name über `aria-label` und gleichlautenden Tooltip (`title`).
 - **Kompakt** (`button.compact`, `.note button`): 26 px hoch, 12 px – für
-  Aktionen innerhalb einer Statuszeile („Docker Desktop starten“,
+  Aktionen innerhalb einer Statuszeile („Podman starten“,
   „Erneut prüfen“).
 - Deaktiviert: 50 % Deckkraft, Cursor `not-allowed`; Grund steht im Tooltip
   bzw. daneben als gedämpfter Text.
@@ -180,17 +180,21 @@ empfohlen) mit Akzentrahmen; `passed`/`timeout`/`failed` mit 6-px-Punkt.
 
 ### Kopfzeile
 Nur drei Dinge: **App-Name** (Untertitel ab 1100 px), **Engine-Status**
-(Punkt + kurzer Text, z. B. „Docker Desktop 28.3.2 läuft“; ist die Engine
-gestoppt, direkt daneben kompakt „<Engine> starten“) und rechts das
+(Punkt + kurzer Text, z. B. „Podman 6.2.1 läuft“; ist Podman
+gestoppt, direkt daneben kompakt „Podman starten“) und rechts das
 **Zahnrad** (`aria-label`/Tooltip „Einstellungen“, `aria-haspopup="dialog"`).
-Alles Weitere – Farbschema, Engine-Auswahl, „Images aktualisieren“,
+Alles Weitere – Farbschema, Podman-Status, „Images aktualisieren“,
 KI-Modell – liegt in den Einstellungen. Die Kopfzeile bricht nie um.
 
 ### Hinweise unter der Kopfzeile
 Was Aufmerksamkeit braucht, wird **nicht** in den Einstellungen versteckt:
-Engine fehlt (mit Download-Links, „Erneut prüfen“, „Engine wählen …“),
-Engine gestoppt bzw. Start fehlgeschlagen, Engine wird gestartet,
-`DOCKER_HOST`-Warnung (tcp/http) und fehlgeschlagene Image-Vorbereitung.
+Podman fehlt (Windows: Knopf „Podman installieren“, macOS: Link podman.io;
+„Erneut prüfen“), einmaliger Hinweis „Ab 1.2.0 nutzt der Code-Prüfer Podman.“
+(„Verstanden“), Podman gestoppt bzw. Start fehlgeschlagen, Podman wird
+gestartet bzw. installiert, `CONTAINER_HOST`/`DOCKER_HOST`-Warnung (tcp/http),
+fehlgeschlagene Image-Vorbereitung und fehlende Container-Grenzen (Fehlerzeile mit
+„Podman-Umgebung reparieren …“; die Rückfrage erscheint inline in derselben Zeile:
+Erklärung, „Jetzt neu anlegen“ (`attention`) und „Abbrechen“).
 Je Hinweis eine `.note`-Zeile in 13 px über volle Breite, darunter eine
 leise Haarlinie; ohne Hinweis entfällt die Zeile ganz.
 
@@ -216,9 +220,10 @@ Einzige erhöhte Fläche: `overlay`, Haarlinie, Radius 8 px,
 **Einstellungen** – Abschnitte mit Überschrift (14 px, 600), getrennt
 durch leise Haarlinien; Zeile = Beschriftung links, Bedienelement rechts:
 1. *Darstellung*: Farbschema System · Hell · Dunkel (Segment-Umschalter).
-2. *Container-Engine*: Auswahl Docker Desktop/Podman (gesperrt während
-   Prüfung/KI), Statuszeile, „<Engine> starten“ / „Erneut prüfen“ bei
-   Bedarf, „Images aktualisieren“ mit Fortschritt/Ergebnis, Download-Links.
+2. *Container-Engine (Podman)*: Statuszeile, „Podman starten“ / „Erneut
+   prüfen“ bzw. „Podman installieren“ bei Bedarf, „Images aktualisieren“ mit
+   Fortschritt/Ergebnis, kurzer Hinweis (`.setting-hint`) und „Podman-Umgebung
+   reparieren …“ mit derselben Inline-Rückfrage.
 3. *KI-Modell*: Punkt + gewähltes Modell bzw. „kein Modell eingerichtet“,
    „KI-Modell verwalten …“.
 4. *Updates*: „Installierte Version“, „Automatisch suchen“ Täglich · Wöchentlich ·

@@ -1,13 +1,18 @@
 //! Runs a submission against its test cases inside a sandbox container.
 
+pub mod api_hints;
 pub mod cleanup;
 pub mod compare;
 pub mod docker;
 pub mod images;
 pub mod java;
 pub mod languages;
+pub mod project;
 pub mod prompt_tolerance;
+pub mod python;
+pub mod sources;
 pub mod template;
+pub mod test_program;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +21,9 @@ use compare::{
     CompareMode, DiffLine,
 };
 use docker::{PullProgress, Sandbox, STDIN_FILE};
+use project::BuildPlan;
 use prompt_tolerance::{matches_ignoring_prompts, prompt_budget};
+use sources::SourceFile;
 use template::OutputTemplate;
 
 /// Maximum accepted size of source code and of a single test input/expectation.
@@ -28,9 +35,7 @@ pub const MAX_TESTS: usize = 50;
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
     /// Carries the German reason (timeout or no connection).
-    #[error(
-        "Keine laufende Container-Engine gefunden ({0}). Bitte Docker Desktop oder Podman starten."
-    )]
+    #[error("Keine laufende Container-Engine gefunden ({0}). Bitte Podman starten.")]
     NoEngine(String),
     #[error("Unbekannte Sprache: {0}")]
     UnknownLanguage(String),
@@ -55,8 +60,21 @@ pub enum RunnerError {
     /// nicht vorhanden …“) instead of bollard's English text.
     #[error("Fehler der Container-Engine: {}", docker::describe_error(.0))]
     Docker(#[from] bollard::errors::Error),
+    /// The engine cannot set the sandbox's resource limits (German message
+    /// from [`docker::limits_message`]). Not recoverable by a restart; the
+    /// limits are never left out.
+    #[error("{0}")]
+    Limits(String),
     #[error("{0}")]
     Other(String),
+    /// Processes of a test case could not be ended, so later test cases
+    /// would not run in a clean sandbox (detail from
+    /// [`docker::kill_outcome`]).
+    #[error(
+        "Prozesse eines Testfalls ließen sich im Prüf-Container nicht beenden ({0}). Die \
+         weiteren Tests wurden nicht ausgeführt, damit sie nicht verfälscht werden."
+    )]
+    Isolation(String),
 }
 
 impl RunnerError {
@@ -84,6 +102,10 @@ pub struct TestCase {
     /// Where the test comes from; `None` = written by hand (strict).
     #[serde(default)]
     pub origin: Option<TestOrigin>,
+    /// Test program (see [`test_program`]): run instead of feeding `input`
+    /// to the submission's start; `expected` is the program's output.
+    #[serde(default)]
+    pub program: Option<String>,
 }
 
 /// Origin of a test case (`"ai"` in JSON).
@@ -99,7 +121,17 @@ pub enum TestOrigin {
 #[serde(rename_all = "camelCase")]
 pub struct RunRequest {
     pub language: String,
+    /// Single-file submission (older frontends); ignored if `files` is set.
+    #[serde(default)]
     pub code: String,
+    /// The submission as files with relative paths (packages, modules);
+    /// empty = `code` as one file (Python `main.py`, Java `<Klasse>.java`).
+    #[serde(default)]
+    pub files: Vec<SourceFile>,
+    /// Start class (Java, qualified) or start file (Python); `None` =
+    /// automatic.
+    #[serde(default)]
+    pub entry: Option<String>,
     pub tests: Vec<TestCase>,
     /// Ignore trailing whitespace per line and trailing newlines (default on).
     /// Only used without `compare_mode`.
@@ -139,8 +171,8 @@ pub struct CollectedOutputs {
 /// " Für Entwickler: …" part of [`RunnerError::ImageMissing`] (debug builds).
 pub fn dev_build_hint(lang: &languages::LanguageConfig) -> String {
     format!(
-        " Für Entwickler: das Image im Projektordner lokal bauen mit docker build -t {} \
-         images/{} (bei Podman „podman build …“) und danach erneut auf „Prüfen“ klicken.",
+        " Für Entwickler: das Image im Projektordner lokal bauen mit podman build -t {} \
+         images/{} und danach erneut auf „Prüfen“ klicken.",
         lang.local_image, lang.id
     )
 }
@@ -164,6 +196,9 @@ pub enum TestStatus {
     /// Passed, but the variation check showed that the program is only
     /// right for the given values (set by the frontend, `check_variations`).
     WrongLogic,
+    /// The test program does not fit the submission (missing class or
+    /// method, other signature; see [`api_hints`]) or is itself broken.
+    ApiMismatch,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -207,6 +242,9 @@ pub struct TestResult {
     pub only_trailing_whitespace_differs: bool,
     /// Passed only because these input prompts were ignored (AI tests only).
     pub prompts_ignored: Vec<String>,
+    /// The test program of the test (see [`TestCase::program`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
 }
 
 /// German message when [`RunRequest::forbid_trailing_newline`] rejects an output.
@@ -225,6 +263,12 @@ pub struct RunReport {
     pub tests: Vec<TestResult>,
     pub passed: usize,
     pub total: usize,
+    /// The class/file that was started (or would have been).
+    pub entry: Option<String>,
+    /// Paths of the source files in the container.
+    pub files: Vec<String>,
+    /// German warnings about the files (e.g. package and folder differ).
+    pub warnings: Vec<String>,
 }
 
 /// Progress events for the UI.
@@ -276,7 +320,103 @@ pub async fn prepare(
 ) -> Result<String, RunnerError> {
     // Left-overs of crashed runs; failures do not block the run.
     let _ = docker::remove_orphans(docker, docker::ORPHAN_AGE).await;
-    images::ensure_image(docker, lang, on_progress).await
+    let image = images::ensure_image(docker, lang, on_progress).await?;
+    if !LIMITS_CHECKED.load(std::sync::atomic::Ordering::SeqCst) {
+        on_progress(Progress::Phase {
+            message: "Prüfe die Grenzen der Prüf-Container …".into(),
+        });
+        probe_limits(docker, &image).await?;
+    }
+    Ok(image)
+}
+
+/// A probe container with exactly the sandbox's limits started once since
+/// the app (or the last repair) started; see [`probe_limits`].
+static LIMITS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The decisive check whether the engine can apply the sandbox's resource
+/// limits (memory, pids, cpu): starts and removes one sandbox container
+/// from `image` (same configuration as every check, so the same limits).
+/// `podman info` is only used as extra diagnosis in the message, because
+/// it can report no controllers for setups that work. A missing limit is
+/// [`RunnerError::Limits`]; the limits are never left out.
+///
+/// Starting is not enough: rootless Podman on cgroup v1 only warns
+/// („Resource limits are not supported and ignored on cgroups V1 rootless
+/// systems“) and starts the container without limits. So the probe also
+/// reads the memory limit inside the container (cgroup v2 `memory.max`,
+/// else v1 `memory.limit_in_bytes`) and requires the sandbox's value.
+pub async fn probe_limits(docker: &bollard::Docker, image: &str) -> Result<(), RunnerError> {
+    let sandbox = Sandbox::create(docker, image).await?;
+    let mut seen = Vec::new();
+    for file in MEMORY_LIMIT_FILES {
+        match sandbox.exec(&["cat", file], PROBE_TIMEOUT).await {
+            Ok(out) if out.exit_code == Some(0) => {
+                seen.push(format!("{file} = {}", out.stdout.trim()));
+                if memory_limit_applied(&out.stdout) {
+                    sandbox.remove().await;
+                    LIMITS_CHECKED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                sandbox.remove().await;
+                return Err(e);
+            }
+        }
+    }
+    sandbox.remove().await;
+    let detail = if seen.is_empty() {
+        "Speichergrenze im Prüf-Container nicht lesbar (memory.max fehlt)".to_string()
+    } else {
+        format!(
+            "Speichergrenze im Prüf-Container nicht wirksam: {}",
+            seen.join(", ")
+        )
+    };
+    let diagnosis = crate::engine::podman_info_summary().await;
+    Err(RunnerError::Limits(docker::limits_message(
+        &detail,
+        diagnosis.as_deref(),
+    )))
+}
+
+/// Memory limit files inside the container: cgroup v2, then v1.
+const MEMORY_LIMIT_FILES: [&str; 2] = [
+    "/sys/fs/cgroup/memory.max",
+    "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+];
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether a memory limit file shows the sandbox's limit (at most
+/// [`docker::MEMORY_BYTES`]); „max“ or a huge value means no limit. Pure.
+pub fn memory_limit_applied(content: &str) -> bool {
+    content
+        .trim()
+        .parse::<i64>()
+        .is_ok_and(|v| v > 0 && v <= docker::MEMORY_BYTES)
+}
+
+/// [`probe_limits`] with the image of the first language if it is already
+/// in the engine (never pulls; at app start only bundled archives are
+/// loaded). `Ok(false)`: no image to probe with.
+pub async fn probe_present_image(docker: &bollard::Docker) -> Result<bool, RunnerError> {
+    let Some(lang) = languages::LANGUAGES.first() else {
+        return Ok(false);
+    };
+    let image = lang
+        .image_override()
+        .unwrap_or_else(|| lang.default_image.to_string());
+    if docker.inspect_image(&image).await.is_err() {
+        return Ok(false);
+    }
+    probe_limits(docker, &image).await.map(|()| true)
+}
+
+/// Forgets an earlier successful probe (after a repair of the engine).
+pub fn reset_limits_probe() {
+    LIMITS_CHECKED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Makes sure the image exists and starts a fresh sandbox container. The
@@ -290,6 +430,14 @@ async fn start_sandbox(
     on_progress(Progress::Phase {
         message: "Starte Container …".into(),
     });
+    if docker::sandbox_slots().available_permits() == 0 {
+        on_progress(Progress::Phase {
+            message: format!(
+                "Warte auf einen freien Prüf-Container (höchstens {} gleichzeitig) …",
+                docker::MAX_SANDBOXES
+            ),
+        });
+    }
     let sandbox = Sandbox::create(docker, &image).await?;
     Ok((sandbox, image))
 }
@@ -305,17 +453,27 @@ pub async fn run_submission(
     run_submission_with(&docker, req, on_progress).await
 }
 
-fn validate_request(req: &RunRequest) -> Result<&'static languages::LanguageConfig, RunnerError> {
+/// Checks the request without the engine (limits, paths, start) and
+/// plans the build.
+fn validate_request(
+    req: &RunRequest,
+) -> Result<(&'static languages::LanguageConfig, BuildPlan), RunnerError> {
     let lang = language(&req.language)?;
     check_limits(
         &req.code,
-        req.tests
-            .iter()
-            .flat_map(|t| [t.input.as_str(), t.expected.as_str()]),
+        req.tests.iter().flat_map(|t| {
+            [
+                t.input.as_str(),
+                t.expected.as_str(),
+                t.program.as_deref().unwrap_or(""),
+            ]
+        }),
         req.tests.len(),
     )?;
     req.mode().validate().map_err(RunnerError::Other)?;
-    Ok(lang)
+    let files = sources::normalize(lang, &req.code, &req.files)?;
+    let plan = project::plan(lang, &files, req.entry.as_deref())?;
+    Ok((lang, plan))
 }
 
 /// Runs a submission on an engine that is already connected.
@@ -324,11 +482,10 @@ pub async fn run_submission_with(
     req: RunRequest,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<RunReport, RunnerError> {
-    let lang = validate_request(&req)?;
-    let hint = languages::precheck(lang, &req.code);
+    let (lang, plan) = validate_request(&req)?;
 
     let (sandbox, image) = start_sandbox(docker, lang, &mut on_progress).await?;
-    let result = run_in_sandbox(&sandbox, lang, &req, &mut on_progress).await;
+    let result = run_in_sandbox(&sandbox, lang, &plan, &req, &mut on_progress).await;
     sandbox.remove().await;
 
     let (compile, compile_ok, tests) = result?;
@@ -336,15 +493,20 @@ pub async fn run_submission_with(
         .iter()
         .filter(|t| t.status == TestStatus::Passed)
         .count();
+    // Test programs need no start: the hint only matters for stdin tests.
+    let needs_start = req.tests.is_empty() || req.tests.iter().any(|t| t.program.is_none());
     Ok(RunReport {
         language: lang.id.to_string(),
         image,
         compile,
         compile_ok,
-        hint: if compile_ok { None } else { hint },
+        hint: plan.hint.clone().filter(|_| !compile_ok || needs_start),
         total: req.tests.len(),
         passed,
         tests,
+        files: plan.targets(),
+        entry: plan.entry,
+        warnings: plan.warnings,
     })
 }
 
@@ -415,8 +577,34 @@ pub async fn run_program(
 pub struct SandboxSession {
     sandbox: Sandbox,
     lang: &'static languages::LanguageConfig,
-    /// Entry point of the last compiled program (Java: class to start).
-    entry: std::sync::Mutex<languages::EntryPoint>,
+    /// Run command of the last compiled program.
+    run_cmd: std::sync::Mutex<Vec<String>>,
+    /// What test programs need to know about the last compiled program.
+    programs: std::sync::Mutex<test_program::Context>,
+}
+
+/// Result of [`SandboxSession::compile_detailed`].
+#[derive(Debug, Clone)]
+pub struct Compiled {
+    pub output: Option<StepOutput>,
+    /// The compiler accepted the code.
+    pub compiled: bool,
+    /// Compiled and has a start (main class / start file): stdin runs work.
+    pub startable: bool,
+}
+
+/// A test program run against the compiled program of a session.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramOutcome {
+    /// The test program compiled together with the program (Python: no
+    /// syntax error) and could be started.
+    pub compiled: bool,
+    /// Compiler output of the test program (also the German reason when
+    /// it could not be planned).
+    pub compile: Option<StepOutput>,
+    /// Output of the run (`None` if it did not compile).
+    pub output: Option<StepOutput>,
 }
 
 impl SandboxSession {
@@ -429,21 +617,93 @@ impl SandboxSession {
         Ok(Self {
             sandbox: Sandbox::create(docker, image).await?,
             lang,
-            entry: std::sync::Mutex::new(lang.entry("").0),
+            // As before 1.2.0: without a compiled program the default name
+            // is started (and fails like any missing program).
+            run_cmd: std::sync::Mutex::new(default_run_cmd(lang)),
+            programs: std::sync::Mutex::new(test_program::Context::default()),
         })
     }
 
-    /// Writes `code` (replacing an earlier program) and compiles it.
+    /// Single-file form of [`SandboxSession::compile_files`] (`code` named
+    /// as in [`sources::normalize`]).
     pub async fn compile(
         &self,
         code: &str,
         on_progress: &mut impl FnMut(Progress),
     ) -> Result<(Option<StepOutput>, bool), RunnerError> {
+        self.compile_files(code, &[], None, on_progress).await
+    }
+
+    /// Replaces an earlier program (the work folder is emptied first) by
+    /// `files` (or `code` if `files` is empty) and compiles it; `entry` as
+    /// in [`RunRequest::entry`].
+    pub async fn compile_files(
+        &self,
+        code: &str,
+        files: &[SourceFile],
+        entry: Option<&str>,
+        on_progress: &mut impl FnMut(Progress),
+    ) -> Result<(Option<StepOutput>, bool), RunnerError> {
+        let c = self
+            .compile_detailed(code, files, entry, on_progress)
+            .await?;
+        Ok((c.output, c.startable))
+    }
+
+    /// Like [`SandboxSession::compile_files`], but tells apart "compiled"
+    /// and "can be started": test programs (see [`run_programs`]) only need
+    /// the former (e.g. a class without `main`).
+    ///
+    /// [`run_programs`]: SandboxSession::run_programs
+    pub async fn compile_detailed(
+        &self,
+        code: &str,
+        files: &[SourceFile],
+        entry: Option<&str>,
+        on_progress: &mut impl FnMut(Progress),
+    ) -> Result<Compiled, RunnerError> {
         check_limits(code, [], 0)?;
-        let (output, ok, entry) =
-            compile_in_sandbox(&self.sandbox, self.lang, code, on_progress).await?;
-        *self.entry.lock().unwrap_or_else(|e| e.into_inner()) = entry;
-        Ok((output, ok))
+        let files = sources::normalize(self.lang, code, files)?;
+        let plan = project::plan(self.lang, &files, entry)?;
+        let (output, compiled) =
+            compile_in_sandbox(&self.sandbox, self.lang, &plan, on_progress).await?;
+        *self.programs.lock().unwrap_or_else(|e| e.into_inner()) =
+            test_program::context(self.lang, &plan);
+        let startable = compiled && plan.hint.is_none();
+        *self.run_cmd.lock().unwrap_or_else(|e| e.into_inner()) = plan.run;
+        Ok(Compiled {
+            output,
+            compiled,
+            startable,
+        })
+    }
+
+    /// Compiles and runs every test program against the compiled program
+    /// (each in a fresh process, see [`test_program`]).
+    pub async fn run_programs(
+        &self,
+        programs: &[String],
+        on_progress: &mut impl FnMut(Progress),
+    ) -> Result<Vec<ProgramOutcome>, RunnerError> {
+        check_limits("", programs.iter().map(String::as_str), programs.len())?;
+        let ctx = self
+            .programs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut out = Vec::with_capacity(programs.len());
+        for (index, program) in programs.iter().enumerate() {
+            on_progress(Progress::Phase {
+                message: format!("Testprogramm {} von {} …", index + 1, programs.len()),
+            });
+            let r = run_test_program(&self.sandbox, self.lang, &ctx, index, program).await?;
+            out.push(ProgramOutcome {
+                compiled: r.compiled,
+                compile: r.compile,
+                output: r.output.map(StepOutput::from),
+            });
+        }
+        Ok(out)
     }
 
     /// Runs the compiled program once per input.
@@ -453,14 +713,18 @@ impl SandboxSession {
         on_progress: &mut impl FnMut(Progress),
     ) -> Result<Vec<StepOutput>, RunnerError> {
         check_limits("", inputs.iter().map(String::as_str), inputs.len())?;
-        let entry = self.entry.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let run_cmd = self
+            .run_cmd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut outputs = Vec::with_capacity(inputs.len());
         for (index, input) in inputs.iter().enumerate() {
             on_progress(Progress::Phase {
                 message: format!("Eingabe {} von {} …", index + 1, inputs.len()),
             });
             outputs.push(
-                run_input(&self.sandbox, self.lang, &entry, input)
+                run_input(&self.sandbox, self.lang, &run_cmd, input)
                     .await?
                     .into(),
             );
@@ -474,51 +738,136 @@ impl SandboxSession {
     }
 }
 
-/// Writes the source file (named after the entry point, e.g. the Java
-/// class) and compiles it (if the language has a compile step). Returns
-/// the compiler output, whether the program can run (compiled and has an
-/// entry point, see [`languages::precheck`]) and the entry point.
+/// Run command of an empty single-file program (Python `main.py`, Java
+/// `Main`).
+fn default_run_cmd(lang: &languages::LanguageConfig) -> Vec<String> {
+    sources::normalize(lang, "", &[])
+        .and_then(|files| project::plan(lang, &files, None))
+        .map(|p| p.run)
+        .unwrap_or_default()
+}
+
+/// Empties the work folder (no class files or modules of an earlier
+/// program may survive), writes the source files of `plan` and compiles
+/// them (if the language has a compile step). Returns the compiler output
+/// and whether the compiler accepted the code; whether it can also be
+/// started is up to the caller ([`BuildPlan::hint`]).
 async fn compile_in_sandbox(
     sandbox: &Sandbox,
     lang: &languages::LanguageConfig,
-    code: &str,
+    plan: &BuildPlan,
     on_progress: &mut impl FnMut(Progress),
-) -> Result<(Option<StepOutput>, bool, languages::EntryPoint), RunnerError> {
-    let (entry, hint) = lang.entry(code);
-    let source_path = format!("{}/{}", docker::WORK_DIR, lang.source_file_for(&entry));
-    sandbox
-        .write_file(&source_path, normalize_newlines(code).as_bytes())
-        .await?;
+) -> Result<(Option<StepOutput>, bool), RunnerError> {
+    sandbox.clear_work_dir().await?;
+    let files: Vec<(String, &[u8])> = plan
+        .files
+        .iter()
+        .map(|(path, content)| (format!("{}/{path}", docker::WORK_DIR), content.as_bytes()))
+        .collect();
+    sandbox.write_files(&files).await?;
 
-    let Some(cmd) = lang.compile_cmd else {
-        return Ok((None, hint.is_none(), entry));
+    let Some(cmd) = &plan.compile else {
+        return Ok((None, true));
     };
     on_progress(Progress::Phase {
         message: "Kompiliere …".into(),
     });
-    let cmd = lang.command(cmd, &entry);
     let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
     let out = sandbox
         .exec_with_stdin_file(&cmd, None, lang.compile_timeout)
         .await?;
-    // Without an entry point there is nothing to start, even if javac
-    // accepted the code (the hint explains why).
-    let ok = !out.timed_out && out.exit_code == Some(0) && hint.is_none();
-    Ok((Some(StepOutput::from(out)), ok, entry))
+    let ok = !out.timed_out && out.exit_code == Some(0);
+    Ok((Some(StepOutput::from(out)), ok))
 }
 
-/// Runs the compiled program once with `input` as stdin.
+/// Result of [`run_test_program`].
+struct ProgramRun {
+    compiled: bool,
+    /// Compiler output, or the German reason why the program could not be
+    /// planned (as stderr).
+    compile: Option<StepOutput>,
+    output: Option<docker::ExecOutput>,
+    /// Path of the program in the container (for [`api_hints::python`]).
+    program_path: String,
+}
+
+/// A step output carrying only a German message (as stderr).
+fn message_output(message: String) -> StepOutput {
+    StepOutput {
+        stdout: String::new(),
+        stderr: message,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        exit_code: None,
+        timed_out: false,
+        duration_ms: 0,
+    }
+}
+
+/// Writes, compiles and runs test program `index` against the compiled
+/// submission (stdin empty).
+async fn run_test_program(
+    sandbox: &Sandbox,
+    lang: &languages::LanguageConfig,
+    ctx: &test_program::Context,
+    index: usize,
+    program: &str,
+) -> Result<ProgramRun, RunnerError> {
+    let prepared = match test_program::prepare(lang, ctx, index, program) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(ProgramRun {
+                compiled: false,
+                compile: Some(message_output(e)),
+                output: None,
+                program_path: String::new(),
+            })
+        }
+    };
+    let files: Vec<(String, &[u8])> = prepared
+        .files
+        .iter()
+        .map(|(p, c)| (p.clone(), c.as_bytes()))
+        .collect();
+    sandbox.write_files(&files).await?;
+    let cmd: Vec<&str> = prepared.compile.iter().map(String::as_str).collect();
+    let compiled = sandbox
+        .exec_with_stdin_file(&cmd, None, lang.compile_timeout)
+        .await?;
+    let ok = !compiled.timed_out && compiled.exit_code == Some(0);
+    let compile = Some(StepOutput::from(compiled));
+    if !ok {
+        return Ok(ProgramRun {
+            compiled: false,
+            compile,
+            output: None,
+            program_path: prepared.program_path,
+        });
+    }
+    let cmd: Vec<&str> = prepared.run.iter().map(String::as_str).collect();
+    let output = sandbox
+        .exec_with_stdin_file(&cmd, None, lang.run_timeout)
+        .await?;
+    Ok(ProgramRun {
+        compiled: true,
+        compile,
+        output: Some(output),
+        program_path: prepared.program_path,
+    })
+}
+
+/// Runs the compiled program (`run_cmd` from the plan) once with `input`
+/// as stdin.
 async fn run_input(
     sandbox: &Sandbox,
     lang: &languages::LanguageConfig,
-    entry: &languages::EntryPoint,
+    run_cmd: &[String],
     input: &str,
 ) -> Result<docker::ExecOutput, RunnerError> {
     sandbox
         .write_file(STDIN_FILE, normalize_newlines(input).as_bytes())
         .await?;
-    let cmd = lang.command(lang.run_cmd, entry);
-    let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    let cmd: Vec<&str> = run_cmd.iter().map(String::as_str).collect();
     sandbox
         .exec_with_stdin_file(&cmd, Some(STDIN_FILE), lang.run_timeout)
         .await
@@ -529,27 +878,71 @@ type SandboxResult = (Option<StepOutput>, bool, Vec<TestResult>);
 async fn run_in_sandbox(
     sandbox: &Sandbox,
     lang: &languages::LanguageConfig,
+    plan: &BuildPlan,
     req: &RunRequest,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<SandboxResult, RunnerError> {
-    let (compile, compile_ok, entry) =
-        compile_in_sandbox(sandbox, lang, &req.code, on_progress).await?;
-    if !compile_ok {
+    let (compile, compiled) = compile_in_sandbox(sandbox, lang, plan, on_progress).await?;
+    let startable = compiled && plan.hint.is_none();
+    let has_programs = req.tests.iter().any(|t| t.program.is_some());
+    // Test programs only need compiled code (e.g. a class without main).
+    if !startable && !(compiled && has_programs) {
         return Ok((compile, false, Vec::new()));
     }
 
     let mode = req.mode();
+    let programs = test_program::context(lang, plan);
     let mut results = Vec::with_capacity(req.tests.len());
+    // Set once left-over processes could not be ended: the remaining tests
+    // are not run in the no longer clean sandbox.
+    let mut isolation: Option<String> = None;
     for (index, test) in req.tests.iter().enumerate() {
-        on_progress(Progress::Phase {
-            message: format!("Test {} von {} …", index + 1, req.tests.len()),
-        });
         let name = if test.name.trim().is_empty() {
             format!("Test {}", index + 1)
         } else {
             test.name.clone()
         };
-        let mut result = match run_input(sandbox, lang, &entry, &test.input).await {
+        if let Some(message) = &isolation {
+            results.push(TestResult {
+                program: test.program.clone(),
+                ..error_result(index, name, message.clone())
+            });
+            continue;
+        }
+        on_progress(Progress::Phase {
+            message: format!("Test {} von {} …", index + 1, req.tests.len()),
+        });
+        if let Some(program) = &test.program {
+            let result = match run_test_program(sandbox, lang, &programs, index, program).await {
+                Ok(run) => evaluate_program(
+                    index,
+                    name,
+                    run,
+                    &test.expected,
+                    &mode,
+                    req.forbid_trailing_newline,
+                    lang,
+                ),
+                Err(e) => {
+                    if matches!(e, RunnerError::Isolation(_)) {
+                        isolation = Some(e.to_string());
+                    }
+                    error_result(index, name, e.to_string())
+                }
+            };
+            results.push(TestResult {
+                program: Some(program.clone()),
+                ..result
+            });
+            continue;
+        }
+        if !startable {
+            // Compiled for the test programs, but nothing to start.
+            let hint = plan.hint.clone().unwrap_or_default();
+            results.push(error_result(index, name, format!("Nicht startbar: {hint}")));
+            continue;
+        }
+        let mut result = match run_input(sandbox, lang, &plan.run, &test.input).await {
             Ok(out) => evaluate(
                 index,
                 name,
@@ -559,16 +952,12 @@ async fn run_in_sandbox(
                 req.forbid_trailing_newline,
                 lang,
             ),
-            Err(e) => TestResult {
-                index,
-                name,
-                status: TestStatus::Error,
-                output: None,
-                diff: Vec::new(),
-                message: Some(e.to_string()),
-                only_trailing_whitespace_differs: false,
-                prompts_ignored: Vec::new(),
-            },
+            Err(e) => {
+                if matches!(e, RunnerError::Isolation(_)) {
+                    isolation = Some(e.to_string());
+                }
+                error_result(index, name, e.to_string())
+            }
         };
         let cleaned = if test.origin == Some(TestOrigin::Ai) {
             tolerate_prompts(
@@ -585,6 +974,93 @@ async fn run_in_sandbox(
         results.push(result);
     }
     Ok((compile, true, results))
+}
+
+/// A test that could not run (sandbox failure, nothing to start).
+fn error_result(index: usize, name: String, message: String) -> TestResult {
+    TestResult {
+        index,
+        name,
+        status: TestStatus::Error,
+        output: None,
+        diff: Vec::new(),
+        message: Some(message),
+        only_trailing_whitespace_differs: false,
+        prompts_ignored: Vec::new(),
+        program: None,
+    }
+}
+
+/// German message when a test program does not compile with the code and
+/// no specific reason was recognised.
+pub const PROGRAM_COMPILE_FAILED: &str = "Das Testprogramm ließ sich zusammen mit dem Code nicht \
+übersetzen (Meldung unten). Fehlt eine Klasse oder Methode, oder hat sie eine andere Signatur als \
+in der Aufgabe?";
+
+/// Classifies a test program run (pure): not compiled →
+/// [`TestStatus::ApiMismatch`] with a German reason ([`api_hints`]); a
+/// Python error raised in the test program itself (missing method, other
+/// signature) as well; else like [`evaluate`].
+fn evaluate_program(
+    index: usize,
+    name: String,
+    run: ProgramRun,
+    expected: &str,
+    mode: &CompareMode,
+    forbid_trailing_newline: bool,
+    lang: &languages::LanguageConfig,
+) -> TestResult {
+    let Some(out) = run.output.filter(|_| run.compiled) else {
+        let compile = run.compile;
+        let planned = compile
+            .as_ref()
+            .is_some_and(|c| c.exit_code.is_some() || c.timed_out);
+        let stderr = compile.as_ref().map_or("", |c| c.stderr.as_str());
+        let message = if !planned {
+            // Not planned at all: the German reason is the stderr.
+            stderr.to_string()
+        } else if compile.as_ref().is_some_and(|c| c.timed_out) {
+            "Zeitlimit beim Übersetzen des Testprogramms überschritten.".to_string()
+        } else {
+            let hints = match lang.id {
+                "java" => api_hints::java(stderr),
+                _ => Vec::new(),
+            };
+            if hints.is_empty() {
+                PROGRAM_COMPILE_FAILED.to_string()
+            } else {
+                format!("Testprogramm passt nicht zum Code: {}", hints.join(" "))
+            }
+        };
+        return TestResult {
+            index,
+            name,
+            status: TestStatus::ApiMismatch,
+            output: compile.filter(|_| planned),
+            diff: Vec::new(),
+            message: Some(message),
+            only_trailing_whitespace_differs: false,
+            prompts_ignored: Vec::new(),
+            program: None,
+        };
+    };
+    let mut result = evaluate(
+        index,
+        name,
+        out,
+        expected,
+        mode,
+        forbid_trailing_newline,
+        lang,
+    );
+    if result.status == TestStatus::RuntimeError && lang.id == "python" {
+        let stderr = result.output.as_ref().map_or("", |o| o.stderr.as_str());
+        if let Some(hint) = api_hints::python(stderr, &run.program_path) {
+            result.status = TestStatus::ApiMismatch;
+            result.message = Some(format!("Testprogramm passt nicht zum Code: {hint}"));
+        }
+    }
+    result
 }
 
 /// German message for a test that passed only thanks to the prompt
@@ -733,6 +1209,7 @@ pub fn evaluate(
         message,
         only_trailing_whitespace_differs,
         prompts_ignored: Vec::new(),
+        program: None,
     }
 }
 
@@ -752,6 +1229,17 @@ mod tests {
 
     fn py() -> &'static languages::LanguageConfig {
         languages::get("python").unwrap()
+    }
+
+    #[test]
+    fn memory_limit_must_be_the_sandbox_limit() {
+        // cgroup v2 and v1 with the sandbox limit (512 MiB).
+        assert!(memory_limit_applied("536870912\n"));
+        // No limit: v2 „max“, v1 rootless (limits ignored) shows a huge value.
+        assert!(!memory_limit_applied("max\n"));
+        assert!(!memory_limit_applied("9223372036854771712\n"));
+        assert!(!memory_limit_applied(""));
+        assert!(!memory_limit_applied("0"));
     }
 
     #[test]
@@ -828,19 +1316,19 @@ mod tests {
     #[test]
     fn image_missing_message_is_actionable() {
         let e = |dev_hint: String| RunnerError::ImageMissing {
-            language: "Python 3.12".into(),
+            language: "Python 3.15".into(),
             tried: "a, b".into(),
             dev_hint,
             detail: "denied".into(),
         };
         let msg = e(dev_build_hint(py())).to_string();
-        assert!(msg.contains("docker build -t code-pruefer-python:dev images/python"));
+        assert!(msg.contains("podman build -t code-pruefer-python:dev images/python"));
         assert!(msg.contains("Images aktualisieren"));
         assert!(msg.contains("gesucht: a, b"));
         assert!(msg.contains("denied"));
         // Release builds: no developer instructions.
         let msg = e(String::new()).to_string();
-        assert!(!msg.contains("docker build"), "{msg}");
+        assert!(!msg.contains("podman build"), "{msg}");
         assert!(msg.ends_with("neu installieren."), "{msg}");
     }
 
@@ -849,12 +1337,15 @@ mod tests {
         let req = |n: usize| RunRequest {
             language: "python".into(),
             code: "print(1)".into(),
+            files: Vec::new(),
+            entry: None,
             tests: (0..n)
                 .map(|_| TestCase {
                     name: String::new(),
                     input: String::new(),
                     expected: "1".into(),
                     origin: None,
+                    program: None,
                 })
                 .collect(),
             trim_whitespace: true,
@@ -873,6 +1364,92 @@ mod tests {
             .to_string();
         assert!(msg.contains("Zu viele Testfälle (51)"), "{msg}");
         assert!(msg.contains("höchstens 50"), "{msg}");
+    }
+
+    /// Bad paths, too many or too large files and an unknown start are
+    /// rejected with a German message before any engine access.
+    #[test]
+    fn bad_files_are_rejected_before_engine_access() {
+        let req = |language: &str, files: Vec<SourceFile>, entry: Option<&str>| RunRequest {
+            language: language.into(),
+            code: String::new(),
+            files,
+            entry: entry.map(str::to_string),
+            tests: Vec::new(),
+            trim_whitespace: true,
+            compare_mode: None,
+            forbid_trailing_newline: false,
+            output_templates: Vec::new(),
+        };
+        let one = |path: &str| vec![SourceFile::new(path, "print(1)")];
+        let cases = [
+            (req("python", one("../x.py"), None), "„..“"),
+            (req("python", one("/etc/passwd.py"), None), "absolut"),
+            (req("python", one("C:/x.py"), None), "Laufwerksbuchstaben"),
+            (
+                req("python", one(".code-pruefer/x.py"), None),
+                "versteckten",
+            ),
+            (req("python", one("daten.txt"), None), "Endung .py"),
+            (req("java", one("Main.py"), None), "Endung .java"),
+            (
+                req(
+                    "python",
+                    (0..=sources::MAX_FILES)
+                        .map(|i| SourceFile::new(format!("m{i}.py"), ""))
+                        .collect(),
+                    None,
+                ),
+                "Zu viele Dateien",
+            ),
+            (
+                req(
+                    "python",
+                    vec![SourceFile::new(
+                        "a.py",
+                        "x".repeat(sources::MAX_TOTAL_BYTES + 1),
+                    )],
+                    None,
+                ),
+                "zu groß",
+            ),
+            (
+                req("python", one("a.py"), Some("b.py")),
+                "„b.py“ gibt es nicht",
+            ),
+        ];
+        for (r, needle) in cases {
+            let msg = block_on(run_submission(r, |_| {})).unwrap_err().to_string();
+            assert!(msg.contains(needle), "{needle}: {msg}");
+            assert!(!msg.contains("Container-Engine"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn default_run_command_starts_the_default_name() {
+        assert_eq!(default_run_cmd(py()), vec!["python", "-u", "main.py"]);
+        let java = languages::get("java").unwrap();
+        assert_eq!(
+            default_run_cmd(java).last().map(String::as_str),
+            Some("Main")
+        );
+    }
+
+    #[test]
+    fn run_request_files_json() {
+        // Old frontends send only `code`.
+        let req: RunRequest =
+            serde_json::from_str(r#"{"language":"python","code":"print(1)","tests":[]}"#).unwrap();
+        assert!(req.files.is_empty());
+        assert_eq!(req.entry, None);
+        let req: RunRequest = serde_json::from_str(
+            r#"{"language":"java","files":[{"path":"app/Main.java","content":"x"}],
+                "entry":"app.Main","tests":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(req.code, "");
+        assert_eq!(req.files, vec![SourceFile::new("app/Main.java", "x")]);
+        assert_eq!(req.entry.as_deref(), Some("app.Main"));
     }
 
     #[test]
@@ -1139,6 +1716,8 @@ mod tests {
         let req = RunRequest {
             language: "python".into(),
             code: "print(1)".into(),
+            files: Vec::new(),
+            entry: None,
             tests: Vec::new(),
             trim_whitespace: true,
             compare_mode: Some(CompareMode::Float {
@@ -1279,5 +1858,163 @@ mod tests {
         )
         .unwrap();
         assert_eq!(req.tests[0].origin, Some(TestOrigin::Ai));
+    }
+
+    #[test]
+    fn test_program_json_and_limits() {
+        let req: RunRequest = serde_json::from_str(
+            r#"{"language":"java","code":"","tests":[{"input":"","expected":"1","program":"System.out.println(1);"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            req.tests[0].program.as_deref(),
+            Some("System.out.println(1);")
+        );
+        assert!(req.tests[0].program.is_some());
+        let v = serde_json::to_value(TestStatus::ApiMismatch).unwrap();
+        assert_eq!(v, "apiMismatch");
+        // A too large program is rejected before any engine access.
+        let mut req = req;
+        req.code = "class A {}".into();
+        req.tests[0].program = Some("x".repeat(MAX_INPUT_BYTES + 1));
+        let msg = block_on(run_submission(req, |_| {}))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("zu groß"), "{msg}");
+    }
+
+    fn java() -> &'static languages::LanguageConfig {
+        languages::get("java").unwrap()
+    }
+
+    fn compile_out(stderr: &str, exit: Option<i64>) -> StepOutput {
+        StepOutput {
+            stdout: String::new(),
+            stderr: stderr.into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit_code: exit,
+            timed_out: false,
+            duration_ms: 1,
+        }
+    }
+
+    #[test]
+    fn test_program_results() {
+        let mode = CompareMode::lines(true);
+        let run = |compiled: bool, compile: StepOutput, output: Option<ExecOutput>, path: &str| {
+            ProgramRun {
+                compiled,
+                compile: Some(compile),
+                output,
+                program_path: path.into(),
+            }
+        };
+        // Passed.
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(
+                true,
+                compile_out("", Some(0)),
+                Some(out("inU\n", Some(0), false)),
+                "",
+            ),
+            "inU",
+            &mode,
+            false,
+            java(),
+        );
+        assert_eq!(r.status, TestStatus::Passed);
+        // javac error with a known reason.
+        let stderr = "/work/.code-pruefer/t1/CodePrueferTest.java:3: error: cannot find symbol\n  \
+                      symbol:   method deposit(int)\n  location: variable a of type BankAccount\n1 error\n";
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(false, compile_out(stderr, Some(1)), None, ""),
+            "x",
+            &mode,
+            false,
+            java(),
+        );
+        assert_eq!(r.status, TestStatus::ApiMismatch);
+        assert_eq!(
+            r.message.as_deref(),
+            Some("Testprogramm passt nicht zum Code: Methode deposit(int) fehlt in BankAccount oder hat eine andere Signatur.")
+        );
+        assert_eq!(r.output.unwrap().stderr, stderr);
+        // javac error without a known reason.
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(
+                false,
+                compile_out("t.java:1: error: ';' expected", Some(1)),
+                None,
+                "",
+            ),
+            "x",
+            &mode,
+            false,
+            java(),
+        );
+        assert_eq!(r.message.as_deref(), Some(PROGRAM_COMPILE_FAILED));
+        // Not planned (German reason, no compiler output).
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(
+                false,
+                compile_out("Das Testprogramm ist leer.", None),
+                None,
+                "",
+            ),
+            "x",
+            &mode,
+            false,
+            java(),
+        );
+        assert_eq!(r.status, TestStatus::ApiMismatch);
+        assert_eq!(r.message.as_deref(), Some("Das Testprogramm ist leer."));
+        assert!(r.output.is_none());
+        // Python: error in the test program → mismatch, in the code → runtime error.
+        let path = "/work/.code-pruefer/t1.py";
+        let tb = |file: &str| {
+            let mut o = out("", Some(1), false);
+            o.stderr = format!(
+                "Traceback (most recent call last):\n  File \"{file}\", line 2, in <module>\n    x\nAttributeError: 'BankAccount' object has no attribute 'deposit'\n"
+            );
+            o
+        };
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(true, compile_out("", Some(0)), Some(tb(path)), path),
+            "x",
+            &mode,
+            false,
+            py(),
+        );
+        assert_eq!(r.status, TestStatus::ApiMismatch);
+        assert!(r
+            .message
+            .unwrap()
+            .contains("„deposit“ fehlt in BankAccount"));
+        let r = evaluate_program(
+            0,
+            "t".into(),
+            run(
+                true,
+                compile_out("", Some(0)),
+                Some(tb("/work/main.py")),
+                path,
+            ),
+            "x",
+            &mode,
+            false,
+            py(),
+        );
+        assert_eq!(r.status, TestStatus::RuntimeError);
     }
 }

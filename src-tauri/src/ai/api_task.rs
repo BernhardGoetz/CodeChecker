@@ -211,6 +211,190 @@ pub fn method_demo_task(text: &str) -> Option<Option<String>> {
     is.then(|| method_name(text))
 }
 
+/// Kind of a task whose tests call classes and methods directly (test
+/// programs, issue #59) instead of feeding stdin to a main program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiKind {
+    /// Only a class with members, no main program (see [`class_only_task`]).
+    ClassOnly,
+    /// A method plus a program, without console input/output (see
+    /// [`method_demo_task`]).
+    MethodDemo,
+}
+
+/// The task's tests are test programs (see [`ApiKind`]); `None` for a
+/// normal program task (stdin → stdout). Deterministic, no model. Pure.
+pub fn api_task_kind(text: &str) -> Option<ApiKind> {
+    if class_only_task(text) {
+        Some(ApiKind::ClassOnly)
+    } else if method_demo_task(text).is_some() {
+        Some(ApiKind::MethodDemo)
+    } else {
+        None
+    }
+}
+
+/// Java keywords and types that may stand before a method name in a
+/// signature (`public static String reverseString(String str)`).
+const SIGNATURE_WORDS: &[&str] = &[
+    "public",
+    "private",
+    "protected",
+    "static",
+    "final",
+    "abstract",
+    "synchronized",
+    "void",
+    "int",
+    "long",
+    "short",
+    "byte",
+    "double",
+    "float",
+    "boolean",
+    "char",
+];
+
+/// A word of a declaration before the method name: a modifier, a primitive
+/// type or a type name (capital first letter, generics/arrays allowed).
+fn declaration_word(w: &str) -> bool {
+    SIGNATURE_WORDS.contains(&w)
+        || (w.starts_with(|c: char| c.is_ascii_uppercase())
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_<>[],.".contains(c)))
+}
+
+/// A parameter list of a declaration (`double amount`, `String str, int
+/// n`, empty): only type and name per parameter, no literal values (a call
+/// like `reverseString(“Uni”)` is an example, not a signature).
+fn parameter_list(params: &str) -> bool {
+    let p = params.trim();
+    p.is_empty()
+        || p.split(',').all(|param| {
+            let words: Vec<&str> = param.split_whitespace().collect();
+            words.len() >= 2
+                && words.iter().all(|w| {
+                    w.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_<>[].".contains(c))
+                        && !w.starts_with(|c: char| c.is_ascii_digit())
+                })
+        })
+}
+
+/// Signatures and member names the task text states literally, in order
+/// of appearance: declarations with typed parameters (`public static String
+/// reverseString(String str)`, `deposit(double amount)`) and getter/setter
+/// names (`getOwnerName`). Calls with values (`reverseString(“Uni”)`) are
+/// examples and left out. For the prompts of test programs and class
+/// solutions. Pure.
+pub fn signature_hints(text: &str) -> Vec<String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let add = |out: &mut Vec<(String, String)>, name: &str, hint: String| {
+        match out.iter_mut().find(|(n, _)| n == name) {
+            // A full declaration wins over a bare name.
+            Some((_, h)) if hint.len() > h.len() => *h = hint,
+            Some(_) => {}
+            None => out.push((name.to_string(), hint)),
+        }
+    };
+    for line in text.lines() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let starts = (c.is_ascii_alphabetic() || c == '_')
+                && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'));
+            if !starts {
+                i += 1;
+                continue;
+            }
+            let begin = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[begin..i].iter().collect();
+            let lower_start = word.starts_with(|c: char| c.is_ascii_lowercase());
+            if chars.get(i) == Some(&'(') && lower_start && !NOT_A_METHOD.contains(&word.as_str()) {
+                let Some(close) = chars[i..].iter().position(|&c| c == ')') else {
+                    continue;
+                };
+                let params: String = chars[i + 1..i + close].iter().collect();
+                if !parameter_list(&params) {
+                    continue;
+                }
+                // Modifiers and return type directly before the name.
+                let before: String = chars[..begin].iter().collect();
+                // The return type right before the name, modifiers before it.
+                let prefix: Vec<&str> = before
+                    .split_whitespace()
+                    .rev()
+                    .enumerate()
+                    .take_while(|(k, w)| {
+                        if *k == 0 {
+                            declaration_word(w)
+                        } else {
+                            SIGNATURE_WORDS.contains(w)
+                        }
+                    })
+                    .map(|(_, w)| w)
+                    .collect();
+                let mut decl: Vec<&str> = prefix.into_iter().rev().collect();
+                // „Methode deposit(double amount)“: no type before the name.
+                if decl
+                    .iter()
+                    .all(|w| w.starts_with(|c: char| c.is_ascii_uppercase()))
+                    && !decl.contains(&"String")
+                {
+                    decl.clear();
+                }
+                let sig = format!(
+                    "{}{word}({})",
+                    decl.iter().map(|w| format!("{w} ")).collect::<String>(),
+                    params.trim()
+                );
+                add(&mut out, &word, sig);
+                continue;
+            }
+            let accessor = ["get", "set", "is"].iter().any(|p| {
+                word.strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
+            });
+            if accessor {
+                add(&mut out, &word, word.clone());
+            }
+        }
+    }
+    out.into_iter().map(|(_, h)| h).collect()
+}
+
+/// The class a class or method task is about: the Java class named by the
+/// task ([`super::prompts::class_name_from_task`]), else the name after
+/// „Programm“/"program" („Schreiben Sie das Programm Backwards“ →
+/// `Backwards`). Pure.
+pub fn api_class_name(text: &str) -> Option<String> {
+    if let Some(c) = super::prompts::class_name_from_task(text) {
+        return Some(c);
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let names: Vec<String> = words
+        .windows(2)
+        .filter(|w| matches!(w[0].to_lowercase().as_str(), "programm" | "program"))
+        .map(|w| {
+            w[1].trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .to_string()
+        })
+        .filter(|n| {
+            n.starts_with(|c: char| c.is_ascii_uppercase())
+                && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && n.len() <= 64
+        })
+        .collect();
+    match names.as_slice() {
+        [first, rest @ ..] if rest.iter().all(|n| n == first) => Some(first.clone()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +524,87 @@ mod tests {
             "Implementieren Sie die Klasse Bruch mit einem Konstruktor Bruch(int z, int n) und \
              der Methode kuerzen(), die den gekürzten Bruch zurückgibt."
         ));
+    }
+
+    /// Every task text of the KI-Benchmark: only bankaccount, py-bankkonto,
+    /// java-klassen-mehrdatei and backwards are class/method tasks; every
+    /// program task stays a program task.
+    #[test]
+    fn benchmark_tasks_keep_their_kind() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ki-bench/tasks");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let task: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let name = task["name"].as_str().unwrap();
+            let kind = api_task_kind(task["text"].as_str().unwrap());
+            let expected = match name {
+                "bankaccount" | "py-bankkonto" | "java-klassen-mehrdatei" => {
+                    Some(ApiKind::ClassOnly)
+                }
+                "backwards" => Some(ApiKind::MethodDemo),
+                _ => None,
+            };
+            assert_eq!(kind, expected, "{name}");
+            seen += 1;
+        }
+        assert!(seen >= 11, "{seen}");
+        assert_eq!(api_task_kind(BACKWARDS), Some(ApiKind::MethodDemo));
+        assert_eq!(api_task_kind(TIME), None);
+        // „Lies n ein … verwende die Methode isPrime“: a program task.
+        assert_eq!(
+            api_task_kind(
+                "Lies eine Zahl n ein und gib aus, ob sie eine Primzahl ist. Verwende dafür die \
+                 Methode boolean isPrime(int n), die true zurückgibt, wenn n prim ist."
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn signatures_from_the_task_text() {
+        assert_eq!(
+            signature_hints(BACKWARDS),
+            vec!["public static String reverseString(String str)"]
+        );
+        assert_eq!(
+            signature_hints(no_input::tests::BANK_ACCOUNT),
+            vec![
+                "getOwnerName",
+                "setOwnerName",
+                "getBalance",
+                "deposit(double amount)",
+                "withdraw(double amount)"
+            ]
+        );
+        assert_eq!(
+            signature_hints("Implementieren Sie die Klasse Bruch mit einem Konstruktor Bruch(int z, int n) und der Methode int kuerzen(), sowie boolean isEmpty()."),
+            vec!["int kuerzen()", "boolean isEmpty()"]
+        );
+        // Calls with values are examples, not signatures.
+        assert!(signature_hints("Der Aufruf foo(3) liefert 4, bar(\"x\") liefert y.").is_empty());
+        assert!(signature_hints(TIME).is_empty());
+    }
+
+    #[test]
+    fn class_names_of_api_tasks() {
+        assert_eq!(api_class_name(BACKWARDS).as_deref(), Some("Backwards"));
+        assert_eq!(
+            api_class_name(no_input::tests::BANK_ACCOUNT).as_deref(),
+            Some("BankAccount")
+        );
+        assert_eq!(
+            api_class_name("Schreiben Sie eine Methode, die zwei Zahlen addiert."),
+            None
+        );
+        assert_eq!(
+            api_class_name("Schreiben Sie das Programm A. Das Programm B ruft es auf."),
+            None
+        );
     }
 }

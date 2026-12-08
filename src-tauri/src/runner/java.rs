@@ -338,6 +338,108 @@ pub fn main_class(program: &JavaProgram) -> Result<&str, String> {
     }
 }
 
+/// One analysed file of a multi-file program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaFile {
+    /// Path as given by the user (e.g. `bank/Konto.java`).
+    pub path: String,
+    pub program: JavaProgram,
+}
+
+/// Folder part of a path (`a/b/C.java` → `a/b`, `C.java` → ``).
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Path the file is stored under in the container: the user's folder is
+/// kept; with a public top-level type the file is named after it (javac
+/// requires `<Name>.java`), else the user's name stays (javac accepts any
+/// name for non-public types). Compiler messages thus name the user's
+/// folders. For a single-file submission (`code`) the path already is
+/// `<file_stem>.java`, so the old names are unchanged.
+pub fn target_path(path: &str, program: &JavaProgram) -> String {
+    let Some(public) = program.public_types.first() else {
+        return path.to_string();
+    };
+    match folder(path) {
+        "" => format!("{public}.java"),
+        dir => format!("{dir}/{public}.java"),
+    }
+}
+
+/// Fully qualified classes with `main` over all files, in path order
+/// (classes of the same name in different packages stay apart).
+pub fn main_candidates(files: &[JavaFile]) -> Vec<String> {
+    let mut sorted: Vec<&JavaFile> = files.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut out: Vec<String> = Vec::new();
+    for f in sorted {
+        for m in &f.program.main_types {
+            let q = f.program.qualified(m);
+            if !out.contains(&q) {
+                out.push(q);
+            }
+        }
+    }
+    out
+}
+
+/// German warning if the folder of a file does not match its `package`
+/// (javac accepts it, because all files are passed explicitly, but IDEs
+/// and other tools expect `package a.b;` in `a/b/`). Files in the root
+/// folder are not checked (single-file submissions with a package).
+pub fn package_warning(file: &JavaFile) -> Option<String> {
+    let dir = folder(&file.path);
+    if dir.is_empty() {
+        return None;
+    }
+    let expected = dir.replace('/', ".");
+    match &file.program.package {
+        Some(p) if *p == expected => None,
+        Some(p) => Some(format!(
+            "„{}“ deklariert `package {p};`, liegt aber im Ordner „{dir}/“ (erwartet: `package \
+             {expected};`). Das Programm läuft trotzdem.",
+            file.path
+        )),
+        None => Some(format!(
+            "„{}“ liegt im Ordner „{dir}/“, hat aber keine `package`-Zeile (erwartet: `package \
+             {expected};`). Klassen ohne Paket lassen sich aus Paketen nicht importieren.",
+            file.path
+        )),
+    }
+}
+
+/// The class to start in a multi-file program: `entry` if given (must be
+/// one of the candidates), else the only candidate, else a German hint.
+pub fn choose_main(
+    candidates: &[String],
+    entry: Option<&str>,
+) -> Result<Result<String, String>, String> {
+    if let Some(e) = entry {
+        return if candidates.iter().any(|c| c == e) {
+            Ok(Ok(e.to_string()))
+        } else {
+            Err(format!(
+                "Die Startklasse „{e}“ gibt es nicht (oder sie hat keine main-Methode). Möglich: {}.",
+                if candidates.is_empty() {
+                    "keine".to_string()
+                } else {
+                    candidates.join(", ")
+                }
+            ))
+        };
+    }
+    Ok(match candidates {
+        [one] => Ok(one.clone()),
+        [] => Err(main_class(&JavaProgram::default()).unwrap_err()),
+        many => Err(format!(
+            "Mehrere Klassen enthalten eine main-Methode ({}). Bitte bei „Startklasse“ eine \
+             auswählen.",
+            many.join(", ")
+        )),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +574,41 @@ mod tests {
         ] {
             let _ = analyze(broken);
         }
+    }
+
+    #[test]
+    fn multi_file_helpers() {
+        let file = |path: &str, code: &str| JavaFile {
+            path: path.into(),
+            program: analyze(code),
+        };
+        let main = "public static void main(String[] a) {}";
+        let a = file(
+            "z/Start.java",
+            &format!("package z;\npublic class Start {{ {main} }}"),
+        );
+        let b = file(
+            "Demo.java",
+            &format!("class Demo {{ {main} }}\nclass Zwei {{ {main} }}"),
+        );
+        assert_eq!(
+            main_candidates(&[a.clone(), b.clone()]),
+            vec!["Demo", "Zwei", "z.Start"]
+        );
+        assert_eq!(target_path("z/Start.java", &a.program), "z/Start.java");
+        assert_eq!(target_path("z/Falsch.java", &a.program), "z/Start.java");
+        assert_eq!(target_path("hilfe.java", &b.program), "hilfe.java");
+        assert_eq!(package_warning(&a), None);
+        assert_eq!(package_warning(&b), None);
+        assert!(package_warning(&file("y/A.java", "package z;\nclass A {}")).is_some());
+        let c = vec!["a.Main".to_string()];
+        assert_eq!(choose_main(&c, None), Ok(Ok("a.Main".into())));
+        assert_eq!(choose_main(&c, Some("a.Main")), Ok(Ok("a.Main".into())));
+        assert!(choose_main(&c, Some("Main")).is_err());
+        assert!(choose_main(&[], None)
+            .unwrap()
+            .unwrap_err()
+            .contains("Keine Klasse"));
     }
 
     #[test]

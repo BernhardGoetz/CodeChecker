@@ -1,7 +1,7 @@
 {
   "name": "code-pruefer",
   "private": true,
-  "version": "1.1.2",
+  "version": "1.2.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -12,25 +12,26 @@
     "build:site": "node scripts/build-site.mjs",
     "check:site": "node scripts/check-site-links.mjs",
     "test:site": "node --test scripts/build-site.test.mjs",
+    "test:workspace": "node --experimental-strip-types --test scripts/workspace.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
     "@monaco-editor/react": "4.7.0",
-    "@tauri-apps/api": "2.12.4",
-    "@tauri-apps/plugin-opener": "2.7.2",
-    "monaco-editor": "0.57.0",
+    "@tauri-apps/api": "2.12.5",
+    "@tauri-apps/plugin-opener": "2.7.3",
+    "monaco-editor": "0.58.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "2.12.4",
+    "@tauri-apps/cli": "2.12.6",
     "@types/node": "26.6.6",
-    "@types/react": "19.3.0",
+    "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
-    "@vitejs/plugin-react": "6.2.1",
-    "marked": "14.0.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "marked": "18.2.1",
     "typescript": "7.0.2",
-    "vite": "8.3.6"
+    "vite": "8.4.0"
   },
   "overrides": {
     "dompurify": "^3.4.17"

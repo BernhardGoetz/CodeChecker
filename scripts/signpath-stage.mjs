@@ -105,6 +105,11 @@ export function classify(file) {
   if (/\/resources\/llama\/[^/]+\.(exe|dll)$/i.test(norm)) {
     return { kind: "llama", name: base };
   }
+  // Offizieller Podman-Installer (MSI, von Red Hat signiert), falls Tauri
+  // ihn je zum Signieren vorlegt.
+  if (/\/resources\/podman\/[^/]+$/i.test(norm)) {
+    return { kind: "podman", name: base };
+  }
   // !uninstfinalize: makensis übergibt eine temporäre Datei (Linux:
   // /tmp/makensisXXXXXX, Windows: im %TEMP%-Ordner), ohne .exe/.dll.
   const inTemp = realDir(path.dirname(file)) === realDir(os.tmpdir());
@@ -114,7 +119,7 @@ export function classify(file) {
   return null;
 }
 
-const THIRD_PARTY = new Set(["llama", "nsisplugin"]);
+const THIRD_PARTY = new Set(["llama", "nsisplugin", "podman"]);
 
 function listDir(dir) {
   try {

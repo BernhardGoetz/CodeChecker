@@ -5,19 +5,25 @@ use serde::Serialize;
 use std::time::Duration;
 
 use super::java;
+use super::project::{self, ProjectEntry};
+use super::sources::SourceFile;
 
-/// Placeholder in [`LanguageConfig::source_file`], `compile_cmd` and
-/// `run_cmd` for the file stem of the source (Java: public class).
+/// Placeholder in [`LanguageConfig::source_file`] for the file stem of the
+/// source of a single-file submission (Java: public class).
 pub const FILE_PLACEHOLDER: &str = "{file}";
-/// Placeholder in `run_cmd` for the (qualified) class to start (Java).
-pub const MAIN_PLACEHOLDER: &str = "{main}";
+/// Argument of `compile_cmd` that expands to every source file (several
+/// arguments, see `project::expand`).
+pub const FILES_PLACEHOLDER: &str = "{files}";
+/// Argument of `run_cmd` that expands to the start arguments (Java: the
+/// qualified main class; Python: the start file or `-m <module>`).
+pub const START_PLACEHOLDER: &str = "{start}";
 
 /// Values for the placeholders, determined from the code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryPoint {
     /// Replaces [`FILE_PLACEHOLDER`].
     pub file: String,
-    /// Replaces [`MAIN_PLACEHOLDER`].
+    /// The (qualified) class to start (Java).
     pub main: String,
 }
 
@@ -84,22 +90,26 @@ pub struct LanguageConfig {
     /// Environment variable that overrides the image reference (debug
     /// builds only, see [`DEV_OVERRIDES`]).
     pub image_env: &'static str,
-    /// Tag of a locally built image (`docker build -t <local_image> images/<id>`),
+    /// Tag of a locally built image (`podman build -t <local_image> images/<id>`),
     /// used when the default image is neither present nor pullable (debug
     /// builds only).
     pub local_image: &'static str,
-    /// File name the source code is stored under inside `/work`; may
-    /// contain [`FILE_PLACEHOLDER`].
+    /// File name a single-file submission (`RunRequest.code`) is stored
+    /// under inside `/work`; may contain [`FILE_PLACEHOLDER`].
     pub source_file: &'static str,
     /// File extensions accepted by the upload dialog.
     pub extensions: &'static [&'static str],
-    /// Optional compile/syntax-check command (run once before the tests).
+    /// Optional compile/syntax-check command (run once before the tests);
+    /// [`FILES_PLACEHOLDER`] expands to all source files.
     pub compile_cmd: Option<&'static [&'static str]>,
-    /// Command executed once per test case, stdin = test input. Both
-    /// commands may contain [`FILE_PLACEHOLDER`] and [`MAIN_PLACEHOLDER`].
+    /// Command executed once per test case, stdin = test input;
+    /// [`START_PLACEHOLDER`] expands to the start arguments.
     pub run_cmd: &'static [&'static str],
-    /// Determines the placeholder values from the code.
+    /// Entry point of a single-file submission (file name, main class).
     pub entry_point: fn(&str) -> Result<EntryPoint, EntryError>,
+    /// Targets and start of a (multi-file) submission; `Err` = German
+    /// reason why the files cannot be planned (see `project::plan`).
+    pub entry_point_files: fn(&[SourceFile], Option<&str>) -> Result<ProjectEntry, String>,
     pub compile_timeout: Duration,
     pub run_timeout: Duration,
     /// Starter code shown in the editor.
@@ -141,19 +151,10 @@ impl LanguageConfig {
         }
     }
 
-    fn fill(&self, part: &str, entry: &EntryPoint) -> String {
-        part.replace(FILE_PLACEHOLDER, &entry.file)
-            .replace(MAIN_PLACEHOLDER, &entry.main)
-    }
-
-    /// Source file name for `entry` (e.g. `Time.java`).
+    /// Source file name of a single-file submission for `entry` (e.g.
+    /// `Time.java`).
     pub fn source_file_for(&self, entry: &EntryPoint) -> String {
-        self.fill(self.source_file, entry)
-    }
-
-    /// `cmd` (compile or run command) with the placeholders filled in.
-    pub fn command(&self, cmd: &[&str], entry: &EntryPoint) -> Vec<String> {
-        cmd.iter().map(|p| self.fill(p, entry)).collect()
+        self.source_file.replace(FILE_PLACEHOLDER, &entry.file)
     }
 
     /// File name of the bundled image archive for an OCI architecture
@@ -166,7 +167,7 @@ impl LanguageConfig {
 pub static LANGUAGES: &[LanguageConfig] = &[
     LanguageConfig {
         id: "python",
-        name: "Python 3.12",
+        name: "Python 3.15",
         default_image: concat!(
             "ghcr.io/bernhardgoetz/code-pruefer-python:",
             env!("CARGO_PKG_VERSION")
@@ -175,16 +176,17 @@ pub static LANGUAGES: &[LanguageConfig] = &[
         local_image: "code-pruefer-python:dev",
         source_file: "main.py",
         extensions: &["py"],
-        compile_cmd: Some(&["python", "-m", "py_compile", "main.py"]),
-        run_cmd: &["python", "-u", "main.py"],
+        compile_cmd: Some(&["python", "-m", "py_compile", FILES_PLACEHOLDER]),
+        run_cmd: &["python", "-u", START_PLACEHOLDER],
         entry_point: fixed_entry,
+        entry_point_files: project::python_project,
         compile_timeout: Duration::from_secs(30),
         run_timeout: Duration::from_secs(5),
         template: "# Liest eine Zeile von der Standardeingabe und gibt sie aus\nname = input()\nprint(f\"Hallo, {name}!\")\n",
     },
     LanguageConfig {
         id: "java",
-        name: "Java 21",
+        name: "Java 25",
         default_image: concat!(
             "ghcr.io/bernhardgoetz/code-pruefer-java:",
             env!("CARGO_PKG_VERSION")
@@ -204,7 +206,7 @@ pub static LANGUAGES: &[LanguageConfig] = &[
             // Class files go to package directories (`package a.b;`).
             "-d",
             ".",
-            "{file}.java",
+            FILES_PLACEHOLDER,
         ]),
         run_cmd: &[
             "java",
@@ -215,9 +217,10 @@ pub static LANGUAGES: &[LanguageConfig] = &[
             "-XX:-UsePerfData",
             "-Dfile.encoding=UTF-8",
             "-Dstdout.encoding=UTF-8",
-            "{main}",
+            START_PLACEHOLDER,
         ],
         entry_point: java_entry,
+        entry_point_files: project::java_project,
         compile_timeout: Duration::from_secs(30),
         run_timeout: Duration::from_secs(8),
         template: "import java.util.Scanner;\n\n// Der Klassenname ist frei wählbar; gestartet wird die Klasse mit main.\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        String name = sc.nextLine();\n        System.out.println(\"Hallo, \" + name + \"!\");\n    }\n}\n",
@@ -338,23 +341,16 @@ mod tests {
         let (e, hint) = java.entry(code);
         assert_eq!(hint, None);
         assert_eq!(java.source_file_for(&e), "Time.java");
-        let run = java.command(java.run_cmd, &e);
-        assert_eq!(run.last().unwrap(), "Time");
-        let compile = java.command(java.compile_cmd.unwrap(), &e);
-        assert_eq!(compile.last().unwrap(), "Time.java");
-        assert!(compile.windows(2).any(|w| w == ["-d", "."]));
+        assert_eq!(e.main, "Time");
         assert!(precheck(java, code).is_none());
         assert!(precheck(java, "class Main{ public static void main(String[] a){} }").is_none());
 
-        // Package: class files in the package directory, qualified start.
+        // Package: qualified start.
         let (e, hint) = java
             .entry("package de.uni;\npublic class Time { public static void main(String[] a) {} }");
         assert_eq!(hint, None);
         assert_eq!(java.source_file_for(&e), "Time.java");
-        assert_eq!(
-            java.command(java.run_cmd, &e).last().unwrap(),
-            "de.uni.Time"
-        );
+        assert_eq!(e.main, "de.uni.Time");
 
         // No main: hint, file still named after the public class (javac
         // then reports real syntax errors instead of a file-name error).
@@ -371,8 +367,12 @@ mod tests {
         let (e, hint) = py.entry("print(1)");
         assert_eq!(hint, None);
         assert_eq!(py.source_file_for(&e), "main.py");
-        assert_eq!(py.command(py.run_cmd, &e), vec!["python", "-u", "main.py"]);
         assert!(precheck(py, "print(1)").is_none());
+        // The commands themselves: snapshot in `project::tests`.
+        for l in LANGUAGES {
+            assert!(l.compile_cmd.unwrap().contains(&FILES_PLACEHOLDER));
+            assert!(l.run_cmd.contains(&START_PLACEHOLDER));
+        }
     }
 
     #[test]

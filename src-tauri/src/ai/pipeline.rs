@@ -29,12 +29,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::eta;
 use super::llama::{ChatRequest, ChatResponse, Llm};
+use super::multi_file::{self, FileLayout};
 use super::no_input;
-use super::prompts::{self, SolutionContext, MAX_EXAMPLES, MAX_INPUTS};
+use super::prompts::{self, SolutionContext, SolutionFormat, MAX_EXAMPLES, MAX_INPUTS};
 use super::AiError;
 use crate::engine;
 use crate::runner::compare::{group_outputs, normalize_newlines, CompareMode};
 use crate::runner::prompt_tolerance::{matches_ignoring_prompts, prompt_budget};
+use crate::runner::sources::SourceFile;
 use crate::runner::template::{self, OutputTemplate};
 use crate::runner::{self, languages, StepOutput};
 
@@ -61,6 +63,25 @@ const STRUCTURE_MAX_TOKENS: u32 = 1024;
 /// forbids), the median 81. A cut-off answer is not compiled but repaired
 /// with [`prompts::TRUNCATED_REPAIR`].
 pub const SOLUTION_MAX_TOKENS: u32 = 640;
+/// Extra tokens per further file of a multi-file solution and the upper
+/// bound. The context is `llama::ctx_size`, 16 384 tokens for 3 solutions
+/// (4 slots, `--kv-unified`): also a repair round of all 3 solutions fits
+/// (per solution about 1 500 prompt + 1 600 old answer + 1 600 new answer).
+pub const SOLUTION_TOKENS_PER_FILE: u32 = 384;
+pub const SOLUTION_MAX_TOKENS_FILES: u32 = 1600;
+
+/// Token limit of a solution answer: [`SOLUTION_MAX_TOKENS`] for one file,
+/// [`SOLUTION_TOKENS_PER_FILE`] more per further file the task asks for,
+/// at most [`SOLUTION_MAX_TOKENS_FILES`]. Pure.
+pub fn solution_max_tokens(layout: Option<&FileLayout>) -> u32 {
+    match layout {
+        None => SOLUTION_MAX_TOKENS,
+        Some(l) => {
+            let extra = l.file_count().saturating_sub(1).max(1) as u32;
+            (SOLUTION_MAX_TOKENS + SOLUTION_TOKENS_PER_FILE * extra).min(SOLUTION_MAX_TOKENS_FILES)
+        }
+    }
+}
 const INPUTS_MAX_TOKENS: u32 = 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,6 +140,10 @@ pub struct GeneratedTest {
     /// Outputs of the solutions outside the majority (agreement below
     /// 100 %): shown so that the expectation can be checked by hand.
     pub alternatives: Vec<Alternative>,
+    /// Test program (class and method tasks, see [`super::api_tests`]):
+    /// `expected` is its output; `input` is empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
 }
 
 /// A differing output of the minority (see [`alternatives`]).
@@ -204,6 +229,12 @@ pub struct Stats {
     /// Model templates joined into one or subsumed by a longer one.
     pub templates_merged: usize,
     pub inputs_generated: usize,
+    /// Class and method tasks: test programs written by the model (after
+    /// removing duplicates) and the ones that became no test (did not
+    /// compile against the majority of the solutions, crashed everywhere,
+    /// printed nothing, no majority, same output as three tests already).
+    pub programs_generated: usize,
+    pub programs_discarded: usize,
     pub tests_dropped: usize,
     /// Model inputs on which every solution crashed or timed out: invalid
     /// for the task (not counted as dropped).
@@ -214,6 +245,9 @@ pub struct Stats {
     /// Model inputs outside the limits the task states (dropped before
     /// running, see [`super::limits`]).
     pub inputs_out_of_range: usize,
+    /// Model inputs that were really outputs (they contain a line of the
+    /// output format, see [`looks_like_output`]); dropped before running.
+    pub inputs_like_output: usize,
     /// Model tests dropped as a suspected integer overflow
     /// ([`overflow_suspect`]).
     pub tests_overflow: usize,
@@ -245,8 +279,20 @@ pub struct Stats {
     pub solution_tokens: Vec<u64>,
     /// Solution answers cut off at the token limit (`finish_reason`
     /// "length", first round and repairs). They are not compiled but
-    /// repaired with [`prompts::TRUNCATED_REPAIR`].
+    /// repaired with [`prompts::TRUNCATED_REPAIR`] – except multi-file
+    /// answers cut off in prose after complete files (see `Run::cut_off`),
+    /// which are counted here too.
     pub solutions_truncated: usize,
+    /// Solution checks that ended on every example with an error that does
+    /// not depend on the input ([`startup_error`], first round and
+    /// repairs): reason for a repair round with the error message.
+    pub solutions_crashed: usize,
+    /// The inputs answer was cut off at the token limit and its complete
+    /// inputs were kept (see [`salvage_inputs`]). Only measured.
+    pub inputs_salvaged: bool,
+    /// The task asks for several files (see [`super::multi_file`]): the
+    /// solutions were written and checked as files.
+    pub multi_file: bool,
     pub tokens_per_second: Option<f64>,
     pub duration_ms: u64,
     /// Duration per step (for measuring where the time goes).
@@ -279,8 +325,13 @@ fn ms(d: Duration) -> u64 {
 #[serde(rename_all = "camelCase")]
 pub struct GenerateResult {
     pub tests: Vec<GeneratedTest>,
-    /// The solution that agreed with the majority most often.
+    /// The solution that agreed with the majority most often (several
+    /// files: the start file, else the first file).
     pub reference_solution: Option<String>,
+    /// The same solution as files, if it has several (a task asking for
+    /// several files, see [`super::multi_file`]); absent for one file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_files: Option<Vec<SourceFile>>,
     pub confidence: Confidence,
     /// The model's suggestion; only applied when the user accepts it.
     pub suggested_compare_mode: Option<CompareMode>,
@@ -302,31 +353,45 @@ pub struct GenerateResult {
     /// tests, no traffic light; the reason is in `confidence.reasons`).
     pub unsupported: Option<Unsupported>,
     /// Method task with a demo program (see
-    /// [`super::api_task::method_demo_task`]): the text asks for a method,
-    /// not for console input/output, so the tests' input/output is an
-    /// assumption. German note (also first in `confidence.reasons`), shown
-    /// again when a check against these tests fails.
+    /// [`super::api_task::method_demo_task`]) before 1.2.0: the tests'
+    /// input/output was an assumption. Since 1.2.0 such tasks get test
+    /// programs (`task_kind` = api) and this is `None`; kept for older
+    /// result files.
     pub io_assumption_note: Option<String>,
+    /// Program task (stdin → stdout tests) or class/method task (test
+    /// programs, see [`super::api_tests`]).
+    pub task_kind: TaskKind,
 }
 
-/// Kinds of tasks the test generation cannot check yet.
+/// What the generated tests are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskKind {
+    /// Inputs on stdin, expected stdout of the main program.
+    #[default]
+    Program,
+    /// Test programs calling classes and methods directly (issue #59).
+    Api,
+}
+
+/// Kinds of tasks the test generation cannot check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Unsupported {
     /// Only a class with methods, no main program (see
-    /// [`super::api_task::class_only_task`]); class tests are planned for
-    /// 1.2.0 (issue #59).
+    /// [`super::api_task::class_only_task`]), in a language without test
+    /// programs (fallback; Java and Python get test programs since 1.2.0,
+    /// issue #59).
     ApiTask,
 }
 
 /// German message for [`Unsupported::ApiTask`].
 pub const API_TASK_REASON: &str = "Diese Aufgabe verlangt nur eine Klasse bzw. Methoden ohne \
-Hauptprogramm (keine Ein- und Ausgabe über die Konsole). Automatische Testfälle sind dafür noch \
-nicht möglich – geplant für Version 1.2.0. Testfälle mit Eingabe und erwarteter Ausgabe lassen \
-sich nur für Programme mit Hauptprogramm erzeugen.";
+Hauptprogramm (keine Ein- und Ausgabe über die Konsole). Testprogramme, die die Methoden direkt \
+aufrufen, gibt es für diese Sprache nicht – bitte Testfälle von Hand anlegen.";
 
-/// Result for a class-only task (see [`Unsupported::ApiTask`]): no model
-/// call, no tests, no traffic light.
+/// Result for a class-only task in a language without test programs (see
+/// [`Unsupported::ApiTask`]): no model call, no tests, no traffic light.
 pub fn api_task_result(
     req: &GenerateRequest,
     settings: &Settings,
@@ -335,6 +400,7 @@ pub fn api_task_result(
     GenerateResult {
         tests: Vec::new(),
         reference_solution: None,
+        reference_files: None,
         confidence: Confidence {
             level: ConfidenceLevel::Red,
             reasons: vec![API_TASK_REASON.into()],
@@ -352,6 +418,7 @@ pub fn api_task_result(
         variation_suggested: false,
         unsupported: Some(Unsupported::ApiTask),
         io_assumption_note: None,
+        task_kind: TaskKind::Api,
     }
 }
 
@@ -471,9 +538,46 @@ pub trait Session: Send + Sync {
         &self,
         inputs: &[String],
     ) -> impl Future<Output = Result<Vec<StepOutput>, AiError>> + Send;
+    /// Like [`Session::compile`] for a class or method task: `ok` once the
+    /// code compiles, also without a main program (test programs call it).
+    fn compile_api(
+        &self,
+        _code: &str,
+    ) -> impl Future<Output = Result<CompileOutcome, AiError>> + Send {
+        async { Err(AiError::Other(NO_TEST_PROGRAMS.into())) }
+    }
+    /// Compiles and runs every test program against the program compiled
+    /// last (see `runner::test_program`).
+    fn run_programs(
+        &self,
+        _programs: &[String],
+    ) -> impl Future<Output = Result<Vec<runner::ProgramOutcome>, AiError>> + Send {
+        async { Err(AiError::Other(NO_TEST_PROGRAMS.into())) }
+    }
+    /// Like [`Session::compile`] (`api`: [`Session::compile_api`]) for a
+    /// program of several files (see [`super::multi_file`]); the start is
+    /// chosen automatically.
+    fn compile_files(
+        &self,
+        files: &[SourceFile],
+        api: bool,
+    ) -> impl Future<Output = Result<CompileOutcome, AiError>> + Send {
+        async move {
+            match files {
+                [only] if api => self.compile_api(&only.content).await,
+                [only] => self.compile(&only.content).await,
+                _ => Err(AiError::Other(NO_FILES.into())),
+            }
+        }
+    }
     /// Removes the sandbox.
     fn close(self) -> impl Future<Output = ()> + Send;
 }
+
+/// Error of a [`Session`] without test programs.
+const NO_TEST_PROGRAMS: &str = "Testprogramme werden hier nicht unterstützt.";
+/// Error of a [`Session`] without programs of several files.
+const NO_FILES: &str = "Programme aus mehreren Dateien werden hier nicht unterstützt.";
 
 /// Opens sandbox sessions.
 pub trait Executor: Sync {
@@ -481,7 +585,7 @@ pub trait Executor: Sync {
     fn open(&self, language: &str) -> impl Future<Output = Result<Self::Session, AiError>> + Send;
 }
 
-/// Engine status messages ("Docker Desktop wird gestartet …").
+/// Engine status messages ("Podman wird gestartet …").
 pub type Notify = Arc<dyn Fn(String) + Send + Sync>;
 
 /// How often one test generation may restart/reconnect the engine.
@@ -507,12 +611,15 @@ struct ExecInner {
     recoveries: AtomicUsize,
     containers: AtomicUsize,
     compiles: AtomicUsize,
+    /// [`runner::docker::multi_sandbox_lock`] for the whole run: this run
+    /// keeps several containers at once.
+    _multi: tokio::sync::OwnedMutexGuard<()>,
 }
 
 /// [`Executor`] using the real sandbox. One engine connection per test
 /// generation: orphan cleanup and the image check run once per language,
 /// not before every program; one container per candidate solution. If the
-/// engine fails (e.g. Docker Desktop restarts or answers too slowly), it is
+/// engine fails (e.g. the Podman machine restarts or answers too slowly), it is
 /// started again via [`engine::ensure_running`], the container is
 /// recreated, the program recompiled and the step repeated.
 pub struct SandboxExecutor {
@@ -526,6 +633,14 @@ impl SandboxExecutor {
         notify: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Self, AiError> {
         let notify: Notify = Arc::new(notify);
+        let lock = runner::docker::multi_sandbox_lock().clone();
+        let multi = match lock.clone().try_lock_owned() {
+            Ok(g) => g,
+            Err(_) => {
+                notify("Warte, bis eine andere KI-Prüfung ihre Prüf-Container freigibt …".into());
+                cancellable(&cancel, async { Ok(lock.lock_owned().await) }).await?
+            }
+        };
         let n = notify.clone();
         let docker = cancellable(&cancel, async {
             engine::ensure_running(move |m| n(m))
@@ -545,6 +660,7 @@ impl SandboxExecutor {
                 recoveries: AtomicUsize::new(0),
                 containers: AtomicUsize::new(0),
                 compiles: AtomicUsize::new(0),
+                _multi: multi,
             }),
         })
     }
@@ -625,8 +741,8 @@ impl ExecInner {
             .await?;
             match r {
                 Ok(docker) => break docker,
-                // The engine may be restarting by itself (Docker Desktop
-                // after an update or crash, a service restart): wait a while.
+                // The engine may be restarting by itself (the Podman
+                // machine after an update or crash, a service restart): wait a while.
                 Err(_) if started.elapsed() < RECOVERY_WAIT => {
                     (self.notify)(format!(
                         "Warte auf die Container-Engine … ({} s)",
@@ -650,8 +766,10 @@ impl ExecInner {
 /// Container of a [`SandboxSession`] and the connection it belongs to.
 struct SessionState {
     sandbox: Option<(runner::SandboxSession, u64)>,
-    /// The program, recompiled after a recovery.
-    code: Option<String>,
+    /// The program (code or files), recompiled after a recovery (`true`:
+    /// as class or method code for test programs, see
+    /// [`Session::compile_api`]).
+    code: Option<(String, Vec<SourceFile>, bool)>,
 }
 
 /// [`Session`] of the [`SandboxExecutor`].
@@ -704,18 +822,49 @@ impl SandboxSession {
         &self,
         st: &mut SessionState,
         code: &str,
+        files: &[SourceFile],
+        api: bool,
     ) -> Result<CompileOutcome, AiError> {
         loop {
             let (generation, _) = self.ensure(st).await?;
             let sandbox = &st.sandbox.as_ref().expect("ensured").0;
             self.inner.compiles.fetch_add(1, AtomicOrdering::SeqCst);
             let r = cancellable(&self.inner.cancel, async {
-                Ok(sandbox.compile(code, &mut |_| {}).await)
+                Ok(sandbox
+                    .compile_detailed(code, files, None, &mut |_| {})
+                    .await)
             })
             .await?;
             match r {
-                Ok((output, ok)) => return Ok(CompileOutcome { output, ok }),
+                Ok(c) => {
+                    return Ok(CompileOutcome {
+                        ok: if api { c.compiled } else { c.startable },
+                        output: c.output,
+                    })
+                }
                 Err(e) => self.fail(st, e, generation).await?,
+            }
+        }
+    }
+
+    /// Makes sure the container exists and holds the compiled program
+    /// (recompiled after a recovery).
+    async fn ready(&self, st: &mut SessionState) -> Result<u64, AiError> {
+        loop {
+            let (generation, fresh) = self.ensure(st).await?;
+            if !fresh {
+                return Ok(generation);
+            }
+            // New container after a recovery: compile the program again.
+            let Some((code, files, api)) = st.code.clone() else {
+                return Err(AiError::Other("Kein Programm übersetzt.".into()));
+            };
+            if !self.compile_locked(st, &code, &files, api).await?.ok {
+                return Err(AiError::Other(
+                    "Das Programm ließ sich nach dem Neustart der Container-Engine nicht \
+                     mehr übersetzen."
+                        .into(),
+                ));
             }
         }
     }
@@ -724,31 +873,52 @@ impl SandboxSession {
 impl Session for SandboxSession {
     async fn compile(&self, code: &str) -> Result<CompileOutcome, AiError> {
         let mut st = self.state.lock().await;
-        st.code = Some(code.to_string());
-        self.compile_locked(&mut st, code).await
+        st.code = Some((code.to_string(), Vec::new(), false));
+        self.compile_locked(&mut st, code, &[], false).await
+    }
+
+    async fn compile_api(&self, code: &str) -> Result<CompileOutcome, AiError> {
+        let mut st = self.state.lock().await;
+        st.code = Some((code.to_string(), Vec::new(), true));
+        self.compile_locked(&mut st, code, &[], true).await
+    }
+
+    async fn compile_files(
+        &self,
+        files: &[SourceFile],
+        api: bool,
+    ) -> Result<CompileOutcome, AiError> {
+        let mut st = self.state.lock().await;
+        st.code = Some((String::new(), files.to_vec(), api));
+        self.compile_locked(&mut st, "", files, api).await
     }
 
     async fn run(&self, inputs: &[String]) -> Result<Vec<StepOutput>, AiError> {
         let mut st = self.state.lock().await;
         loop {
-            let (generation, fresh) = self.ensure(&mut st).await?;
-            if fresh {
-                // New container after a recovery: compile the program again.
-                let Some(code) = st.code.clone() else {
-                    return Err(AiError::Other("Kein Programm übersetzt.".into()));
-                };
-                if !self.compile_locked(&mut st, &code).await?.ok {
-                    return Err(AiError::Other(
-                        "Das Programm ließ sich nach dem Neustart der Container-Engine nicht \
-                         mehr übersetzen."
-                            .into(),
-                    ));
-                }
-                continue;
-            }
+            let generation = self.ready(&mut st).await?;
             let sandbox = &st.sandbox.as_ref().expect("ensured").0;
             let r = cancellable(&self.inner.cancel, async {
                 Ok(sandbox.run(inputs, &mut |_| {}).await)
+            })
+            .await?;
+            match r {
+                Ok(outputs) => return Ok(outputs),
+                Err(e) => self.fail(&mut st, e, generation).await?,
+            }
+        }
+    }
+
+    async fn run_programs(
+        &self,
+        programs: &[String],
+    ) -> Result<Vec<runner::ProgramOutcome>, AiError> {
+        let mut st = self.state.lock().await;
+        loop {
+            let generation = self.ready(&mut st).await?;
+            let sandbox = &st.sandbox.as_ref().expect("ensured").0;
+            let r = cancellable(&self.inner.cancel, async {
+                Ok(sandbox.run_programs(programs, &mut |_| {}).await)
             })
             .await?;
             match r {
@@ -1101,6 +1271,26 @@ pub fn drop_contradicted_templates(
     (kept, dropped)
 }
 
+/// The templates together must describe a verified example of the sheet:
+/// if an example's output does not fit them (e.g. one line of the output
+/// has no template, because the model's template for it was discarded),
+/// the verbatim input/output pair wins and all templates are dropped –
+/// otherwise every correct solution would fail the example. Returns the
+/// kept templates and the number dropped.
+pub fn drop_incomplete_templates(
+    templates: Vec<OutputTemplate>,
+    examples: &[Example],
+) -> (Vec<OutputTemplate>, usize) {
+    if examples
+        .iter()
+        .any(|e| template::check_output(&templates, &e.output).is_some())
+    {
+        let n = templates.len();
+        return (Vec::new(), n);
+    }
+    (templates, 0)
+}
+
 /// Whether the task reads input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputNeed {
@@ -1158,6 +1348,52 @@ pub struct InputsAnswer {
     pub inputs: Vec<String>,
 }
 
+/// Inputs from an answer cut off at the token limit: every string of the
+/// `"inputs"` array that was closed before the cut. `None` if the answer
+/// has no such array or not one complete string.
+///
+/// The model sometimes writes one very long input (e.g. a thousand lines)
+/// and runs into the limit; a second request mostly does the same. The
+/// complete inputs before it are kept instead.
+pub fn salvage_inputs(answer: &str) -> Option<InputsAnswer> {
+    let key = answer.find("\"inputs\"")?;
+    let rest = &answer[key + "\"inputs\"".len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let mut rest = rest.strip_prefix('[')?;
+    let mut inputs = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if !rest.starts_with('"') {
+            break;
+        }
+        // End of the string: the next quote not escaped by a backslash.
+        let mut end = None;
+        let mut escaped = false;
+        for (i, c) in rest.char_indices().skip(1) {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let Ok(s) = serde_json::from_str::<String>(&rest[..=end]) else {
+            break;
+        };
+        inputs.push(s);
+        rest = rest[end + 1..].trim_start();
+        match rest.strip_prefix(',') {
+            Some(r) => rest = r,
+            None => break,
+        }
+    }
+    (!inputs.is_empty()).then_some(InputsAnswer { inputs })
+}
+
 /// Generated inputs: stdin form, no duplicates (also of `existing`), not
 /// too long, at most [`MAX_INPUTS`].
 pub fn clean_inputs(raw: &[String], existing: &[String]) -> Vec<String> {
@@ -1182,9 +1418,120 @@ pub fn clean_inputs(raw: &[String], existing: &[String]) -> Vec<String> {
     out
 }
 
+/// Shortest input line (characters) that [`looks_like_output`] compares.
+pub const MIN_OUTPUT_LINE_CHARS: usize = 8;
+
+/// Whether a generated input is really an output: one of its lines (at
+/// least [`MIN_OUTPUT_LINE_CHARS`] characters, at least three letters) is
+/// literally part of the output format or of an output template, e.g. the
+/// heading „Temperaturrechner“ of a whole transcript „Temperaturrechner\nGeben
+/// Sie … ein: 100 °C entspricht 373.15 K …“ that the model wrote as input
+/// (KI-Benchmark py-temperaturrechner, 1.2.0). Such an input is not one the
+/// task requires; every correct solution rejects it, and solutions with
+/// different error handling then never agree. Pure, unit-tested.
+pub fn looks_like_output(input: &str, output_texts: &[&str]) -> bool {
+    output_line(input, output_texts).is_some()
+}
+
+/// The first line of `input` that makes it an output (see
+/// [`looks_like_output`]). Pure.
+pub fn output_line(input: &str, output_texts: &[&str]) -> Option<String> {
+    normalize_newlines(input)
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            line.chars().count() >= MIN_OUTPUT_LINE_CHARS
+                && line.chars().filter(|c| c.is_alphabetic()).count() >= 3
+                && output_texts.iter().any(|o| o.contains(line))
+        })
+        .map(str::to_string)
+}
+
+/// [`clean_inputs`] without the inputs that are really outputs; returns
+/// the kept inputs and how many were outputs. Pure, unit-tested.
+pub fn keep_inputs(
+    raw: &[String],
+    existing: &[String],
+    output_texts: &[&str],
+) -> (Vec<String>, usize) {
+    let cleaned = clean_inputs(raw, existing);
+    let before = cleaned.len();
+    let kept: Vec<String> = cleaned
+        .into_iter()
+        .filter(|i| !looks_like_output(i, output_texts))
+        .collect();
+    let dropped = before - kept.len();
+    (kept, dropped)
+}
+
+/// German red reason: no test because the model wrote outputs instead of
+/// test inputs (also after the follow-up).
+pub const INPUTS_LIKE_OUTPUT_REASON: &str = "Die KI schrieb statt Testeingaben mehrfach \
+Bildschirmausgaben des Programms; es werden keine Testfälle erzeugt. Testfälle bitte von Hand \
+anlegen.";
+
+/// The input format, unless it says „no input“ while the task reads input
+/// (the model's `readsInput` or a verified example with input): such a
+/// contradiction made the model write whole output transcripts as test
+/// inputs (KI-Benchmark py-temperaturrechner, 1.2.0). Then the prompts get
+/// no input format. Pure, unit-tested.
+pub fn usable_input_format(s: &Structure, no_input: bool) -> &str {
+    let says_none = !s.input_format.trim().is_empty()
+        && !reads_input(&Structure {
+            input_format: s.input_format.clone(),
+            reads_input: None,
+            ..Structure::default()
+        });
+    if !no_input && says_none {
+        ""
+    } else {
+        &s.input_format
+    }
+}
+
 /// A usable run: exited normally, in time, output complete.
 pub fn valid(o: &StepOutput) -> bool {
     o.exit_code == Some(0) && !o.timed_out && !o.stdout_truncated
+}
+
+/// Python errors that a program hits whatever its input: a name that was
+/// never defined or imported, an import that fails (last line of the
+/// traceback).
+const PYTHON_STARTUP_ERRORS: &[&str] = &["NameError:", "ImportError:", "ModuleNotFoundError:"];
+
+/// Java errors of the same kind: a class, method or field the program
+/// needs is missing at run time, or the start class cannot be started.
+const JAVA_STARTUP_ERRORS: &[&str] = &[
+    "java.lang.NoClassDefFoundError",
+    "java.lang.ClassNotFoundException",
+    "java.lang.NoSuchMethodError",
+    "java.lang.NoSuchFieldError",
+    "java.lang.ExceptionInInitializerError",
+    "java.lang.IncompatibleClassChangeError",
+    "java.lang.AbstractMethodError",
+    "Error: Could not find or load main class",
+    "Error: Main method not found",
+];
+
+/// The error message of a run that stopped with an error that does not
+/// depend on the input ([`PYTHON_STARTUP_ERRORS`], [`JAVA_STARTUP_ERRORS`]),
+/// e.g. `NameError: name 'Punkt' is not defined` because `main.py` forgot
+/// an import. `None` for a valid run, a time-out or any other error (a
+/// `ValueError` or an exception of the task's own logic can depend on the
+/// input). Pure.
+pub fn startup_error(language: &str, o: &StepOutput) -> Option<String> {
+    if o.timed_out || o.exit_code == Some(0) || o.exit_code.is_none() {
+        return None;
+    }
+    let found = match language {
+        "python" => o.stderr.lines().any(|l| {
+            let l = l.trim_start();
+            PYTHON_STARTUP_ERRORS.iter().any(|e| l.starts_with(e))
+        }),
+        "java" => JAVA_STARTUP_ERRORS.iter().any(|e| o.stderr.contains(e)),
+        _ => false,
+    };
+    found.then(|| o.stderr.trim().to_string())
 }
 
 /// Majority for one input over all surviving solutions (`None` = no valid
@@ -1319,7 +1666,19 @@ pub struct Evidence {
     pub input_required: bool,
     /// The solutions ignored the input at first and were repaired: yellow.
     pub input_repaired: bool,
+    /// The program reads input (not confirmed as a task without input):
+    /// then a single test is too little for green.
+    pub reads_input: bool,
+    /// Model inputs dropped as outputs ([`looks_like_output`]); without
+    /// any test the red reason says so.
+    pub inputs_like_output: usize,
 }
+
+/// German yellow reason: a task that reads input got only one test (e.g.
+/// only the sheet's example because no model input was usable).
+pub const SINGLE_TEST_REASON: &str = "Nur ein einziger Testfall – zu wenig, um sich auf die \
+Lösungen zu verlassen (für Grün sind mindestens zwei nötig). Bitte weitere Testfälle mit \
+anderen Eingaben ergänzen.";
 
 /// German red reason when the solutions ignore the input.
 pub const INPUT_IGNORED_REASON: &str = "Die Lösungen lesen die Eingabe nicht: Für verschiedene \
@@ -1413,6 +1772,8 @@ pub fn decide_confidence(e: &Evidence) -> Confidence {
     if e.tests == 0 {
         let reason = if e.template_mismatch {
             TEMPLATE_MISMATCH_REASON.into()
+        } else if e.inputs_like_output > 0 {
+            INPUTS_LIKE_OUTPUT_REASON.into()
         } else {
             "Die Lösungen waren sich bei keiner Eingabe mehrheitlich einig; es werden keine \
              Testfälle erzeugt. Testfälle bitte von Hand anlegen."
@@ -1475,6 +1836,9 @@ pub fn decide_confidence(e: &Evidence) -> Confidence {
     if e.prompt_merged > 0 {
         yellow.push(PROMPT_MERGED_REASON.into());
     }
+    if e.reads_input && e.tests == 1 {
+        yellow.push(SINGLE_TEST_REASON.into());
+    }
     if yellow.is_empty() {
         let agree = e.min_agreement.map_or("100 %".to_string(), pct);
         let mut reasons = vec![format!(
@@ -1531,6 +1895,11 @@ const REPAIR_EXTRA_CHARS: f64 = 2000.0;
 /// the majority vote, for compiled languages (Java) and others.
 const CHECK_SECONDS: (f64, f64) = (10.0, 4.0);
 const MAJORITY_SECONDS: (f64, f64) = (10.0, 5.0);
+/// Test programs of a class or method task: expected answer length (5
+/// short programs) and the matrix in the sandbox (per solution in parallel:
+/// every program compiled and run, Java ≈ 2 s each).
+const TEST_PROGRAMS_EXPECTED_TOKENS: f64 = 700.0;
+const MATRIX_SECONDS: (f64, f64) = (14.0, 4.0);
 /// How often the progress line (and its remaining time) is refreshed
 /// while nothing else happens.
 const ETA_TICK: Duration = Duration::from_secs(5);
@@ -1565,10 +1934,19 @@ struct Plan {
     parallel_inputs: bool,
     /// The task reads no input: longer solution answers are expected.
     no_input: bool,
+    /// Expected solution length relative to one file (several files:
+    /// larger, like the token limit, see [`solution_max_tokens`]).
+    solution_scale: f64,
     /// Output tokens of the solution answers so far.
     solution_tokens: Vec<f64>,
     compiled: bool,
     prior: eta::Speeds,
+    /// Expected output of the request alongside the solutions (inputs, or
+    /// test programs for a class or method task).
+    inputs_tokens: f64,
+    /// Sandbox time of the majority vote (compiled, other languages); for
+    /// test programs the matrix of solutions × programs.
+    majority_seconds: (f64, f64),
 }
 
 fn chars(messages: &[super::llama::ChatMessage]) -> f64 {
@@ -1592,11 +1970,12 @@ impl Plan {
     /// Realistic output of one solution: the mean of the answers so far.
     fn solution_gen(&self) -> f64 {
         if self.solution_tokens.is_empty() {
-            if self.no_input {
-                SOLUTION_EXPECTED_TOKENS_NO_INPUT
-            } else {
-                SOLUTION_EXPECTED_TOKENS
-            }
+            self.solution_scale
+                * if self.no_input {
+                    SOLUTION_EXPECTED_TOKENS_NO_INPUT
+                } else {
+                    SOLUTION_EXPECTED_TOKENS
+                }
         } else {
             self.solution_tokens.iter().sum::<f64>() / self.solution_tokens.len() as f64
         }
@@ -1621,7 +2000,7 @@ impl Plan {
         };
         let inputs = eta::Work {
             prompt_tokens: self.uncached_prompt(self.inputs_chars),
-            gen_tokens: INPUTS_EXPECTED_TOKENS,
+            gen_tokens: self.inputs_tokens,
             sandbox_seconds: 0.0,
         };
         let check = eta::Work {
@@ -1663,7 +2042,7 @@ impl Plan {
             .plus(check),
             Step::Inputs => inputs,
             Step::Majority => eta::Work {
-                sandbox_seconds: self.sandbox(MAJORITY_SECONDS),
+                sandbox_seconds: self.sandbox(self.majority_seconds),
                 ..eta::Work::default()
             },
         }
@@ -1733,9 +2112,21 @@ struct Run<'a, L, E, P> {
     llm: &'a L,
     exec: &'a E,
     lang: &'static languages::LanguageConfig,
+    /// The task asks for several files (see [`multi_file::expected_files`]):
+    /// solutions are written and checked as files. `None`: one file, as
+    /// before 1.2.0.
+    layout: Option<FileLayout>,
     /// Cancelled by the user or after a fatal error in one of the tasks.
     cancel: CancellationToken,
     shared: Mutex<Shared<P>>,
+}
+
+/// A program ready to compile (see [`Run::prepare`]).
+struct Prepared {
+    /// The code (several files: the start file's).
+    code: String,
+    /// Several files; empty for one code block.
+    files: Vec<SourceFile>,
 }
 
 /// One candidate solution while it is generated, checked and repaired.
@@ -1746,7 +2137,11 @@ struct Attempt<S> {
     /// Why the program did not compile (missing code block, no class with `main`,
     /// compiler message): reason for a repair round.
     failure: Option<String>,
+    /// The program (several files: the start file, see
+    /// [`multi_file::ExtractedFiles::main_content`]).
     code: Option<String>,
+    /// The program's files if the task asks for several (else empty).
+    files: Vec<SourceFile>,
     compiled: bool,
     passes: bool,
     example_outputs: Vec<StepOutput>,
@@ -1761,6 +2156,11 @@ struct Attempt<S> {
     /// The answer was cut off at the token limit: not compiled, reason for
     /// a repair round with [`prompts::TRUNCATED_REPAIR`].
     truncated: bool,
+    /// The program compiled but stopped on every example with an error that
+    /// does not depend on the input ([`startup_error`], kept in
+    /// `failure`): reason for a repair round with
+    /// [`prompts::runtime_repair_messages_in`].
+    crashed: bool,
 }
 
 impl<S> Attempt<S> {
@@ -1771,6 +2171,7 @@ impl<S> Attempt<S> {
             session: None,
             failure: None,
             code: None,
+            files: Vec::new(),
             compiled: false,
             passes: false,
             example_outputs: Vec::new(),
@@ -1778,13 +2179,14 @@ impl<S> Attempt<S> {
             fatal: None,
             reads_input: false,
             truncated: false,
+            crashed: false,
         }
     }
 
-    /// Takes a solution answer; one cut off at the token limit is marked
-    /// (see [`Attempt::truncated`]).
-    fn set_answer(&mut self, r: ChatResponse) {
-        self.truncated = r.finish_reason.as_deref() == Some("length");
+    /// Takes a solution answer; `truncated`: cut off at the token limit
+    /// (see [`Attempt::truncated`], [`Run::cut_off`]).
+    fn set_answer(&mut self, r: ChatResponse, truncated: bool) {
+        self.truncated = truncated;
         self.answer = Some(r.content);
     }
 }
@@ -1967,17 +2369,141 @@ where
         Ok(None)
     }
 
+    /// The inputs step: like [`Self::json_step`], but an answer cut off at
+    /// the token limit is not requested again – its complete inputs are
+    /// kept ([`salvage_inputs`]). Only if nothing can be kept, the second
+    /// request follows.
+    async fn inputs_step(
+        &self,
+        messages: Vec<super::llama::ChatMessage>,
+    ) -> Result<Option<InputsAnswer>, AiError> {
+        for t in [INPUTS_TEMPERATURE, RETRY_TEMPERATURE] {
+            let r = self
+                .chat(ChatRequest {
+                    messages: messages.clone(),
+                    temperature: t,
+                    max_tokens: INPUTS_MAX_TOKENS,
+                    json_schema: Some(prompts::inputs_schema()),
+                    seed: None,
+                    prefill: None,
+                    stop: Vec::new(),
+                })
+                .await?;
+            if let Some(v) = parse_json(&r.content) {
+                return Ok(Some(v));
+            }
+            if r.finish_reason.as_deref() == Some("length") {
+                if let Some(v) = salvage_inputs(&r.content) {
+                    self.shared().stats.inputs_salvaged = true;
+                    return Ok(Some(v));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// A solution request: the answer starts inside the code block and
     /// ends at its closing fence (no explanations).
+    ///
+    /// Several files: the answer starts with the first file's path and runs
+    /// to its end (one block per file), with a larger token limit.
     fn solution_request(&self, messages: Vec<super::llama::ChatMessage>) -> ChatRequest {
+        let (prefill, stop) = match self.layout {
+            None => (
+                prompts::code_prefill(self.lang.id),
+                vec![prompts::CODE_STOP.to_string()],
+            ),
+            Some(_) => (prompts::files_prefill(self.lang.id), Vec::new()),
+        };
         ChatRequest {
             messages,
             temperature: SOLUTION_TEMPERATURE,
-            max_tokens: SOLUTION_MAX_TOKENS,
+            max_tokens: solution_max_tokens(self.layout.as_ref()),
             json_schema: None,
             seed: None,
-            prefill: Some(prompts::code_prefill(self.lang.id)),
-            stop: vec![prompts::CODE_STOP.to_string()],
+            prefill: Some(prefill),
+            stop,
+        }
+    }
+
+    /// The solution answer was cut off at the token limit before its code
+    /// was complete. Several files run without a stop string: an answer cut
+    /// off in prose after its last closed code block is complete – if its
+    /// files can be read and (`api`: not needed) have a start; else the
+    /// rest of the files is probably missing.
+    fn cut_off(&self, r: &ChatResponse, api: bool) -> bool {
+        r.finish_reason.as_deref() == Some("length")
+            && !(self.layout.is_some()
+                && multi_file::blocks_closed(&r.content)
+                && multi_file::extract_files(&r.content, self.lang)
+                    .is_ok_and(|x| api || x.start_hint.is_none()))
+    }
+
+    /// Format of the solution answers.
+    fn format(&self) -> SolutionFormat {
+        if self.layout.is_some() {
+            SolutionFormat::Files
+        } else {
+            SolutionFormat::Single
+        }
+    }
+
+    /// The program in a solution answer, ready to compile: one code block
+    /// (`api`: no main needed), or the files of a multi-file answer (see
+    /// [`multi_file::extract_files`]). `Err`: English reason for a repair.
+    fn prepare(&self, answer: &str, api: bool) -> Result<Prepared, String> {
+        if self.layout.is_none() {
+            return match prompts::extract_code(answer, self.lang.id) {
+                None => Err("No code block found in the answer.".into()),
+                Some(c) if !api && languages::precheck(self.lang, &c).is_some() => {
+                    Err("The program needs exactly one top-level class with \
+                     `public static void main(String[] args)`."
+                        .into())
+                }
+                Some(c) => Ok(Prepared {
+                    code: c,
+                    files: Vec::new(),
+                }),
+            };
+        }
+        let x = multi_file::extract_files(answer, self.lang)?;
+        if let Some(layout) = self.layout.as_ref() {
+            let missing = multi_file::missing_files(layout, &x.files);
+            if !missing.is_empty() {
+                return Err(multi_file::missing_files_reason(&missing));
+            }
+        }
+        if let Some(hint) = x.start_hint.as_ref().filter(|_| !api) {
+            let rule = match self.lang.id {
+                "java" => "Exactly one class must have `public static void main(String[] args)`."
+                    .to_string(),
+                _ => format!(
+                    "The program must start with `{}` in the top folder.",
+                    self.layout
+                        .as_ref()
+                        .map(FileLayout::python_start)
+                        .unwrap_or_else(|| runner::python::DEFAULT_START.to_string())
+                ),
+            };
+            return Err(format!("{} {rule} ({hint})", multi_file::NO_SINGLE_START));
+        }
+        Ok(Prepared {
+            code: x.main_content(),
+            files: x.files,
+        })
+    }
+
+    /// Compiles a prepared program in `session`.
+    async fn compile_prepared(
+        &self,
+        session: &E::Session,
+        p: &Prepared,
+        api: bool,
+    ) -> Result<CompileOutcome, AiError> {
+        match (p.files.is_empty(), api) {
+            (true, false) => session.compile(&p.code).await,
+            (true, true) => session.compile_api(&p.code).await,
+            (false, api) => session.compile_files(&p.files, api).await,
         }
     }
 
@@ -1995,38 +2521,32 @@ where
         a.failure = None;
         a.passes = false;
         a.reads_input = false;
+        a.crashed = false;
         if a.truncated {
             // An incomplete program: compiling it only wastes time, the
             // repair asks for a shorter one.
             a.failure = Some(prompts::TRUNCATED_REPAIR.into());
             return Ok(());
         }
-        let code = match prompts::extract_code(&answer, self.lang.id) {
-            None => {
-                a.failure = Some("No code block found in the answer.".into());
+        let program = match self.prepare(&answer, false) {
+            Ok(p) => p,
+            Err(reason) => {
+                a.failure = Some(reason);
                 return Ok(());
             }
-            Some(c) if languages::precheck(self.lang, &c).is_some() => {
-                a.failure = Some(
-                    "The program needs exactly one top-level class with \
-                     `public static void main(String[] args)`."
-                        .into(),
-                );
-                return Ok(());
-            }
-            Some(c) => c,
         };
         let Some(session) = a.session.as_ref() else {
             return Ok(());
         };
         self.check()?;
-        let compiled = session.compile(&code).await?;
+        let compiled = self.compile_prepared(session, &program, false).await?;
         if !compiled.ok {
             a.failure = Some(compiler_text(compiled.output.as_ref()));
             return Ok(());
         }
         a.compiled = true;
-        a.code = Some(code);
+        a.code = Some(program.code);
+        a.files = program.files;
         a.example_outputs = if example_inputs.is_empty() {
             Vec::new()
         } else {
@@ -2044,6 +2564,31 @@ where
                     && fits_templates(templates, o)
                     && example_mode.matches(&ex.output, &o.stdout)
             });
+        // Stopped on every example (sheet examples; without them the empty
+        // input and the probe of a task without input) with an error that no
+        // input avoids (missing import, unknown name, class not found): the
+        // solution fails, the error message is the reason for a repair. The
+        // repaired program has to pass the same checks again.
+        let checked: Vec<usize> = if !examples.is_empty() {
+            (0..examples.len()).collect()
+        } else {
+            no_input.map(|c| vec![c.empty, c.probe]).unwrap_or_default()
+        };
+        let errors: Vec<Option<String>> = checked
+            .iter()
+            .map(|&i| {
+                a.example_outputs
+                    .get(i)
+                    .and_then(|o| startup_error(self.lang.id, o))
+            })
+            .collect();
+        if !errors.is_empty() && errors.iter().all(Option::is_some) {
+            a.passes = false;
+            a.crashed = true;
+            a.failure = errors.into_iter().next().flatten();
+            self.shared().stats.solutions_crashed += 1;
+            return Ok(());
+        }
         // A task without input (recognised from the text): reading input
         // disqualifies the solution, the empty input and the probe must give
         // the same valid output.
@@ -2079,6 +2624,521 @@ where
             a.fatal = Some(e);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Class and method tasks: test programs (issue #59)
+
+/// Longest answer of the test program step (5 short programs).
+const TEST_PROGRAMS_MAX_TOKENS: u32 = 1536;
+const TEST_PROGRAMS_TEMPERATURE: f32 = 0.4;
+
+impl<L, E, P> Run<'_, L, E, P>
+where
+    L: Llm + Sync,
+    E: Executor,
+    P: FnMut(AiProgress) + Send,
+{
+    /// Compiles a class or method solution (no main needed).
+    async fn check_api_answer(&self, a: &mut Attempt<E::Session>) -> Result<(), AiError> {
+        let answer = a.answer.clone().unwrap_or_default();
+        a.failure = None;
+        a.passes = false;
+        if a.truncated {
+            a.failure = Some(prompts::TRUNCATED_REPAIR.into());
+            return Ok(());
+        }
+        let program = match self.prepare(&answer, true) {
+            Ok(p) => p,
+            Err(reason) => {
+                a.failure = Some(reason);
+                return Ok(());
+            }
+        };
+        let Some(session) = a.session.as_ref() else {
+            return Ok(());
+        };
+        self.check()?;
+        let compiled = self.compile_prepared(session, &program, true).await?;
+        if !compiled.ok {
+            a.failure = Some(compiler_text(compiled.output.as_ref()));
+            return Ok(());
+        }
+        a.compiled = true;
+        a.passes = true;
+        a.code = Some(program.code);
+        a.files = program.files;
+        Ok(())
+    }
+
+    /// A test program request (several code blocks, no prefill).
+    fn programs_request(&self, messages: Vec<super::llama::ChatMessage>) -> ChatRequest {
+        ChatRequest {
+            messages,
+            temperature: TEST_PROGRAMS_TEMPERATURE,
+            max_tokens: TEST_PROGRAMS_MAX_TOKENS,
+            json_schema: None,
+            seed: None,
+            prefill: None,
+            stop: Vec::new(),
+        }
+    }
+
+    /// Runs `programs` against every survivor (in parallel, one container
+    /// each). A failed run aborts (sandbox error, cancelled).
+    async fn program_matrix(
+        &self,
+        sessions: &[E::Session],
+        programs: &[String],
+    ) -> Result<Vec<Vec<runner::ProgramOutcome>>, AiError> {
+        let s = sessions.len();
+        let done = AtomicUsize::new(0);
+        let runs = sessions.iter().map(|session| {
+            let done = &done;
+            async move {
+                self.check()?;
+                let r = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => Err(AiError::Cancelled),
+                    r = session.run_programs(programs) => r,
+                };
+                if r.is_err() {
+                    self.cancel.cancel();
+                }
+                let d = done.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                self.progress(
+                    Phase::Majority,
+                    format!(
+                        "Mehrheitsentscheid: Testprogramme mit Lösung {d} von {s} ausgeführt …"
+                    ),
+                    Some((d, s)),
+                );
+                r
+            }
+        });
+        let mut out = Vec::with_capacity(s);
+        let mut error: Option<AiError> = None;
+        for r in futures_util::future::join_all(runs).await {
+            match r {
+                Ok(o) => out.push(o),
+                Err(e) => {
+                    if error
+                        .as_ref()
+                        .is_none_or(|old| matches!(old, AiError::Cancelled))
+                    {
+                        error = Some(e);
+                    }
+                }
+            }
+        }
+        match error {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
+    /// Test generation for a class or method task (see
+    /// [`super::api_tests`]): 3 solutions (classes/methods, no main) and test
+    /// programs in parallel; the solutions are compiled (one repair round),
+    /// every test program runs against every compiled solution, the
+    /// majority per program gives the expected output. Too few usable
+    /// programs: once more programs are requested.
+    async fn generate_api(
+        &self,
+        req: &GenerateRequest,
+        settings: Settings,
+        kind: super::api_task::ApiKind,
+        started: Instant,
+    ) -> Result<GenerateResult, AiError> {
+        use super::api_tests;
+        let lang = self.lang;
+        let n = settings.solutions;
+        let mode = req.compare_mode.unwrap_or_default();
+        let class_name = super::api_task::api_class_name(&req.task_text);
+        let signatures = super::api_task::signature_hints(&req.task_text);
+        let ctx = prompts::ApiContext {
+            class_name: class_name.as_deref(),
+            signatures: &signatures,
+        };
+        let base_messages = match &self.layout {
+            None => prompts::api_solution_messages(&req.task_text, lang.id, &ctx),
+            Some(l) => prompts::api_multi_solution_messages(&req.task_text, lang.id, &ctx, l),
+        };
+        let program_messages = prompts::test_program_messages(&req.task_text, lang.id, &ctx);
+        {
+            let mut s = self.shared();
+            // No structure step: the examples of such a task are method
+            // calls, not stdin pairs.
+            s.plan.solution_chars = chars(&base_messages);
+            s.plan.inputs_chars = chars(&program_messages);
+            s.plan.parallel_inputs = true;
+            s.plan.inputs_tokens = TEST_PROGRAMS_EXPECTED_TOKENS;
+            s.plan.majority_seconds = MATRIX_SECONDS;
+        }
+        self.step(Step::Round);
+        self.progress(
+            Phase::Solutions,
+            format!(
+                "{n} Lösungen und Testprogramme werden gleichzeitig geschrieben (sie kommen \
+                 zusammen an) …"
+            ),
+            Some((0, n)),
+        );
+
+        // Solutions (one request, n answers) while the containers start.
+        let done = AtomicUsize::new(0);
+        let first_round = async {
+            let sessions = futures_util::future::join_all((0..n).map(|_| async {
+                self.check()?;
+                let s = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => Err(AiError::Cancelled),
+                    s = self.exec.open(lang.id) => s,
+                };
+                if matches!(&s, Err(e) if !matches!(e, AiError::Cancelled)) {
+                    self.cancel.cancel();
+                }
+                s
+            }));
+            let (answers, sessions) = futures_util::future::join(
+                self.chat_n(self.solution_request(base_messages.clone()), n),
+                sessions,
+            )
+            .await;
+            let mut attempts: Vec<Attempt<E::Session>> = sessions
+                .into_iter()
+                .map(|session| {
+                    let mut a = Attempt::new(base_messages.clone());
+                    match session {
+                        Ok(s) => a.session = Some(s),
+                        Err(e) => self.record_error(&mut a, e, false),
+                    }
+                    a
+                })
+                .collect();
+            let answers = match answers {
+                Ok(rs) => rs,
+                Err(e) => {
+                    if let Some(a) = attempts.iter_mut().find(|a| a.fatal.is_none()) {
+                        self.record_error(a, e, true);
+                    }
+                    return attempts;
+                }
+            };
+            let done = &done;
+            let checks = attempts.iter_mut().zip(answers).map(|(a, r)| async move {
+                let cut = self.cut_off(&r, true);
+                a.set_answer(r, cut);
+                if a.fatal.is_none() {
+                    if let Err(e) = self.check_api_answer(a).await {
+                        self.record_error(a, e, false);
+                    }
+                }
+                let d = done.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                self.progress(
+                    Phase::Solutions,
+                    format!("Lösung {d} von {n} übersetzt …"),
+                    Some((d, n)),
+                );
+            });
+            futures_util::future::join_all(checks).await;
+            attempts
+        };
+        let solutions_step = async {
+            let phase = Instant::now();
+            let mut attempts = first_round.await;
+            self.shared().stats.phase_ms.solutions = ms(phase.elapsed());
+            let phase = Instant::now();
+            for _ in 0..settings.repair_rounds {
+                let passed = attempts.iter().filter(|a| a.passes).count();
+                if attempts.iter().any(|a| a.fatal.is_some())
+                    || !api_tests::repairs_needed(n, passed)
+                {
+                    break;
+                }
+                let k = attempts
+                    .iter()
+                    .filter(|a| a.failure.is_some() && a.session.is_some())
+                    .count();
+                if k > 0 {
+                    self.step(Step::Repairs(k));
+                }
+                let repairs = attempts
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, a)| a.failure.is_some() && a.session.is_some())
+                    .map(|(i, a)| async move {
+                        self.progress(
+                            Phase::Solutions,
+                            format!("Lösung {} von {n} wird repariert …", i + 1),
+                            Some((i + 1, n)),
+                        );
+                        let failure = a.failure.clone().unwrap_or_default();
+                        let answer = a.answer.clone().unwrap_or_default();
+                        a.messages = if a.truncated {
+                            prompts::truncated_repair_messages_in(
+                                std::mem::take(&mut a.messages),
+                                &answer,
+                                lang.id,
+                                self.format(),
+                            )
+                        } else {
+                            prompts::repair_messages_in(
+                                std::mem::take(&mut a.messages),
+                                &answer,
+                                &failure,
+                                lang.id,
+                                self.format(),
+                            )
+                        };
+                        match self.chat(self.solution_request(a.messages.clone())).await {
+                            Ok(r) => {
+                                let cut = self.cut_off(&r, true);
+                                a.set_answer(r, cut);
+                                self.shared().stats.solutions_repaired += 1;
+                                if let Err(e) = self.check_api_answer(a).await {
+                                    self.record_error(a, e, false);
+                                }
+                            }
+                            Err(e) => {
+                                a.failure = None;
+                                self.record_error(a, e, true);
+                            }
+                        }
+                    });
+                futures_util::future::join_all(repairs).await;
+            }
+            self.shared().stats.phase_ms.repairs = ms(phase.elapsed());
+            attempts
+        };
+        // Test programs alongside (only the task is needed).
+        let programs_step = async {
+            let phase = Instant::now();
+            let r = self
+                .chat(self.programs_request(program_messages.clone()))
+                .await;
+            self.shared().stats.phase_ms.inputs = ms(phase.elapsed());
+            r
+        };
+        let (mut attempts, programs_answer) =
+            futures_util::future::join(solutions_step, programs_step).await;
+
+        let all_sessions = |attempts: &mut Vec<Attempt<E::Session>>| -> Vec<E::Session> {
+            attempts
+                .iter_mut()
+                .filter_map(|a| a.session.take())
+                .collect()
+        };
+        if let Some(e) = first_fatal(&mut attempts) {
+            close_all(all_sessions(&mut attempts)).await;
+            return Err(e);
+        }
+        if attempts
+            .iter()
+            .all(|a| a.llm_error.is_some() || a.answer.is_none())
+        {
+            close_all(all_sessions(&mut attempts)).await;
+            if let Some(e) = attempts.iter_mut().find_map(|a| a.llm_error.take()) {
+                return Err(e);
+            }
+        }
+        let programs_answer = match programs_answer {
+            Ok(r) => r,
+            Err(e) => {
+                close_all(all_sessions(&mut attempts)).await;
+                return Err(e);
+            }
+        };
+        // Failed solutions need no container any more.
+        close_all(
+            attempts
+                .iter_mut()
+                .filter(|a| !a.passes)
+                .filter_map(|a| a.session.take())
+                .collect::<Vec<_>>(),
+        )
+        .await;
+        let compiled = attempts.iter().filter(|a| a.passes).count();
+        let mut codes: Vec<(String, Vec<SourceFile>)> = Vec::new();
+        let mut sessions: Vec<E::Session> = Vec::new();
+        for a in attempts.into_iter().filter(|a| a.passes) {
+            if let (Some(code), Some(session)) = (a.code, a.session) {
+                codes.push((code, a.files));
+                sessions.push(session);
+            }
+        }
+        {
+            let mut s = self.shared();
+            s.stats.solutions_compiled = compiled;
+            s.stats.solutions_passed = sessions.len();
+        }
+
+        let mut programs = prompts::extract_blocks(&programs_answer.content, lang.id);
+        let mut vote = api_tests::ProgramVote::default();
+        let mut results: Vec<Vec<runner::ProgramOutcome>> = vec![Vec::new(); sessions.len()];
+        // Sandbox time of the matrix only (a follow-up request counts as
+        // writing programs, `phase_ms.inputs`).
+        let mut matrix_ms = 0u64;
+        if !sessions.is_empty() {
+            // Matrix, and once more programs if too few are usable.
+            let mut conversation = (program_messages.clone(), programs_answer.content.clone());
+            let mut asked_more = false;
+            let mut ran = 0;
+            loop {
+                if programs.len() > ran {
+                    self.step(Step::Majority);
+                    self.progress(
+                        Phase::Majority,
+                        format!(
+                            "Mehrheitsentscheid: {} Testprogramme laufen gegen {} Lösungen …",
+                            programs.len() - ran,
+                            sessions.len()
+                        ),
+                        Some((0, sessions.len())),
+                    );
+                    let matrix = Instant::now();
+                    let new = match self.program_matrix(&sessions, &programs[ran..]).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            close_all(sessions).await;
+                            return Err(e);
+                        }
+                    };
+                    matrix_ms += ms(matrix.elapsed());
+                    for (all, more) in results.iter_mut().zip(new) {
+                        all.extend(more);
+                    }
+                    ran = programs.len();
+                    let complete: Vec<Option<Vec<runner::ProgramOutcome>>> =
+                        results.iter().map(|r| Some(r.clone())).collect();
+                    vote = api_tests::vote_programs(&mode, &programs, &complete);
+                }
+                if asked_more
+                    || vote.tests.len() >= api_tests::GREEN_MIN_TESTS
+                    || programs.len() >= prompts::MAX_TEST_PROGRAMS
+                {
+                    break;
+                }
+                asked_more = true;
+                self.step(Step::Inputs);
+                self.progress(
+                    Phase::Inputs,
+                    "Zu wenige brauchbare Testprogramme – weitere werden geschrieben …".into(),
+                    None,
+                );
+                let more_phase = Instant::now();
+                let messages = prompts::more_programs_messages(
+                    conversation.0.clone(),
+                    &conversation.1,
+                    lang.id,
+                );
+                let r = self.chat(self.programs_request(messages.clone())).await;
+                self.shared().stats.phase_ms.inputs += ms(more_phase.elapsed());
+                let answer = match r {
+                    Ok(r) => r.content,
+                    Err(AiError::Cancelled) => {
+                        close_all(sessions).await;
+                        return Err(AiError::Cancelled);
+                    }
+                    // The model failed for the follow-up: keep what there is.
+                    Err(_) => break,
+                };
+                for p in prompts::extract_blocks(&answer, lang.id) {
+                    let key: String = p.split_whitespace().collect();
+                    if programs.len() < prompts::MAX_TEST_PROGRAMS
+                        && !programs
+                            .iter()
+                            .any(|o| o.split_whitespace().collect::<String>() == key)
+                    {
+                        programs.push(p);
+                    }
+                }
+                conversation = (messages, answer);
+            }
+        }
+        close_all(sessions).await;
+        let reference = vote
+            .wins
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(&a.0)))
+            .map(|(i, _)| codes[i].clone());
+        let evidence = api_tests::ApiEvidence {
+            solutions: n,
+            compiled,
+            programs: programs.len(),
+            vote,
+        };
+        let method = super::api_task::method_name(&req.task_text);
+        let note = api_tests::kind_note(
+            kind,
+            method
+                .as_deref()
+                .filter(|_| kind == super::api_task::ApiKind::MethodDemo),
+        );
+        let mut confidence = api_tests::decide_api_confidence(&evidence, &note);
+        let red = confidence.level == ConfidenceLevel::Red;
+        let (reference, reference_files) = split_reference(reference);
+        if let Some(files) = reference_files.as_ref().filter(|_| !red) {
+            confidence.reasons.push(multi_file_reason(files));
+        }
+
+        let mut shared = self.shared();
+        let mut stats = std::mem::take(&mut shared.stats);
+        stats.phase_ms.majority = matrix_ms;
+        stats.programs_generated = evidence.programs;
+        stats.programs_discarded = evidence.programs - evidence.vote.tests.len();
+        // Without a clear majority or with a split (not unanimous).
+        stats.tests_dropped = evidence.vote.dropped + evidence.vote.split;
+        stats.tests_redundant = evidence.vote.redundant;
+        stats.tokens_per_second = (shared.tps_n > 0).then(|| shared.tps_sum / shared.tps_n as f64);
+        stats.duration_ms = ms(started.elapsed());
+        stats.measured_speeds = shared.meter.measured(shared.plan.prior);
+        stats.prompt_ms = (eta::covered_seconds(&shared.prompt_spans) * 1000.0).round() as u64;
+        drop(shared);
+        Ok(GenerateResult {
+            tests: if red { Vec::new() } else { evidence.vote.tests },
+            reference_solution: if red { None } else { reference },
+            reference_files: if red { None } else { reference_files },
+            confidence,
+            suggested_compare_mode: None,
+            compare_mode: mode,
+            output_templates: Vec::new(),
+            input_format: String::new(),
+            input_constraints: String::new(),
+            stats,
+            // Test programs bring their own values: nothing to vary.
+            variation_suggested: false,
+            unsupported: None,
+            io_assumption_note: None,
+            task_kind: TaskKind::Api,
+        })
+    }
+}
+
+/// The reference solution as single-file field and, if it has several
+/// files, as files.
+fn split_reference(
+    r: Option<(String, Vec<SourceFile>)>,
+) -> (Option<String>, Option<Vec<SourceFile>>) {
+    match r {
+        None => (None, None),
+        Some((code, files)) => (Some(code), (files.len() > 1).then_some(files)),
+    }
+}
+
+/// German note for a reference solution of several files.
+pub fn multi_file_reason(files: &[SourceFile]) -> String {
+    let paths = files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Mehrere Dateien: Die Musterlösung besteht aus {} Dateien ({paths}). Der \
+         Variationstest ist bei mehreren Dateien noch nicht möglich.",
+        files.len()
+    )
 }
 
 /// Indices of the empty input and the probe in the check inputs, for a
@@ -2309,6 +3369,7 @@ pub fn vote(
             // From all valid outputs, also those that missed the templates
             // (e.g. „441.0“ for an integer placeholder).
             alternatives: alternatives(mode, &raw, &maj.members),
+            program: None,
         });
     }
     v
@@ -2324,22 +3385,32 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
 ) -> Result<GenerateResult, AiError> {
     let started = Instant::now();
     let lang = req.validate()?;
-    // Only a class without a main program: nothing to run on stdin, an
-    // invented main would become the "truth" (issue #59).
-    if super::api_task::class_only_task(&req.task_text) {
+    // A class without a main program, or a method plus a program without
+    // console input/output: an invented main would become the "truth".
+    // Test programs call the methods directly instead (issue #59).
+    let api_kind = super::api_task::api_task_kind(&req.task_text);
+    if api_kind.is_some() && !runner::test_program::supported(lang) {
         return Ok(api_task_result(req, &settings, started));
     }
-    // A method plus a program, without console input/output: the tests'
-    // input/output is an assumption – at most yellow, with a note.
+    // Method tasks take the test program branch above, so this is `None`
+    // on the stdin path since 1.2.0; the cap of 1.1.2 stays for safety.
     let method_demo = super::api_task::method_demo_task(&req.task_text);
+    // Several files (1.2.0): only if the text asks for them; every other
+    // task keeps the single-file prompts and checks.
+    let layout =
+        Some(multi_file::expected_files(&req.task_text, lang.id)).filter(FileLayout::is_multi);
+    let multi = layout.is_some();
+    let solution_scale = solution_max_tokens(layout.as_ref()) as f64 / SOLUTION_MAX_TOKENS as f64;
     let run = Run {
         llm,
         exec,
         lang,
+        layout,
         cancel: cancel.child_token(),
         shared: Mutex::new(Shared {
             stats: Stats {
                 solutions_requested: settings.solutions,
+                multi_file: multi,
                 ..Stats::default()
             },
             tps_sum: 0.0,
@@ -2359,9 +3430,12 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                     solutions: settings.solutions,
                     parallel_inputs: true,
                     no_input: false,
+                    solution_scale,
                     solution_tokens: Vec::new(),
                     compiled: lang.id == "java",
                     prior: settings.speeds.unwrap_or_else(eta::default_speeds),
+                    inputs_tokens: INPUTS_EXPECTED_TOKENS,
+                    majority_seconds: MAJORITY_SECONDS,
                 }
             },
             meter: eta::Meter::default(),
@@ -2379,6 +3453,9 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
         }
     };
     let body = async {
+        if let Some(kind) = api_kind {
+            return run.generate_api(req, settings, kind, started).await;
+        }
         // 1. Structure.
         run.progress(
             Phase::Structure,
@@ -2406,12 +3483,13 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             drop_contradicted_templates(report.templates, &report.from_model, &declared, &examples);
         // Templates never become examples or tests.
         let (examples, template_examples) = drop_template_examples(examples, &templates);
+        let (templates, incomplete) = drop_incomplete_templates(templates, &examples);
         {
             let mut s = run.shared();
             s.stats.examples_found = examples.len();
             s.stats.examples_discarded = discarded + template_examples;
             s.stats.templates_found = templates.len();
-            s.stats.templates_discarded = report.discarded + contradicted;
+            s.stats.templates_discarded = report.discarded + contradicted + incomplete;
             s.stats.templates_merged = report.merged;
             s.stats.phase_ms.structure = ms(phase.elapsed());
         }
@@ -2464,8 +3542,9 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             .map(|e| (e.input.clone(), e.output.clone()))
             .collect();
         // The inputs prompt sees the verified sheet pairs (never model outputs).
+        let input_format = usable_input_format(&structure, no_input);
         let inputs_ctx = prompts::InputsContext {
-            input_format: &structure.input_format,
+            input_format,
             output_format: &structure.output_format,
             constraints: &structure.input_constraints,
             examples: &example_pairs,
@@ -2481,14 +3560,17 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             .then(|| prompts::class_name_from_task(&req.task_text))
             .flatten();
         let ctx = SolutionContext {
-            input_format: &structure.input_format,
+            input_format,
             output_format: &structure.output_format,
             examples: &example_pairs,
             output_templates: &templates,
             class_name: class_name.as_deref(),
             no_input,
         };
-        let base_messages = prompts::solution_messages(&req.task_text, lang.id, &ctx);
+        let base_messages = match &run.layout {
+            None => prompts::solution_messages(&req.task_text, lang.id, &ctx),
+            Some(l) => prompts::multi_solution_messages(&req.task_text, lang.id, &ctx, l),
+        };
         let n = settings.solutions;
         {
             let mut s = run.shared();
@@ -2561,7 +3643,8 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             let (examples, example_mode, run_inputs, templates, done) =
                 (&examples, &example_mode, &run_inputs, &templates, &done);
             let checks = attempts.iter_mut().zip(answers).map(|(a, r)| async move {
-                a.set_answer(r);
+                let cut = run.cut_off(&r, false);
+                a.set_answer(r, cut);
                 if a.fatal.is_none() {
                     if let Err(e) = run
                         .check_answer(a, examples, example_mode, run_inputs, templates, strict)
@@ -2586,12 +3669,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             }
             let phase = Instant::now();
             let r = run
-                .json_step::<InputsAnswer>(
-                    prompts::inputs_messages(&req.task_text, &inputs_ctx),
-                    prompts::inputs_schema(),
-                    INPUTS_TEMPERATURE,
-                    INPUTS_MAX_TOKENS,
-                )
+                .inputs_step(prompts::inputs_messages(&req.task_text, &inputs_ctx))
                 .await;
             run.shared().stats.phase_ms.inputs = ms(phase.elapsed());
             r
@@ -2601,8 +3679,10 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             let mut attempts = first_round.await;
             run.shared().stats.phase_ms.solutions = ms(phase.elapsed());
             let phase = Instant::now();
-            // Repair rounds only for programs that did not compile and only if
-            // no clear majority passed already.
+            // Repair rounds only for programs that did not compile, read input
+            // although the task has none or stopped on every example with an
+            // error independent of the input, and only if no clear majority
+            // passed already.
             for _ in 0..settings.repair_rounds {
                 let passed = attempts.iter().filter(|a| a.passes).count();
                 if attempts.iter().any(|a| a.fatal.is_some()) || !repairs_needed(n, passed) {
@@ -2631,29 +3711,42 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                             );
                             let failure = a.failure.clone().unwrap_or_default();
                             let answer = a.answer.clone().unwrap_or_default();
+                            let format = run.format();
                             a.messages = if a.truncated {
-                                prompts::truncated_repair_messages(
+                                prompts::truncated_repair_messages_in(
                                     std::mem::take(&mut a.messages),
                                     &answer,
                                     lang.id,
+                                    format,
                                 )
                             } else if a.reads_input {
-                                prompts::no_input_repair_messages(
+                                prompts::no_input_repair_messages_in(
                                     std::mem::take(&mut a.messages),
                                     &answer,
                                     lang.id,
+                                    format,
                                 )
-                            } else {
-                                prompts::repair_messages(
+                            } else if a.crashed {
+                                prompts::runtime_repair_messages_in(
                                     std::mem::take(&mut a.messages),
                                     &answer,
                                     &failure,
                                     lang.id,
+                                    format,
+                                )
+                            } else {
+                                prompts::repair_messages_in(
+                                    std::mem::take(&mut a.messages),
+                                    &answer,
+                                    &failure,
+                                    lang.id,
+                                    format,
                                 )
                             };
                             match run.chat(run.solution_request(a.messages.clone())).await {
                                 Ok(r) => {
-                                    a.set_answer(r);
+                                    let cut = run.cut_off(&r, false);
+                                    a.set_answer(r, cut);
                                     run.shared().stats.solutions_repaired += 1;
                                     if let Err(e) = run
                                         .check_answer(
@@ -2737,12 +3830,17 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
         // Per survivor: code, outputs on the check inputs, sandbox and the
         // conversation (for a repair after the vote, see `ignoring_input`).
         #[allow(clippy::type_complexity)]
-        let survivors: Vec<(String, Vec<StepOutput>, E::Session, Conversation)> = attempts
+        let survivors: Vec<(
+            (String, Vec<SourceFile>),
+            Vec<StepOutput>,
+            E::Session,
+            Conversation,
+        )> = attempts
             .into_iter()
             .filter(|a| a.passes)
             .filter_map(|a| {
                 let conv = (a.messages, a.answer.unwrap_or_default());
-                Some((a.code?, a.example_outputs, a.session?, conv))
+                Some(((a.code?, a.files), a.example_outputs, a.session?, conv))
             })
             .collect();
         {
@@ -2756,7 +3854,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
 
         let finish = |run: &Run<'_, L, E, _>,
                       tests: Vec<GeneratedTest>,
-                      reference: Option<String>,
+                      reference: Option<(String, Vec<SourceFile>)>,
                       ev: Evidence| {
             let mut shared = run.shared();
             let mut stats = std::mem::take(&mut shared.stats);
@@ -2781,11 +3879,19 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                 note
             });
             let red = confidence.level == ConfidenceLevel::Red;
-            // Method tasks: the variation check would vary an assumed main.
-            let variation_suggested = (fixed_values || stats.no_input) && method_demo.is_none();
+            let (reference, reference_files) = split_reference(reference);
+            if let Some(files) = reference_files.as_ref().filter(|_| !red) {
+                confidence.reasons.push(multi_file_reason(files));
+            }
+            // Method tasks: the variation check would vary an assumed main;
+            // several files: not possible yet.
+            let variation_suggested = (fixed_values || stats.no_input)
+                && method_demo.is_none()
+                && reference_files.is_none();
             GenerateResult {
                 tests: if red { Vec::new() } else { tests },
                 reference_solution: if red { None } else { reference },
+                reference_files: if red { None } else { reference_files },
                 confidence,
                 suggested_compare_mode: suggested,
                 compare_mode: mode,
@@ -2794,12 +3900,13 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                 } else {
                     templates.clone()
                 },
-                input_format: structure.input_format.clone(),
+                input_format: input_format.to_string(),
                 input_constraints: structure.input_constraints.clone(),
                 stats,
                 variation_suggested,
                 unsupported: None,
                 io_assumption_note,
+                task_kind: TaskKind::Program,
             }
         };
         let mut evidence = Evidence {
@@ -2807,6 +3914,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             compiled,
             survivors: survivors.len(),
             examples: examples.len(),
+            reads_input: !no_input_confirmed,
             ..Evidence::default()
         };
         if survivors.is_empty() {
@@ -2824,27 +3932,67 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             );
             let phase = Instant::now();
             let r = run
-                .json_step::<InputsAnswer>(
-                    prompts::inputs_messages(&req.task_text, &inputs_ctx),
-                    prompts::inputs_schema(),
-                    INPUTS_TEMPERATURE,
-                    INPUTS_MAX_TOKENS,
-                )
+                .inputs_step(prompts::inputs_messages(&req.task_text, &inputs_ctx))
                 .await;
             run.shared().stats.phase_ms.inputs = ms(phase.elapsed());
             r
         } else {
             inputs_answer
         };
-        let generated = match inputs_answer {
-            Ok(answer) => {
-                clean_inputs(&answer.map(|a| a.inputs).unwrap_or_default(), &check_inputs)
-            }
+        let raw_inputs = match inputs_answer {
+            Ok(answer) => answer.map(|a| a.inputs).unwrap_or_default(),
             Err(e) => {
                 close_all(survivors.into_iter().map(|s| s.2)).await;
                 return Err(e);
             }
         };
+        // Inputs that are really outputs (see `looks_like_output`) are
+        // dropped; if nothing is left, the model is told so once and asked
+        // again.
+        let output_texts: Vec<&str> = std::iter::once(structure.output_format.as_str())
+            .chain(templates.iter().map(|t| t.text.as_str()))
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        let (mut generated, mut like_output) =
+            keep_inputs(&raw_inputs, &check_inputs, &output_texts);
+        let retry_line = if generated.is_empty() {
+            raw_inputs
+                .iter()
+                .find_map(|i| output_line(i, &output_texts))
+        } else {
+            None
+        };
+        if let Some(line) = retry_line {
+            run.step(Step::Inputs);
+            run.progress(
+                Phase::Inputs,
+                "Die KI schrieb Ausgaben statt Testeingaben – neue Testeingaben werden erzeugt …"
+                    .into(),
+                None,
+            );
+            let phase = Instant::now();
+            let previous = serde_json::json!({ "inputs": raw_inputs }).to_string();
+            let r = run
+                .inputs_step(prompts::inputs_retry_messages(
+                    prompts::inputs_messages(&req.task_text, &inputs_ctx),
+                    &previous,
+                    &line,
+                ))
+                .await;
+            run.shared().stats.phase_ms.inputs += ms(phase.elapsed());
+            match r {
+                Ok(answer) => {
+                    let raw = answer.map(|a| a.inputs).unwrap_or_default();
+                    let (kept, dropped) = keep_inputs(&raw, &check_inputs, &output_texts);
+                    generated = kept;
+                    like_output += dropped;
+                }
+                Err(e) => {
+                    close_all(survivors.into_iter().map(|s| s.2)).await;
+                    return Err(e);
+                }
+            }
+        }
         // Inputs outside the limits the task states are dropped. Limits
         // the sheet's own examples break were misread: not used.
         let limits = super::limits::parse(&structure.input_constraints, &req.task_text)
@@ -2861,6 +4009,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             let mut st = run.shared();
             st.stats.inputs_generated = generated.len();
             st.stats.inputs_out_of_range = before - generated.len();
+            st.stats.inputs_like_output = like_output;
         }
 
         // 6. Majority vote: every surviving solution runs the new inputs in its
@@ -2988,11 +4137,12 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                 async move {
                     let (messages, answer) = &convs[i];
                     let samples = ignored_samples(results[i].as_deref(), all_inputs);
-                    let messages = prompts::input_ignored_repair_messages(
+                    let messages = prompts::input_ignored_repair_messages_in(
                         messages.clone(),
                         answer,
                         lang.id,
                         &samples,
+                        run.format(),
                     );
                     let r = match run.chat(run.solution_request(messages)).await {
                         Ok(r) => r,
@@ -3001,18 +4151,21 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                         Err(_) => return Ok(None),
                     };
                     run.shared().stats.solutions_repaired += 1;
-                    if r.finish_reason.as_deref() == Some("length") {
+                    if run.cut_off(&r, false) {
                         return Ok(None);
                     }
-                    let Some(code) = prompts::extract_code(&r.content, lang.id)
-                        .filter(|c| languages::precheck(lang, c).is_none())
-                    else {
+                    let Ok(program) = run.prepare(&r.content, false) else {
                         return Ok(None);
                     };
                     run.check()?;
-                    if !sessions[i].compile(&code).await?.ok {
+                    if !run
+                        .compile_prepared(&sessions[i], &program, false)
+                        .await?
+                        .ok
+                    {
                         return Ok(None);
                     }
+                    let code = (program.code, program.files);
                     run.check()?;
                     let outs = sessions[i].run(all_inputs).await?;
                     let passes = outs.len() == all_inputs.len()
@@ -3124,6 +4277,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
         evidence.prompt_merged = v.prompt_merged;
         evidence.invalid = v.invalid;
         evidence.overflow = overflow;
+        evidence.inputs_like_output = like_output;
         Ok(finish(&run, v.tests, reference, evidence))
     };
     tokio::select! {
@@ -3214,7 +4368,7 @@ pub async fn run(
     // Start value of the remaining time: the speeds of the last run of this
     // model, else conservative defaults.
     let settings = Settings {
-        solutions: model.solutions as usize,
+        solutions: super::llama::server_slots(model.solutions as usize),
         repair_rounds: 1,
         speeds: Some(super::models::load_speeds(&model.id).unwrap_or_else(eta::default_speeds)),
     };
@@ -3265,10 +4419,18 @@ mod tests {
                 c.len() - 1
             };
             (self.answer)(req, n).map(|content| ChatResponse {
+                // `CUT_AT_LIMIT` in an answer: cut off at the token limit.
+                finish_reason: Some(
+                    if content.contains("CUT_AT_LIMIT") {
+                        "length"
+                    } else {
+                        "stop"
+                    }
+                    .into(),
+                ),
                 content,
                 completion_tokens: Some(10),
                 tokens_per_second: Some(20.0),
-                finish_reason: Some("stop".into()),
                 stopping_word: None,
                 ..ChatResponse::default()
             })
@@ -3311,6 +4473,8 @@ mod tests {
         closed: usize,
         compiles: usize,
         runs: usize,
+        /// Paths of every program of several files compiled (with `api`).
+        file_sets: Vec<(Vec<String>, bool)>,
     }
 
     struct MockExec {
@@ -3346,7 +4510,15 @@ mod tests {
             .next()
             .and_then(|t| t.parse().ok())
             .unwrap_or(0);
-        if code.contains("crash") {
+        if code.contains("nameerror") {
+            // main.py forgot an import: stops at every input.
+            StepOutput {
+                stderr: "Traceback (most recent call last):\n  File \"/work/main.py\", line 4, \
+                         in <module>\nNameError: name 'Punkt' is not defined\n"
+                    .into(),
+                ..step("", 1)
+            }
+        } else if code.contains("crash") {
             step("", 1)
         } else if code.contains("constant") {
             // Prints the result of the sheet example for every input.
@@ -3443,6 +4615,70 @@ mod tests {
             self.counters.lock().unwrap().runs += inputs.len();
             let code = self.code.lock().unwrap().clone();
             Ok(inputs.iter().map(|i| output_for(&code, i)).collect())
+        }
+
+        async fn compile_api(&self, code: &str) -> Result<CompileOutcome, AiError> {
+            self.compile(code).await
+        }
+
+        /// The files' contents joined: the keywords work as for one file.
+        async fn compile_files(
+            &self,
+            files: &[SourceFile],
+            api: bool,
+        ) -> Result<CompileOutcome, AiError> {
+            self.counters
+                .lock()
+                .unwrap()
+                .file_sets
+                .push((files.iter().map(|f| f.path.clone()).collect(), api));
+            let joined: String = files.iter().map(|f| f.content.as_str()).collect();
+            self.compile(&joined).await
+        }
+
+        /// Test programs `call:<text>`: the solution's keyword decides the
+        /// output (`rev` reversed, `upper` upper case, `crashp` exit 1);
+        /// `nocompile` never compiles, `needx` only with a solution
+        /// containing `withx`.
+        async fn run_programs(
+            &self,
+            programs: &[String],
+        ) -> Result<Vec<runner::ProgramOutcome>, AiError> {
+            self.counters.lock().unwrap().runs += programs.len();
+            let code = self.code.lock().unwrap().clone();
+            Ok(programs
+                .iter()
+                .map(|p| {
+                    let compiles = !p.contains("nocompile")
+                        && (!p.contains("needx") || code.contains("withx"));
+                    if !compiles {
+                        return runner::ProgramOutcome {
+                            compiled: false,
+                            compile: Some(step("error: cannot find symbol", 1)),
+                            output: None,
+                        };
+                    }
+                    let arg = p
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix("call:"))
+                        .unwrap_or("")
+                        .trim();
+                    let out = if code.contains("crashp") {
+                        step("", 1)
+                    } else if code.contains("upper") {
+                        step(&format!("{}\n", arg.to_uppercase()), 0)
+                    } else if code.contains("rev") {
+                        step(&format!("{}\n", arg.chars().rev().collect::<String>()), 0)
+                    } else {
+                        step("?\n", 0)
+                    };
+                    runner::ProgramOutcome {
+                        compiled: true,
+                        compile: Some(step("", 0)),
+                        output: Some(out),
+                    }
+                })
+                .collect())
         }
 
         async fn close(self) {
@@ -3770,6 +5006,26 @@ mod tests {
             ..Evidence::default()
         };
         assert_eq!(decide_confidence(&base).level, ConfidenceLevel::Green);
+        // A task that reads input with a single test: at most yellow, with
+        // the reason; without input one test is all there is (green).
+        let one = Evidence {
+            tests: 1,
+            reads_input: true,
+            ..base.clone()
+        };
+        let c = decide_confidence(&one);
+        assert_eq!(c.level, ConfidenceLevel::Yellow);
+        assert!(c.reasons.iter().any(|r| r == SINGLE_TEST_REASON), "{c:?}");
+        let c = decide_confidence(&Evidence {
+            tests: 2,
+            ..one.clone()
+        });
+        assert_eq!(c.level, ConfidenceLevel::Green);
+        let c = decide_confidence(&Evidence {
+            reads_input: false,
+            ..one
+        });
+        assert_eq!(c.level, ConfidenceLevel::Green);
         // 2 of 3 agree, no examples: yellow, the disagreement is named.
         let c = decide_confidence(&Evidence {
             solutions: 3,
@@ -3923,6 +5179,156 @@ mod tests {
                 ("1\n".into(), "42\n".into())
             ]
         );
+    }
+
+    #[test]
+    fn inputs_that_are_outputs_are_recognized() {
+        // KI-Benchmark py-temperaturrechner: the model wrote whole output
+        // transcripts as inputs.
+        let format =
+            "Temperaturrechner\nGeben Sie eine Temperatur in Grad Celsius ein: <celsius> °C \
+                      entspricht <kelvin> K und <fahrenheit> °F.";
+        let texts = [format];
+        assert!(looks_like_output(
+            "Temperaturrechner\nGeben Sie eine Temperatur in Grad Celsius ein: 100 °C entspricht \
+             373.15 K und 212.0 °F.\n",
+            &texts
+        ));
+        // Real inputs stay.
+        for input in ["25\n", "-40\n", "36.6\n", "abc\n", "25,5\n", "\n", "Grad\n"] {
+            assert!(!looks_like_output(input, &texts), "{input:?}");
+        }
+        // Short or number-only lines never count (they can be real inputs).
+        assert!(!looks_like_output("1 1 4 5\n", &["Fläche: 1 1 4 5"]));
+        assert!(!looks_like_output("Anna\n", &["Hallo Anna!"]));
+        // Without output texts nothing is dropped.
+        assert!(!looks_like_output("Temperaturrechner\n", &[]));
+    }
+
+    #[test]
+    fn outputs_written_as_inputs_are_dropped_and_asked_again() {
+        // KI-Benchmark py-temperaturrechner: readsInput true, but the input
+        // format says "no input" and the model wrote whole outputs as inputs.
+        let structure = serde_json::json!({
+            "inputFormat": "no input",
+            "readsInput": true,
+            "outputFormat": "Verdoppler-Programm\nDas Doppelte ist <n>",
+            "examples": [{"input": "21", "output": "42"}],
+            "compareMode": "lines"
+        })
+        .to_string();
+        let inputs_calls = Mutex::new(0usize);
+        let llm = MockLlm::new(|r: &ChatRequest, _| {
+            if is_structure(r) {
+                Ok(structure.clone())
+            } else if is_inputs(r) {
+                let mut c = inputs_calls.lock().unwrap();
+                *c += 1;
+                Ok(if *c == 1 {
+                    r#"{"inputs": ["Verdoppler-Programm\nDas Doppelte ist 8", "Verdoppler-Programm\n7"]}"#
+                } else {
+                    r#"{"inputs": ["3", "-4", "100"]}"#
+                }
+                .to_string())
+            } else {
+                Ok(program("double"))
+            }
+        });
+        let r = generate_with(&llm, req(None), 3).unwrap();
+        assert_ne!(
+            r.confidence.level,
+            ConfidenceLevel::Red,
+            "{:?}",
+            r.confidence
+        );
+        let inputs: Vec<&str> = r.tests.iter().map(|t| t.input.as_str()).collect();
+        assert_eq!(inputs, ["21\n", "3\n", "-4\n", "100\n"]);
+        assert_eq!(r.stats.inputs_like_output, 2);
+        let calls = llm.calls();
+        // No "Input format: no input" in any prompt.
+        assert!(calls.iter().all(|c| c
+            .messages
+            .iter()
+            .all(|m| !m.content.contains("Input format: no input"))));
+        // The second inputs request shows the first answer and says why.
+        let retry: Vec<&ChatRequest> = calls.iter().filter(|c| is_inputs(c)).collect();
+        assert_eq!(retry.len(), 2);
+        assert_eq!(retry[1].messages.len(), 4);
+        assert!(retry[1].messages[2].content.contains("Verdoppler-Programm"));
+        assert!(retry[1].messages[3]
+            .content
+            .contains("These are not inputs: they contain text that the program prints (\"Verdoppler-Programm\")"));
+    }
+
+    #[test]
+    fn outputs_as_inputs_twice_give_an_honest_red() {
+        let structure = serde_json::json!({
+            "inputFormat": "eine Zahl",
+            "readsInput": true,
+            "outputFormat": "Verdoppler-Programm\nDas Doppelte ist <n>",
+            "examples": [],
+            "compareMode": "lines"
+        })
+        .to_string();
+        let llm = MockLlm::new(scripted(
+            structure,
+            vec!["double"],
+            r#"{"inputs": ["Verdoppler-Programm\nDas Doppelte ist 8"]}"#,
+        ));
+        let r = generate_with(
+            &llm,
+            req_with_text("Lies eine Zahl und gib das Doppelte aus."),
+            3,
+        )
+        .unwrap();
+        assert_eq!(r.confidence.level, ConfidenceLevel::Red);
+        assert_eq!(r.confidence.reasons[0], INPUTS_LIKE_OUTPUT_REASON);
+        assert_eq!(r.stats.inputs_like_output, 2);
+        assert_eq!(llm.calls().iter().filter(|c| is_inputs(c)).count(), 2);
+    }
+
+    #[test]
+    fn keep_inputs_counts_the_outputs() {
+        // A line with a value is no literal part of the format; the
+        // heading line is.
+        let texts = ["Summe der Zahlen\nErgebnis: <s>"];
+        let raw: Vec<String> = ["1 2", "Summe der Zahlen\nErgebnis: 3", "1 2", "4 5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (kept, dropped) = keep_inputs(&raw, &["4 5\n".to_string()], &texts);
+        assert_eq!(kept, ["1 2\n"]);
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            output_line("x\nSumme der Zahlen: 3", &["Summe der Zahlen: 3"]).as_deref(),
+            Some("Summe der Zahlen: 3")
+        );
+        assert_eq!(output_line("Ergebnis: 3", &texts), None);
+    }
+
+    #[test]
+    fn contradictory_no_input_format_is_not_shown() {
+        let s = Structure {
+            input_format: "no input".into(),
+            reads_input: Some(true),
+            ..Structure::default()
+        };
+        assert_eq!(usable_input_format(&s, false), "");
+        // Without input the format is kept (it is not shown anyway).
+        assert_eq!(usable_input_format(&s, true), "no input");
+        let s = Structure {
+            input_format: "eine Zahl n".into(),
+            reads_input: Some(true),
+            ..Structure::default()
+        };
+        assert_eq!(usable_input_format(&s, false), "eine Zahl n");
+        let s = Structure {
+            input_format: "keine Eingabe".into(),
+            reads_input: Some(true),
+            ..Structure::default()
+        };
+        assert_eq!(usable_input_format(&s, false), "");
+        assert_eq!(usable_input_format(&Structure::default(), false), "");
     }
 
     #[test]
@@ -4082,32 +5488,347 @@ mod tests {
         assert_eq!(r.stats.solutions_ignoring_input, 3);
     }
 
+    fn is_programs(r: &ChatRequest) -> bool {
+        prompts::is_step(&r.messages, prompts::TEST_PROGRAM_RULES)
+    }
+    fn is_api_solution(r: &ChatRequest) -> bool {
+        prompts::is_step(&r.messages, prompts::API_SOLUTION_RULES)
+    }
+    fn blocks(lang: &str, programs: &[&str]) -> String {
+        programs
+            .iter()
+            .map(|p| format!("```{lang}\n{p}\n```\n"))
+            .collect()
+    }
+
+    /// Model for a class or method task: solutions in order (repairs
+    /// included), test programs, follow-up programs.
+    fn api_model(
+        solutions: Vec<&'static str>,
+        programs: String,
+        more: String,
+    ) -> impl Fn(&ChatRequest, usize) -> Result<String, AiError> + Sync {
+        let counter = Mutex::new(0usize);
+        move |r, _| {
+            if is_structure(r) || is_inputs(r) {
+                panic!("no structure or inputs step for a class or method task");
+            }
+            if is_programs(r) {
+                return Ok(if r.messages.len() > 2 {
+                    more.clone()
+                } else {
+                    programs.clone()
+                });
+            }
+            assert!(is_api_solution(r), "unexpected request");
+            let mut c = counter.lock().unwrap();
+            let s = solutions[*c % solutions.len()];
+            *c += 1;
+            Ok(if r.messages[1].content.contains("Write Java") {
+                format!("```java\n// {s}\npublic class BankAccount {{ }}\n```")
+            } else {
+                format!("```python\n# {s}\ndef doppelt(n):\n    return 2 * n\n```")
+            })
+        }
+    }
+
+    fn java_req(text: &str) -> GenerateRequest {
+        GenerateRequest {
+            task_text: text.into(),
+            language: "java".into(),
+            compare_mode: None,
+        }
+    }
+
     #[test]
-    fn class_only_task_is_reported_without_model() {
-        let llm = MockLlm::new(|_: &ChatRequest, _| -> Result<String, AiError> {
-            panic!("no model call for a class-only task")
-        });
-        let r = generate_with(
+    fn class_task_gets_test_programs() {
+        let llm = MockLlm::new(api_model(
+            vec!["rev"],
+            blocks(
+                "java",
+                &["call:Uni", "call:abc", "call:Hallo Welt", "call:x"],
+            ),
+            String::new(),
+        ));
+        let exec = MockExec::new();
+        let token = CancellationToken::new();
+        let r = block_on(generate(
             &llm,
-            GenerateRequest {
-                task_text: no_input::tests::BANK_ACCOUNT.into(),
-                language: "java".into(),
-                compare_mode: None,
-            },
-            3,
-        )
+            &exec,
+            &java_req(no_input::tests::BANK_ACCOUNT),
+            settings(3),
+            &token,
+            |_| {},
+        ))
         .unwrap();
-        assert_eq!(r.unsupported, Some(Unsupported::ApiTask));
-        assert_eq!(r.confidence.level, ConfidenceLevel::Red);
-        assert_eq!(r.confidence.reasons, vec![API_TASK_REASON.to_string()]);
-        assert!(r.tests.is_empty());
-        assert!(r.reference_solution.is_none());
+        assert_eq!(r.task_kind, TaskKind::Api);
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        assert!(r.confidence.reasons[0].starts_with("Klassen-Aufgabe"));
+        assert_eq!(r.tests.len(), 4);
+        assert_eq!(r.tests[0].expected, "inU\n");
+        assert_eq!(r.tests[0].input, "");
+        assert_eq!(r.tests[0].program.as_deref(), Some("call:Uni\n"));
+        assert_eq!(r.tests[2].expected, "tleW ollaH\n");
+        assert!(r.unsupported.is_none());
+        assert!(r.io_assumption_note.is_none());
         assert!(!r.variation_suggested);
+        assert!(r.reference_solution.as_ref().unwrap().contains("rev"));
         assert_eq!(r.stats.solutions_requested, 3);
-        assert!(llm.calls().is_empty());
+        assert_eq!(r.stats.solutions_passed, 3);
+        assert_eq!(r.stats.programs_generated, 4);
+        assert_eq!(r.stats.programs_discarded, 0);
+        // One request for the 3 solutions, one for the programs; no repair.
+        let mut b = llm.batches();
+        b.sort();
+        assert_eq!(b, vec![1, 3]);
+        // The solution prompt names class and signatures from the task.
+        let sol = llm.calls().into_iter().find(is_api_solution).unwrap();
+        assert!(sol.messages[1]
+            .content
+            .contains("Class named by the task: BankAccount"));
+        assert!(sol.messages[1].content.contains("`deposit(double amount)`"));
+        let c = exec.get();
+        assert_eq!((c.opened, c.closed), (3, 3));
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["taskKind"], "api");
+        assert_eq!(v["tests"][0]["program"], "call:Uni\n");
+        assert_eq!(v["tests"][0]["input"], "");
+    }
+
+    #[test]
+    fn disagreeing_solution_makes_test_programs_yellow() {
+        // „Uni“: 2 × „inU“, 1 × „UNI“ – dropped since 1.2.0-e5 instead of
+        // taking the 2:1 majority; upper-case palindromes agree.
+        let llm = MockLlm::new(api_model(
+            vec!["rev", "rev", "upper"],
+            blocks("java", &["call:Uni", "call:ABA", "call:XYX", "call:OTTO"]),
+            String::new(),
+        ));
+        let r = generate_with(&llm, java_req(no_input::tests::BANK_ACCOUNT), 3).unwrap();
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Yellow,
+            "{:?}",
+            r.confidence
+        );
+        assert_eq!(r.tests.len(), 3);
+        assert!(r.tests.iter().all(|t| t.agreement == 1.0));
+        assert!(r.tests.iter().all(|t| !t.expected.contains("inU")));
+        assert!(
+            r.confidence
+                .reasons
+                .iter()
+                .any(|x| x.starts_with("1 Testprogramm(e) verworfen, weil")),
+            "{:?}",
+            r.confidence
+        );
+    }
+
+    #[test]
+    fn too_few_programs_are_requested_once_more() {
+        // Two programs do not compile against the solutions: discarded;
+        // one more request brings the tests to three.
+        let llm = MockLlm::new(api_model(
+            vec!["rev"],
+            blocks(
+                "java",
+                &["call:Uni", "nocompile", "needx call:a", "call:ab"],
+            ),
+            blocks("java", &["call:Uni", "call:abc"]),
+        ));
+        let r = generate_with(&llm, java_req(no_input::tests::BANK_ACCOUNT), 3).unwrap();
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        assert_eq!(
+            r.tests
+                .iter()
+                .map(|t| t.expected.as_str())
+                .collect::<Vec<_>>(),
+            vec!["inU\n", "ba\n", "cba\n"]
+        );
+        assert_eq!(r.stats.programs_generated, 5);
+        assert_eq!(r.stats.programs_discarded, 2);
+        assert!(
+            r.confidence
+                .reasons
+                .iter()
+                .any(|x| x.contains("2 Testprogramm(e) verworfen")),
+            "{:?}",
+            r.confidence
+        );
+        let more: Vec<ChatRequest> = llm
+            .calls()
+            .into_iter()
+            .filter(|c| is_programs(c) && c.messages.len() > 2)
+            .collect();
+        assert_eq!(more.len(), 1);
+        assert!(more[0].messages[3]
+            .content
+            .starts_with(prompts::MORE_PROGRAMS));
+    }
+
+    #[test]
+    fn method_task_gets_test_programs_instead_of_stdin_tests() {
+        // Decision 9: Backwards only gets test programs.
+        let llm = MockLlm::new(api_model(
+            vec!["rev"],
+            blocks("python", &["call:Uni", "call:Rentner", "call:ab"]),
+            String::new(),
+        ));
+        let r = generate_with(&llm, req_with_text(METHOD_DEMO), 3).unwrap();
+        assert_eq!(r.task_kind, TaskKind::Api);
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        assert!(
+            r.confidence.reasons[0].starts_with("Methoden-Aufgabe")
+                && r.confidence.reasons[0].contains("die Methode doppelt direkt"),
+            "{:?}",
+            r.confidence
+        );
+        assert!(r.io_assumption_note.is_none());
+        assert!(r
+            .tests
+            .iter()
+            .all(|t| t.input.is_empty() && t.program.is_some()));
+        assert!(!r.variation_suggested);
+        // The same task asking for console input and output stays a program.
+        let text = format!("{METHOD_DEMO} Das Programm liest n ein und gibt doppelt(n) aus.");
+        let llm = MockLlm::new(scripted(
+            structure_json(&[("21", "42"), ("5", "10")], "lines"),
+            vec!["double"],
+            r#"{"inputs": ["0", "-3", "7"]}"#,
+        ));
+        let r = generate_with(&llm, req_with_text(&text), 3).unwrap();
+        assert_eq!(r.task_kind, TaskKind::Program);
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        assert!(r.tests.iter().all(|t| t.program.is_none()));
+    }
+
+    /// 1.2.0-e5 (java-klassen-mehrdatei, seed 2): a class task repairs a
+    /// solution that did not compile also when the two others compiled, and
+    /// is green only when every solution voted.
+    #[test]
+    fn class_task_repairs_every_failed_solution() {
+        let programs = blocks(
+            "java",
+            &["call:Uni", "call:abc", "call:Hallo Welt", "call:x"],
+        );
+        // The repair (4th solution answer) compiles: all 3 vote, green.
+        let llm = MockLlm::new(api_model(
+            vec!["rev", "SYNTAX", "rev"],
+            programs.clone(),
+            String::new(),
+        ));
+        let r = generate_with(&llm, java_req(no_input::tests::BANK_ACCOUNT), 3).unwrap();
+        assert_eq!(r.stats.solutions_repaired, 1);
+        assert_eq!(r.stats.solutions_compiled, 3);
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        // The repair fails as well: 2 of 3 voted, at most yellow.
+        let llm = MockLlm::new(api_model(
+            vec!["rev", "SYNTAX", "rev", "SYNTAX"],
+            programs,
+            String::new(),
+        ));
+        let r = generate_with(&llm, java_req(no_input::tests::BANK_ACCOUNT), 3).unwrap();
+        assert_eq!(r.stats.solutions_repaired, 1);
+        assert_eq!(r.stats.solutions_compiled, 2);
+        assert!(!r.tests.is_empty());
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Yellow,
+            "{:?}",
+            r.confidence
+        );
+        assert!(r
+            .confidence
+            .reasons
+            .iter()
+            .any(|x| x.starts_with("1 von 3 Lösungen") && x.contains("höchstens Gelb")));
+    }
+
+    #[test]
+    fn class_task_without_compiling_solution_or_programs_is_red() {
+        // Every solution fails to compile, also after the repair.
+        let llm = MockLlm::new(api_model(
+            vec!["SYNTAX"],
+            blocks("java", &["call:Uni"]),
+            String::new(),
+        ));
+        let exec = MockExec::new();
+        let token = CancellationToken::new();
+        let r = block_on(generate(
+            &llm,
+            &exec,
+            &java_req(no_input::tests::BANK_ACCOUNT),
+            settings(3),
+            &token,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(r.confidence.level, ConfidenceLevel::Red);
+        assert!(r.tests.is_empty() && r.reference_solution.is_none());
+        assert!(
+            r.confidence.reasons[1].contains("Keine der 3 Lösungen"),
+            "{:?}",
+            r.confidence
+        );
+        assert_eq!(r.stats.solutions_repaired, 3);
+        let c = exec.get();
+        assert_eq!(c.runs, 0);
+        assert_eq!((c.opened, c.closed), (3, 3));
+
+        // No usable test program, also not after asking once more.
+        let llm = MockLlm::new(api_model(
+            vec!["rev"],
+            "Keine Programme.".into(),
+            blocks("java", &["nocompile"]),
+        ));
+        let r = generate_with(&llm, java_req(no_input::tests::BANK_ACCOUNT), 3).unwrap();
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Red,
+            "{:?}",
+            r.confidence
+        );
+        assert!(r.tests.is_empty());
+        assert_eq!(r.stats.programs_generated, 1);
+    }
+
+    #[test]
+    fn class_task_in_a_language_without_test_programs_is_reported() {
+        // Fallback only: every supported language has test programs.
+        let mut req = java_req(no_input::tests::BANK_ACCOUNT);
+        req.language = "java".into();
+        let lang = languages::get("java").unwrap();
+        assert!(runner::test_program::supported(lang));
+        let r = api_task_result(&req, &settings(3), Instant::now());
+        assert_eq!(r.unsupported, Some(Unsupported::ApiTask));
+        assert_eq!(r.confidence.reasons, vec![API_TASK_REASON.to_string()]);
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["unsupported"], "API_TASK");
-        assert_eq!(v["variationSuggested"], false);
     }
 
     /// Method task with a demo program: the text asks for the method
@@ -4116,48 +5837,6 @@ mod tests {
         Methode public static int doppelt(int n), die eine Zahl als Eingabeparameter erhält und \
         das Doppelte zurückgibt. Der Aufruf doppelt(21) würde z.B. 42 zurückliefern, doppelt(5) \
         würde 10 zurückliefern.";
-
-    #[test]
-    fn method_demo_task_is_at_most_yellow_with_note() {
-        let llm = MockLlm::new(scripted(
-            structure_json(&[("21", "42"), ("5", "10")], "lines"),
-            vec!["double"],
-            r#"{"inputs": ["0", "-3", "7"]}"#,
-        ));
-        let r = generate_with(&llm, req_with_text(METHOD_DEMO), 3).unwrap();
-        // All solutions agree on every test: green without the cap.
-        assert_eq!(
-            r.confidence.level,
-            ConfidenceLevel::Yellow,
-            "{:?}",
-            r.confidence
-        );
-        let note = r.io_assumption_note.clone().unwrap();
-        assert!(note.contains("die Methode doppelt"), "{note}");
-        assert!(note.contains("eine Zeile einliest"), "{note}");
-        assert_eq!(r.confidence.reasons[0], note);
-        assert!(!r.tests.is_empty());
-        assert!(r.unsupported.is_none());
-        assert!(!r.variation_suggested);
-        let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(v["ioAssumptionNote"], note.as_str());
-
-        // The same task asking for console input and output: green.
-        let text = format!("{METHOD_DEMO} Das Programm liest n ein und gibt doppelt(n) aus.");
-        let llm = MockLlm::new(scripted(
-            structure_json(&[("21", "42"), ("5", "10")], "lines"),
-            vec!["double"],
-            r#"{"inputs": ["0", "-3", "7"]}"#,
-        ));
-        let r = generate_with(&llm, req_with_text(&text), 3).unwrap();
-        assert_eq!(
-            r.confidence.level,
-            ConfidenceLevel::Green,
-            "{:?}",
-            r.confidence
-        );
-        assert!(r.io_assumption_note.is_none());
-    }
 
     #[test]
     fn method_demo_cap_keeps_red_and_yellow() {
@@ -4268,6 +5947,89 @@ mod tests {
         assert_eq!(r.confidence.level, ConfidenceLevel::Green);
     }
 
+    /// 1.2.0 (py-package): a program that compiles but stops on every
+    /// example with an error no input avoids (`NameError`) is repaired with
+    /// the error message; an ordinary crash or a wrong output is not.
+    #[test]
+    fn startup_error_on_every_example_is_repaired() {
+        let llm = MockLlm::new({
+            let s = structure_json(&[("21", "42")], "lines");
+            move |r: &ChatRequest, _| {
+                if is_structure(r) {
+                    Ok(s.clone())
+                } else if is_inputs(r) {
+                    Ok(r#"{"inputs": ["3"]}"#.into())
+                } else if is_repair(r) {
+                    let c = &r.messages[3].content;
+                    assert!(c.starts_with("The program compiles, but it stops"), "{c}");
+                    assert!(c.contains("NameError: name 'Punkt' is not defined"), "{c}");
+                    Ok(program("double"))
+                } else {
+                    Ok(program("nameerror"))
+                }
+            }
+        });
+        let r = generate_with(&llm, req(None), 3).unwrap();
+        assert_eq!(r.stats.solutions_crashed, 3);
+        assert_eq!(r.stats.solutions_repaired, 3);
+        assert_eq!(r.stats.solutions_passed, 3);
+        assert_eq!(r.confidence.level, ConfidenceLevel::Green);
+        // Still broken after the one repair round: red, no second round.
+        let llm = MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["nameerror"],
+            r#"{"inputs": ["3"]}"#,
+        ));
+        let r = generate_with(&llm, req(None), 3).unwrap();
+        assert_eq!(r.stats.solutions_repaired, 3);
+        assert_eq!(r.stats.solutions_crashed, 6);
+        assert_eq!(r.stats.llm_calls, 6);
+        assert_eq!(r.confidence.level, ConfidenceLevel::Red);
+        // A clear majority passed: no repair (as for compile errors).
+        let llm = MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["double", "nameerror", "double"],
+            r#"{"inputs": ["3"]}"#,
+        ));
+        let r = generate_with(&llm, req(None), 3).unwrap();
+        assert_eq!(r.stats.solutions_repaired, 0);
+        assert_eq!(r.stats.solutions_crashed, 1);
+    }
+
+    #[test]
+    fn startup_errors_are_recognised() {
+        let err = |stderr: &str, code: i64| StepOutput {
+            stderr: stderr.into(),
+            ..step("", code)
+        };
+        let py = "Traceback (most recent call last):\n  File \"main.py\", line 1\n\
+                  ModuleNotFoundError: No module named 'geometrie.punk'\n";
+        assert!(startup_error("python", &err(py, 1))
+            .unwrap()
+            .ends_with("No module named 'geometrie.punk'"));
+        assert!(startup_error("python", &err("NameError: name 'x' is not defined", 1)).is_some());
+        assert!(startup_error("python", &err("ImportError: cannot import name 'A'", 1)).is_some());
+        // Errors that can depend on the input, a valid run, a time-out.
+        assert!(startup_error("python", &err("ValueError: invalid literal", 1)).is_none());
+        assert!(startup_error("python", &err("EOFError: EOF when reading a line", 1)).is_none());
+        assert!(startup_error("python", &err("NameError: x", 0)).is_none());
+        let mut slow = err("NameError: x", 1);
+        slow.timed_out = true;
+        assert!(startup_error("python", &slow).is_none());
+        // A line that only mentions the error inside other text.
+        assert!(startup_error("python", &err("print: NameError: x", 1)).is_none());
+        let java = "Exception in thread \"main\" java.lang.NoClassDefFoundError: bank/Konto\n";
+        assert!(startup_error("java", &err(java, 1)).is_some());
+        assert!(startup_error(
+            "java",
+            &err("Error: Could not find or load main class Main", 1)
+        )
+        .is_some());
+        let npe = "Exception in thread \"main\" java.lang.NullPointerException\n";
+        assert!(startup_error("java", &err(npe, 1)).is_none());
+        assert!(startup_error("java", &err(java, 0)).is_none());
+    }
+
     #[test]
     fn only_one_repair_round() {
         let llm = MockLlm::new(scripted(
@@ -4298,6 +6060,9 @@ mod tests {
         assert!(r.tests.is_empty());
         assert_eq!(r.stats.solutions_compiled, 3);
         assert_eq!(r.stats.solutions_passed, 0);
+        // Wrong outputs and a crash without a startup error: no repair.
+        assert_eq!(r.stats.solutions_repaired, 0);
+        assert_eq!(r.stats.solutions_crashed, 0);
     }
 
     #[test]
@@ -4605,10 +6370,30 @@ mod tests {
             solutions: 3,
             parallel_inputs: true,
             no_input: false,
+            solution_scale: 1.0,
             solution_tokens: Vec::new(),
             compiled: true,
             prior: eta::default_speeds(),
+            inputs_tokens: INPUTS_EXPECTED_TOKENS,
+            majority_seconds: MAJORITY_SECONDS,
         }
+    }
+
+    #[test]
+    fn remaining_work_of_test_programs() {
+        let mut p = plan(Step::Round);
+        let before = p.work(Step::Round);
+        p.inputs_tokens = TEST_PROGRAMS_EXPECTED_TOKENS;
+        p.majority_seconds = MATRIX_SECONDS;
+        let after = p.work(Step::Round);
+        assert!(
+            (after.gen_tokens
+                - before.gen_tokens
+                - (TEST_PROGRAMS_EXPECTED_TOKENS - INPUTS_EXPECTED_TOKENS))
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(p.work(Step::Majority).sandbox_seconds, MATRIX_SECONDS.0);
     }
 
     #[test]
@@ -5141,6 +6926,39 @@ mod tests {
         );
     }
 
+    /// Regression 1.2.0-e2 (`java-warenkorb-mehrdatei`): the template of the
+    /// third output line („Zu zahlen: <Betrag nach dem Gutschein>“) was
+    /// discarded (placeholder with spaces), the other two stayed – every
+    /// correct solution then failed the sheet's example. A verified example
+    /// that does not fit the templates drops them all.
+    #[test]
+    fn templates_contradicting_an_example_are_dropped() {
+        let t = |text: &str, p: &str| OutputTemplate {
+            text: text.into(),
+            placeholders: vec![p.into()],
+        };
+        let templates = vec![
+            t("Artikel: <Anzahl>", "<Anzahl>"),
+            t("Summe: <Summe>", "<Summe>"),
+        ];
+        let ex = |output: &str| Example {
+            input: "2\nBrot 250 2\nMilch 119 3\n300".into(),
+            output: output.into(),
+        };
+        let (kept, dropped) = drop_incomplete_templates(
+            templates.clone(),
+            &[ex("Artikel: 5\nSumme: 857\nZu zahlen: 557")],
+        );
+        assert!(kept.is_empty());
+        assert_eq!(dropped, 2);
+        // An example the templates describe keeps them; so does no example.
+        let (kept, dropped) =
+            drop_incomplete_templates(templates.clone(), &[ex("Artikel: 5\nSumme: 857")]);
+        assert_eq!((kept.len(), dropped), (2, 0));
+        let (kept, dropped) = drop_incomplete_templates(templates, &[]);
+        assert_eq!((kept.len(), dropped), (2, 0));
+    }
+
     fn no_input_structure() -> String {
         serde_json::json!({
             "inputFormat": "no input",
@@ -5383,6 +7201,63 @@ mod tests {
             }
             Ok(rs)
         }
+    }
+
+    #[test]
+    fn cut_off_inputs_keep_their_complete_strings() {
+        let a = salvage_inputs(r#"{"inputs": ["1 2", "a\"b\\", "1000\nE 1\nA"#).unwrap();
+        assert_eq!(a.inputs, vec!["1 2", "a\"b\\"]);
+        // Escapes and non-ASCII characters are decoded like JSON.
+        let a = salvage_inputs("{\"inputs\":[\"\\u00e4\\n\", \"ü\",").unwrap();
+        assert_eq!(a.inputs, vec!["ä\n", "ü"]);
+        // Nothing complete, no array, or not the inputs key.
+        assert!(salvage_inputs(r#"{"inputs": ["1000\nE 1"#).is_none());
+        assert!(salvage_inputs(r#"{"inputs": "#).is_none());
+        assert!(salvage_inputs(r#"{"other": ["1", "2"#).is_none());
+        assert!(salvage_inputs("").is_none());
+    }
+
+    /// The inputs answer is cut off at the token limit like llama-server
+    /// reports it (`finish_reason` "length", JSON not closed).
+    struct CutInputsLlm<F>(MockLlm<F>);
+
+    impl<F: Fn(&ChatRequest, usize) -> Result<String, AiError> + Sync> Llm for CutInputsLlm<F> {
+        async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+            Ok(self.chat_n(req, 1).await?.remove(0))
+        }
+        async fn chat_n(&self, req: &ChatRequest, n: usize) -> Result<Vec<ChatResponse>, AiError> {
+            let mut rs = self.0.chat_n(req, n).await?;
+            if is_inputs(req) {
+                for r in &mut rs {
+                    r.finish_reason = Some("length".into());
+                }
+            }
+            Ok(rs)
+        }
+    }
+
+    #[test]
+    fn cut_off_inputs_answer_is_salvaged_without_second_request() {
+        let llm = CutInputsLlm(MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["double"],
+            r#"{"inputs": ["5", "7", "1000\n1\n2\n3"#,
+        )));
+        let r = generate_with_llm(&llm, req(None), 3).unwrap();
+        assert_eq!(llm.0.calls().iter().filter(|c| is_inputs(c)).count(), 1);
+        assert!(r.stats.inputs_salvaged);
+        assert_eq!(r.stats.inputs_generated, 2);
+
+        // Nothing to keep: the second request follows as before.
+        let llm = CutInputsLlm(MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["double"],
+            r#"{"inputs": ["1000\n1\n2"#,
+        )));
+        let r = generate_with_llm(&llm, req(None), 3).unwrap();
+        assert_eq!(llm.0.calls().iter().filter(|c| is_inputs(c)).count(), 2);
+        assert!(!r.stats.inputs_salvaged);
+        assert_eq!(r.stats.inputs_generated, 0);
     }
 
     #[test]
@@ -6500,5 +8375,267 @@ mod tests {
             &["Ergebnis: -3000000".to_string()]
         ));
         assert!(overflow_suspect("", "Ergebnis: -2147483648.\n", &[]));
+    }
+
+    // --- Several files (1.2.0, P4) ---------------------------------------------
+
+    const MULTI_TASK: &str = "Lies eine ganze Zahl n und gib 2·n aus. Die Klassen Rechner und \
+        Main stehen jeweils in einer eigenen Datei.\n\nBeispiel:\nEingabe:\n  21\nAusgabe:\n  42\n";
+
+    /// A Java answer of two files; `main` goes into `Main.java`.
+    fn two_files(rechner: &str, main: &str) -> String {
+        format!(
+            "```java\n// File: {rechner}\npublic class Rechner {{ int f(int n) {{ return n; }} }}\n```\n\n\
+             ```java\n// File: Main.java\npublic class Main {{\n    // {main}\n    public static void \
+             main(String[] a) {{ }}\n}}\n```"
+        )
+    }
+
+    fn multi_model(
+        answers: Vec<String>,
+    ) -> impl Fn(&ChatRequest, usize) -> Result<String, AiError> + Sync {
+        let counter = Mutex::new(0usize);
+        move |r, _| {
+            if is_structure(r) {
+                Ok(structure_json(&[("21", "42")], "lines"))
+            } else if is_inputs(r) {
+                Ok(r#"{"inputs": ["1", "2", "3", "7"]}"#.into())
+            } else {
+                let mut c = counter.lock().unwrap();
+                let a = answers[*c % answers.len()].clone();
+                *c += 1;
+                Ok(a)
+            }
+        }
+    }
+
+    #[test]
+    fn multi_file_task_gets_tests_from_files() {
+        let llm = MockLlm::new(multi_model(vec![two_files("Rechner.java", "double")]));
+        let exec = MockExec::new();
+        let token = CancellationToken::new();
+        let r = block_on(generate(
+            &llm,
+            &exec,
+            &java_req(MULTI_TASK),
+            settings(3),
+            &token,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        assert!(!r.tests.is_empty());
+        assert!(r.stats.multi_file);
+        let files = r.reference_files.as_ref().expect("Mehrere Dateien");
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["Rechner.java", "Main.java"]);
+        // The single-file field holds the start file.
+        assert!(r
+            .reference_solution
+            .as_ref()
+            .unwrap()
+            .contains("class Main"));
+        assert!(r
+            .confidence
+            .reasons
+            .iter()
+            .any(|x| x.starts_with("Mehrere Dateien: Die Musterlösung besteht aus 2 Dateien")));
+        assert!(!r.variation_suggested);
+        // Compiled as files, not as one program.
+        let c = exec.get();
+        assert_eq!(c.file_sets.len(), 3);
+        assert!(c.file_sets.iter().all(|(p, api)| p.len() == 2 && !api));
+        drop(c);
+        // Solution requests: multi-file prefill, no stop, larger limit.
+        let solution = llm
+            .calls()
+            .into_iter()
+            .find(|c| prompts::is_step(&c.messages, "one ```java code block per file"))
+            .expect("Mehrdatei-Lösung");
+        assert_eq!(solution.prefill.as_deref(), Some("```java\n// File: "));
+        assert!(solution.stop.is_empty());
+        assert_eq!(solution.max_tokens, 1024);
+        assert!(solution.messages[1]
+            .content
+            .contains("Classes that go into files of their own: `Rechner`, `Main`"));
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["referenceFiles"][1]["path"], "Main.java");
+    }
+
+    #[test]
+    fn single_file_tasks_keep_their_requests_and_results() {
+        let llm = MockLlm::new(scripted(
+            structure_json(&[("21", "42")], "lines"),
+            vec!["double"],
+            r#"{"inputs": ["1", "2", "3"]}"#,
+        ));
+        let exec = MockExec::new();
+        let token = CancellationToken::new();
+        let r = block_on(generate(
+            &llm,
+            &exec,
+            &req(None),
+            settings(3),
+            &token,
+            |_| {},
+        ))
+        .unwrap();
+        assert!(!r.stats.multi_file);
+        assert!(r.reference_files.is_none());
+        assert!(exec.get().file_sets.is_empty());
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("referenceFiles").is_none());
+        for c in llm.calls().iter().filter(|c| c.prefill.is_some()) {
+            assert_eq!(c.prefill.as_deref(), Some("```python\n"));
+            assert_eq!(c.stop, vec![prompts::CODE_STOP.to_string()]);
+            assert_eq!(c.max_tokens, SOLUTION_MAX_TOKENS);
+        }
+    }
+
+    #[test]
+    fn invalid_paths_and_two_mains_are_repaired() {
+        // First round: an invalid path, two classes with main, a good one;
+        // the repairs bring good answers.
+        let two_mains = "```java\n// File: A.java\npublic class A { public static void main(String[] x) {} }\n```\n```java\n// File: B.java\npublic class B { public static void main(String[] x) {} }\n```".to_string();
+        let llm = MockLlm::new(multi_model(vec![
+            two_files("../Rechner.java", "double"),
+            two_mains,
+            two_files("Rechner.java", "double"),
+            two_files("Rechner.java", "double"),
+            two_files("Rechner.java", "double"),
+        ]));
+        let r = generate_with(&llm, java_req(MULTI_TASK), 3).unwrap();
+        assert_eq!(r.stats.solutions_passed, 3, "{:?}", r.confidence);
+        assert_eq!(r.stats.solutions_repaired, 2);
+        let repairs: Vec<String> = llm
+            .calls()
+            .into_iter()
+            .filter(|c| c.prefill.is_some() && c.messages.len() > 2)
+            .map(|c| c.messages[3].content.clone())
+            .collect();
+        assert_eq!(repairs.len(), 2);
+        assert!(repairs
+            .iter()
+            .any(|m| m.contains("Invalid file path `../Rechner.java`")));
+        assert!(repairs
+            .iter()
+            .any(|m| m.contains(multi_file::NO_SINGLE_START)
+                && m.contains("public static void main")));
+        assert!(repairs
+            .iter()
+            .all(|m| m.ends_with("each starting with its `// File:` line.")));
+    }
+
+    #[test]
+    fn multi_file_class_task_gets_test_programs() {
+        let text = "Erstellen Sie die Klassen Student und Kurs jeweils in einer eigenen Datei. \
+                    Die Klasse Kurs hat die Methode anzahl(), die die Zahl der Studenten \
+                    zurückgibt.";
+        let answer = "```java\n// File: Student.java\npublic class Student { }\n```\n```java\n// File: Kurs.java\n// rev\npublic class Kurs { }\n```".to_string();
+        let programs = blocks("java", &["call:Uni", "call:abc", "call:xy"]);
+        let counter = Mutex::new(0usize);
+        let llm = MockLlm::new(move |r: &ChatRequest, _| {
+            if is_programs(r) {
+                return Ok(programs.clone());
+            }
+            assert!(is_api_solution(r), "unexpected request");
+            *counter.lock().unwrap() += 1;
+            Ok(answer.clone())
+        });
+        let exec = MockExec::new();
+        let token = CancellationToken::new();
+        let r = block_on(generate(
+            &llm,
+            &exec,
+            &java_req(text),
+            settings(3),
+            &token,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(r.task_kind, TaskKind::Api);
+        assert_eq!(
+            r.confidence.level,
+            ConfidenceLevel::Green,
+            "{:?}",
+            r.confidence
+        );
+        assert_eq!(r.tests[0].expected, "inU\n");
+        assert_eq!(r.reference_files.as_ref().map(Vec::len), Some(2));
+        let c = exec.get();
+        assert_eq!(c.file_sets.len(), 3);
+        assert!(c.file_sets.iter().all(|(_, api)| *api));
+    }
+
+    #[test]
+    fn solution_token_limit_grows_with_the_files() {
+        let l = |n: usize| FileLayout {
+            units: (0..n).map(|i| format!("K{i}")).collect(),
+            own_files: true,
+            ..FileLayout::default()
+        };
+        assert_eq!(solution_max_tokens(None), SOLUTION_MAX_TOKENS);
+        assert_eq!(solution_max_tokens(Some(&l(2))), 1024);
+        assert_eq!(solution_max_tokens(Some(&l(3))), 1408);
+        assert_eq!(solution_max_tokens(Some(&l(8))), SOLUTION_MAX_TOKENS_FILES);
+    }
+
+    #[test]
+    fn multi_file_answer_cut_off_in_prose_is_complete() {
+        // Complete files, then an explanation up to the token limit: used
+        // as it is. Cut off inside a file: repaired as too long.
+        let complete = format!(
+            "{}\n\nErklärung: Die Klasse Rechner … CUT_AT_LIMIT",
+            two_files("Rechner.java", "double")
+        );
+        let cut = "```java\n// File: Rechner.java\npublic class Rechner { CUT_AT_LIMIT".to_string();
+        let llm = MockLlm::new(multi_model(vec![
+            complete.clone(),
+            cut.clone(),
+            cut,
+            two_files("Rechner.java", "double"),
+            two_files("Rechner.java", "double"),
+        ]));
+        let r = generate_with(&llm, java_req(MULTI_TASK), 3).unwrap();
+        assert_eq!(r.stats.solutions_passed, 3, "{:?}", r.confidence);
+        assert_eq!(r.stats.solutions_repaired, 2);
+        let repairs: Vec<String> = llm
+            .calls()
+            .into_iter()
+            .filter(|c| c.prefill.is_some() && c.messages.len() > 2)
+            .map(|c| c.messages[3].content.clone())
+            .collect();
+        assert_eq!(repairs.len(), 2);
+        assert!(repairs
+            .iter()
+            .all(|m| m.starts_with(prompts::TRUNCATED_REPAIR)));
+    }
+
+    #[test]
+    fn multi_file_answer_cut_off_between_files_is_truncated() {
+        // One closed file, then prose up to the limit: Main is missing, so
+        // the answer counts as cut off (repaired as too long).
+        let half = "```java\n// File: Rechner.java\npublic class Rechner { }\n```\nNun die Klasse Main: CUT_AT_LIMIT".to_string();
+        let llm = MockLlm::new(multi_model(vec![
+            half.clone(),
+            half,
+            two_files("Rechner.java", "double"),
+        ]));
+        let r = generate_with(&llm, java_req(MULTI_TASK), 3).unwrap();
+        let repairs: Vec<String> = llm
+            .calls()
+            .into_iter()
+            .filter(|c| c.prefill.is_some() && c.messages.len() > 2)
+            .map(|c| c.messages[3].content.clone())
+            .collect();
+        assert_eq!(repairs.len(), 2, "{:?}", r.confidence);
+        assert!(repairs
+            .iter()
+            .all(|m| m.starts_with(prompts::TRUNCATED_REPAIR)));
     }
 }
