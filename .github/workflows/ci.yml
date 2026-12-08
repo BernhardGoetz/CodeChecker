@@ -31,12 +31,7 @@ jobs:
         run: npm run build
 
   rust:
-    # Fest auf 24.04: Unter Ubuntu 26.04 (AppArmor 5) bekommen Exec-Prozesse
-    # gestapelte Profile (containers-default//&crun); das Profil von Podman
-    # 5.7 erlaubt Signale nur an den Basisnamen, „kill“ im Container wirkt
-    # dann nicht (upstream behoben in containers/container-libs 6506a4c7f).
-    # Zurück auf ubuntu-latest, sobald Ubuntu den Fix ausliefert.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,6 +70,19 @@ jobs:
           set -euo pipefail
           command -v podman >/dev/null || { sudo apt-get update && sudo apt-get install -y podman; }
           sudo podman version
+          # CI soll die Zielplattformen abbilden: Podman-Maschinen unter
+          # Windows/macOS laufen ohne AppArmor. Das AppArmor-Profil von
+          # Ubuntu (containers-default) verhindert im CI Signale zwischen
+          # Exec-Prozessen („kill: Permission denied“), deshalb hier ohne.
+          conf=/etc/containers/containers.conf
+          sudo mkdir -p /etc/containers
+          sudo touch "$conf"
+          sudo sed -i '/^[[:space:]]*apparmor_profile[[:space:]]*=/d' "$conf"
+          if sudo grep -q '^\[containers\]' "$conf"; then
+            sudo sed -i '/^\[containers\]/a apparmor_profile = "unconfined"' "$conf"
+          else
+            printf '[containers]\napparmor_profile = "unconfined"\n' | sudo tee -a "$conf" >/dev/null
+          fi
           sock=/run/podman/podman.sock
           sudo mkdir -p /run/podman
           sudo sh -c "nohup podman system service --time=0 unix://$sock > '$RUNNER_TEMP/podman-service.log' 2>&1 &"
@@ -102,3 +110,6 @@ jobs:
         run: |
           cargo test --test docker_integration -- --ignored --test-threads=1
           cargo test --test image_bundle -- --ignored --test-threads=1
+      - name: AppArmor-Ablehnungen (nur bei Fehler)
+        if: failure()
+        run: sudo dmesg | grep -i 'apparmor="DENIED"' | tail -50 || true
