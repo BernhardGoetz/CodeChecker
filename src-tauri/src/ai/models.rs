@@ -895,11 +895,12 @@ impl SelectedModel {
         }
     }
 
-    /// llama-server slots: one per solution plus one for the test inputs,
-    /// which are generated at the same time. OCR correction uses the same
+    /// llama-server slots: one per solution, at most
+    /// [`llama::MAX_PARALLEL_REQUESTS`]; the test inputs wait for a free slot
+    /// (never a fourth parallel request). OCR correction uses the same
     /// number, so it reuses the running server.
     pub fn server_slots(&self) -> usize {
-        self.solutions as usize + 1
+        llama::server_slots(self.solutions as usize)
     }
 }
 

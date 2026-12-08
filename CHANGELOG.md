@@ -7,6 +7,229 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 
 ## [Unveröffentlicht]
 
+## [1.2.0] - 2026-12-08
+
+### Hinzugefügt
+
+- Windows: Der Installer bringt den offiziellen Podman-Installer mit (Podman 6.2.1,
+  Apache-2.0, Prüfsumme gepinnt; Podman 6 braucht Windows 11 und WSL 2.5.1 oder neuer).
+  Fehlt Podman, bietet eine Installer-Seite „Podman jetzt installieren (empfohlen)“ an;
+  in der App gibt es dafür den Knopf „Podman installieren“. Installiert wird für den aktuellen Benutzer, ohne Administratorrechte
+  und ohne Download. Bei einem Update (Passiv-Modus) wird nichts still installiert.
+- Windows: **Veraltetes Podman (vor 6.2) wird erkannt.** Die App zeigt dann oben
+  „Podman X ist veraltet“ mit dem Knopf „Podman auf 6.2.1 aktualisieren“ (nur nach
+  Rückfrage). Aktualisiert wird dort, wo Podman installiert ist: pro Benutzer ohne
+  Administratorrechte, für alle Benutzer (z. B. eine frühere winget-Installation) für
+  alle Benutzer mit einer Administrator-Abfrage; ein älteres Podman-Setup (`setup.exe`,
+  `Program Files\RedHat\Podman`) wird dabei vorher deinstalliert, weil der neue
+  Installer sonst abbricht. Es entsteht nie ein zweites Podman daneben. Danach prüft die
+  App, dass der verwendete `podman`-Befehl wirklich 6.2 oder neuer ist. Der Installer
+  zeigt die Podman-Seite bei veraltetem Podman ebenfalls („auf 6.2.1 aktualisieren“,
+  angehakt); bei einem Update im Passiv-Modus aktualisiert er nichts.
+- Knopf **„Podman-Umgebung reparieren“** (Einstellungen → Container-Engine, außerdem im
+  Hinweis bei fehlenden Grenzen), nur nach Bestätigung: Die Podman-Maschine wird
+  gestoppt, gelöscht und neu angelegt; greifen die Grenzen danach immer noch nicht, wird
+  sie „rootful“ betrieben. Anschließend lädt die App die Prüf-Umgebungen neu und prüft
+  die Grenzen erneut. Unter Windows wird ein älteres Podman (vor 6.2) vorher aus dem
+  mitgelieferten Installer dort aktualisiert, wo es installiert ist (siehe oben).
+- Vorabprüfung der Container-Grenzen: Vor der ersten Prüfung bzw. nach dem Laden der
+  Images startet die App einmal einen Prüf-Container mit genau den Grenzen der
+  Sandbox (Speicher, Prozesse, CPU). Fehlen in der Podman-Maschine die
+  cgroup-Controller (z. B. „crun: open `memory.max` for writing“ bei einer rootless
+  Maschine aus Podman 6.1 oder älter unter WSL), erscheint eine klare deutsche Meldung
+  mit dem Reparatur-Knopf statt „HTTP 500“, und es gibt keine sinnlosen
+  Wiederholungen. Die Grenzen werden nie abgeschaltet.
+- Vor dem Einrichten der Podman-Maschine prüft die App unter Windows, ob WSL2 bereit ist,
+  und zeigt sonst nur den Hinweis „wsl --install“ mit anschließendem Neustart.
+- Abgaben aus mehreren Dateien in der Oberfläche: Der
+  Editor zeigt jede Datei in einem eigenen Tab. Dateien lassen sich anlegen („+ Datei“,
+  Unterordner über den Namen, z. B. `bank/BankAccount.java`), umbenennen (Doppelklick
+  oder F2) und schließen (mit Rückfrage). Bei mehreren `main`-Methoden bzw.
+  Startdateien wählt man oben „Startklasse“ bzw. „Startdatei“; das Ergebnis nennt die
+  gestartete Klasse.
+- Menü „Öffnen“ mit „Dateien …“ (Mehrfachauswahl), „Ordner …“ und „ZIP-Datei …“;
+  außerdem lassen sich Dateien, Ordner oder eine ZIP-Datei ins Fenster ziehen. Ein
+  Import ersetzt die geöffneten Dateien (vorher Rückfrage, wenn sie mehr als die Vorlage
+  enthalten) und wechselt bei Bedarf die Sprache. Ein gemeinsamer Ordner wie „Übung 1/“
+  oder „Abgabe/src/“ wird entfernt, Java-Paketordner und Python-Packages bleiben.
+  Übernommen werden nur `.java`- und `.py`-Dateien; `.txt` und andere Dateien sowie
+  Build-Ordner (`out`, `bin`, `target` …) erscheinen als Liste „nicht übernommen“,
+  versteckte Dateien und `__MACOSX` werden still ignoriert. Dateien, die nicht in UTF-8
+  gespeichert sind, werden als Windows-1252 gelesen (mit Hinweis). Pfade mit Umlauten
+  oder Leerzeichen, die nach dem Entfernen des gemeinsamen Ordners übrig bleiben, werden
+  mit Begründung abgelehnt.
+- Sicherer ZIP-Import: Das Archiv wird nur im Speicher gelesen; Einträge mit `..`,
+  absolutem Pfad oder Laufwerksbuchstaben lehnen das ganze Archiv ab, Verknüpfungen und
+  verschlüsselte Einträge werden übersprungen, Größe und Anzahl werden vor dem Entpacken
+  geprüft (ZIP höchstens 10 MB, höchstens 2000 Einträge, 50 Quelltextdateien und 1 MB
+  Quelltext). Beim Ordner-Import werden Verknüpfungen nie verfolgt.
+- Abgaben aus mehreren Dateien: Der Prüf-Teil im Hintergrund übersetzt und startet jetzt
+  auch Programme aus mehreren Dateien – Java mit mehreren Klassen und Packages in
+  Ordnern (`import`, Start über den voll qualifizierten Klassennamen, bei mehreren
+  `main`-Methoden mit wählbarer Startklasse), Python mit Modulen, Packages (mit und ohne
+  `__init__.py`) und einer Startdatei auch in einem Unterordner. Jeder Dateipfad wird
+  vorher geprüft: nur relative Pfade ohne `..`, ohne versteckte Namen, nur `.java`- bzw.
+  `.py`-Dateien, höchstens 50 Dateien und 1 MB pro Abgabe.
+- Testprogramme für Klassen- und Methoden-Aufgaben (#59): Für Aufgaben ohne
+  Hauptprogramm wie „BankAccount“ (Klasse mit `deposit` und `withdraw`) oder
+  „Backwards“ (Methode `reverseString`) schreibt die KI jetzt kleine Testprogramme,
+  die die Methoden direkt aufrufen, z. B. `new BankAccount("Max")` und `deposit(100)` →
+  „Your current balance is €100.0“. Die erwarteten Ausgaben entstehen
+  weiterhin nur durch Ausführen der drei KI-Musterlösungen mit Mehrheitsentscheid je
+  Testprogramm; ein Testprogramm, das sich gegen die Mehrheit der Lösungen nicht
+  übersetzen lässt, wird verworfen. Konfidenz Grün nur bei mindestens drei
+  Testprogrammen, alle einstimmig, und nur, wenn sich alle drei Lösungen übersetzen ließen
+  und bei keinem Testprogramm ohne klare Mehrheit auseinanderliefen. Eine Lösung, die
+  sich nicht übersetzen lässt, bekommt bei Klassen-Aufgaben immer eine Reparaturrunde,
+  auch wenn die beiden anderen übersetzt wurden: Ohne sie könnten zwei Lösungen mit
+  demselben Fehler die erwarteten Ausgaben allein bestimmen (im KI-Benchmark verglich
+  gerade die Lösung mit fehlendem `import` die Studenten richtig nach Matrikelnummer).
+  Liefern die Lösungen bei einem Testprogramm verschiedene Ausgaben (oder bricht eine
+  ab), wird es verworfen statt die 2:1-Mehrheit zu übernehmen; die Konfidenz ist dann
+  höchstens Gelb mit dem Hinweis, dieses Verhalten selbst zu prüfen. Im Benchmark lag die
+  Mehrheit dort falsch, weil zwei Lösungen denselben Fehler machten
+  (`HashSet.contains` ohne `equals`).
+- Reparaturrunde auch bei Laufzeitfehlern, die jede Eingabe trifft: Bricht eine
+  KI-Musterlösung bei allen Beispielen des Aufgabenblatts mit einem Fehler ab, der nicht
+  von der Eingabe abhängt (Python `NameError`, `ImportError`, `ModuleNotFoundError`;
+  Java z. B. `NoClassDefFoundError` oder „Could not find or load main class“), bekommt die
+  KI die Fehlermeldung (gekürzt auf das Ende) und repariert die Lösung einmal – etwa
+  einen vergessenen `import` im Hauptprogramm. Wie bei Übersetzungsfehlern höchstens eine
+  Runde, nur ohne klare Mehrheit bestandener Lösungen und mit höchstens 3 gleichzeitigen
+  KI-Anfragen; die reparierte Lösung muss die Beispiele danach bestehen.
+- Testprogramme lassen sich auch von Hand anlegen: Im Testfall-Editor kann ein Testfall
+  statt „Eingabe (stdin)“ ein „Testprogramm“ haben (Java: Klasse mit `main`, z. B.
+  `CodePrueferTest`, oder nur Anweisungen; Python: Skript). Der Code der Abgabe – auch
+  aus mehreren Dateien und Packages – wird zusammen mit dem Testprogramm übersetzt; eine
+  eigene `main` der Abgabe stört nicht, bei Python läuft kein Demo-Code unter
+  `if __name__ == "__main__"`.
+- KI-Musterlösungen aus mehreren Dateien: Verlangt eine
+  Aufgabe mehrere Dateien – Klassen „jeweils in einer eigenen Datei“, Java-Pakete wie
+  `bank` mit `import`, Python-Module wie `geometrie` neben `main.py` oder ausdrücklich
+  genannte Dateien wie `bank/Konto.java` –, schreibt die KI ihre drei Musterlösungen
+  als mehrere Dateien. Erkannt wird das nur am Aufgabentext, ohne das KI-Modell;
+  Aufgaben ohne solche Hinweise bleiben Einzeldatei-Aufgaben mit unveränderten
+  Prompts. Jede Datei wird vor dem Übersetzen geprüft wie eine Abgabe (nur Buchstaben,
+  Ziffern, `_`, `-`, `.`, höchstens 50 Dateien und 1 MB); ungültige oder fehlende Pfade
+  und Programme ohne eindeutige Startklasse bzw. ohne `main.py` gehen mit einem Hinweis
+  zur Reparatur an die KI zurück. Testprogramme für Klassen-Aufgaben laufen auch gegen
+  Lösungen aus mehreren Dateien. Die Musterlösung zeigt jede Datei mit ihrem Pfad; der
+  Variationstest ist bei mehreren Dateien noch nicht möglich und wird übersprungen.
+- KI-Benchmark (für die Entwicklung): sechs neue Aufgaben für Abgaben aus mehreren
+  Dateien und Klassen-Aufgaben – mehrere Klassen mit `Main` im Default-Package, Java-Pakete
+  mit `import`, ein Python-Modul neben `main.py`, ein Python-Package, drei Klassen in
+  eigenen Dateien mit Testprogrammen und eine Python-Klasse `Bankkonto` mit
+  Testprogrammen. Jede Aufgabe hat Prüfungen ihrer Referenz (`checks`), die
+  `evaluate.py --check-tasks` ausführt, bei Programm-Aufgaben auch mit einer Musterlösung
+  aus mehreren Dateien im Runner-Image.
+- Neuer Prüfstatus „Testprogramm passt nicht zum Code“ mit verständlicher Meldung, z. B.
+  „Methode deposit(int) fehlt in BankAccount oder hat eine andere Signatur.“, „Klasse
+  Konto nicht gefunden“ oder „Konstruktor BankAccount(String) … hat andere Parameter“.
+- Website: eigene Seitentitel und Beschreibungen, überarbeitete deutsche und ausgebaute
+  englische Startseite, strukturierte Daten für Suchmaschinen, ein Impressum und eine
+  Sitemap für Besucher (`/sitemap/`, `/en/sitemap/`). Die Download-Links zeigen nur noch
+  auf veröffentlichte Releases, und die Screenshots zeigen die Podman-Statuszeile. Die
+  App selbst ändert sich dadurch nicht.
+- Wissensgraph des Quelltexts (für die Entwicklung, `docs/graphify/`): Bericht, Graph und
+  interaktive Ansicht, erzeugt nur aus dem Code (ohne KI-Modell und ohne externe
+  Dienste). Für dich als Nutzer ändert sich dadurch nichts.
+
+### Geändert
+
+- **Nur noch Podman:** Der Code-Prüfer arbeitet ab 1.2.0 ausschließlich mit Podman
+  (Windows und macOS). Docker Desktop wird nicht mehr unterstützt und nicht verändert;
+  die Engine-Auswahl entfällt. Jeder Verbindungsweg (auch `DOCKER_HOST` bzw.
+  `CONTAINER_HOST`) muss über `/version` als Podman antworten. „Nicht installiert“
+  meldet die App nur noch, wenn keine echte `podman`-Programmdatei gefunden wird; der
+  Exit-Code von `podman machine list` wird geprüft. Wer bisher Docker Desktop nutzte,
+  sieht einmalig den Hinweis „Ab 1.2.0 nutzt der Code-Prüfer Podman.“ (mit „Podman
+  installieren“ und „Verstanden“); die Runner-Images werden in Podman neu geladen.
+  macOS: Podman von podman.io installieren (Link in der App).
+- Parallelität begrenzt: höchstens 3 Prüf-Container gleichzeitig (weitere warten mit
+  Hinweis) und höchstens 3 gleichzeitige KI-Anfragen (`--parallel 3`, vorher 4). Die
+  Anfrage nach den Testeingaben wartet auf einen freien Platz, statt als vierte Anfrage
+  zu laufen. Kontext je Platz 6 144 Token (gesamt 18 432), damit drei Reparaturrunden
+  mit Abgaben aus mehreren Dateien gleichzeitig passen; der Prompt-Cache des KI-Servers
+  ist auf 1 GiB begrenzt (`--cache-ram 1024`, vorher 8 GiB). Meldet der KI-Server
+  „Context size has been exceeded“, zeigt die App eine verständliche deutsche Meldung.
+- Runner-Images: Java 25 LTS (Eclipse Temurin 25.0.5) statt Java 24, Python 3.15.2 mit
+  neuem Digest-Pin. Anzeige „Java 25“ bzw. „Python 3.15“, die KI-Prompts nennen die
+  neuen Versionen. Die Images werden mit Podman gebaut und exportiert
+  (`podman build`/`save`, skopeo; CI und Release-Workflow ebenfalls).
+- KI: Bei Aufgaben, die deutsche Noten vergleichen („4 oder besser“), erklärt ein
+  zusätzlicher Satz im Lösungs-Prompt die Notenskala (1 ist die beste Note); andere
+  Aufgaben behalten ihre Prompts unverändert.
+- KI: Liest eine Aufgabe Eingaben und bleibt nur ein einziger Testfall übrig, zeigt die
+  Ampel höchstens Gelb (mit Begründung) statt Grün.
+- KI: Widerspricht die Analyse sich selbst (die Aufgabe liest eine Eingabe, das erkannte
+  Eingabeformat lautet aber „keine Eingabe“), bekommen Lösungs- und Eingaben-Prompt kein
+  Eingabeformat mehr. Testeingaben, die in Wahrheit Ausgaben sind (sie enthalten eine
+  Zeile des erkannten Ausgabeformats, z. B. ganze Bildschirmausgaben
+  „Temperaturrechner …“), werden verworfen; bleibt keine übrig, fragt die App einmal mit
+  Hinweis nach neuen Testeingaben (sonst Rot mit eigener Begründung). Beides führte bei einem einfachen
+  Temperaturrechner mit `try`/`except` zu Rot („keine Mehrheit“ bzw. „Lösungen lesen die
+  Eingabe nicht“), obwohl alle Lösungen richtig waren.
+- KI: Bricht die Antwort mit den Testeingaben am Token-Limit ab, übernimmt die App die
+  bis dahin vollständigen Eingaben, statt eine zweite Anfrage zu stellen (schneller,
+  z. B. bei sehr langen Eingaben).
+- Vor jedem Übersetzen wird der Arbeitsordner im Container geleert, damit keine Dateien
+  eines früheren Programms (z. B. übersetzte Klassen einer anderen KI-Musterlösung)
+  mitlaufen. Abgaben aus einer Datei verhalten sich sonst wie bisher (gleiche
+  Dateinamen, Befehle und Meldungen).
+- Eine Byte-Order-Mark (BOM) am Dateianfang wird bei Abgaben aus mehreren Dateien
+  entfernt; `javac` lehnt sie sonst ab.
+- Klassen-Aufgaben melden nicht mehr „Automatische Testfälle sind dafür noch nicht
+  möglich“, sondern bekommen Testprogramme. Methoden-Aufgaben mit Demo-Programm (z. B.
+  „Backwards“) bekommen nur noch Testprogramme statt Testfällen mit angenommener Ein- und
+  Ausgabe; der Gelb-Hinweis aus 1.1.2 entfällt, die Ampel folgt der normalen Regel.
+- Eine Abgabe ohne `main` lässt sich mit Testprogrammen prüfen; der Hinweis „Keine
+  Klasse mit einer main-Methode“ betrifft nur noch Testfälle mit Eingabe.
+- Der Variationstest wird für Testprogramm-Testfälle übersprungen („Bei Testprogrammen
+  gibt es keinen Variationstest.“).
+- „Datei hochladen …“ heißt jetzt „Öffnen“ (Dateiauswahl im Hintergrundprozess wie beim
+  Aufgabenblatt). Eine einzelne Datei wird geprüft wie bisher (gleiche Dateinamen und
+  Befehle); der Variationstest wird bei mehreren Dateien mit Hinweis übersprungen.
+- KI: Passt ein wörtlich gefundenes Beispiel des Aufgabenblatts nicht zu den erkannten
+  Ausgabevorlagen (etwa weil die Vorlage einer Zeile wie „Zu zahlen: <Betrag nach dem
+  Gutschein>“ wegen der Leerzeichen im Platzhalter verworfen wurde), verwirft die KI die
+  Vorlagen und prüft die Lösungen nur am Beispiel. Vorher fiel dort jede richtige
+  Musterlösung durch, und es entstanden keine Testfälle.
+- KI: Fehlt einer Musterlösung aus mehreren Dateien eine Datei, die der Aufgabentext
+  nennt (z. B. `Notenliste.java`), geht sie mit diesem Hinweis zur Reparatur an die KI
+  zurück, statt mit den vorhandenen Dateien weiterzulaufen; eine leere `__init__.py`
+  bleibt optional. Dateinamen in Klammern am Satzende („(… Notenliste.java).“) werden
+  jetzt erkannt.
+- KI-Benchmark: Aufgabenart `api_test` mit Referenzklassen (`reference_files`);
+  `evaluate.py` führt die erzeugten Testprogramme im Runner-Image gegen die Referenz
+  aus. `bankaccount` und `backwards` sind jetzt `api_test`; ältere Ergebnisdateien
+  werten unverändert aus.
+
+### Behoben
+
+- PDF-Import: Bei Aufgabenblättern aus iOS/macOS (z. B. über „Drucken → als PDF“ oder
+  „Teilen“ auf iPhone/iPad) fehlten Leerzeichen zwischen Wörtern („solles“,
+  „Betragzur“, „Hinweis:Für“). Solche PDFs setzen Wortabstände als Zeichenabstand
+  innerhalb einer Zeichenkette; diese Abstände werden jetzt ebenfalls als Leerzeichen
+  erkannt. Der Text anderer PDFs (z. B. aus Word) bleibt unverändert.
+- Prüf-Container werden nach einem Test sofort beendet, statt rund 10 Sekunden auf das
+  Ende des Containers zu warten. Prüfungen und die Testfall-Erzeugung mit KI sind
+  dadurch schneller, und ein Platz unter den höchstens 3 gleichzeitigen Prüf-Containern
+  wird sofort wieder frei.
+
+### Bekannte Einschränkungen
+
+- KI: Gibt das Aufgabenblatt von einer längeren Ausgabe nur die erste Zeile vor (z. B.
+  eine Temperaturtabelle ohne vollständiges Beispiel), kann kein Beispiel falsche
+  Lösungen aussortieren. Die Ampel ist dann meist Rot, selten Gelb; prüfe solche
+  Testfälle selbst (Einzelheiten in `scripts/ki-bench/README.md`).
+- KI: Machen alle drei Musterlösungen denselben Fehler, kann kein Mehrheitsentscheid
+  das erkennen. Auch Grün ist deshalb kein Beweis.
+- Windows: Das mitgelieferte Podman 6.2.1 braucht Windows 11 und WSL 2.5.1 oder neuer;
+  unter Windows 10 muss Podman 5.x selbst von podman.io installiert werden. Auf dem Mac
+  installierst du Podman weiterhin selbst.
+- Windows-Installer und macOS-DMGs sind noch nicht signiert; SmartScreen und Gatekeeper
+  warnen beim ersten Start.
+
 ## [1.1.2] - 2026-11-26
 
 ### Hinzugefügt
@@ -359,7 +582,8 @@ Erste stabile Version.
   und Notarisierung sind noch nicht eingerichtet); SmartScreen und Gatekeeper warnen beim
   ersten Start.
 
-[Unveröffentlicht]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.2...HEAD
+[Unveröffentlicht]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.0.3...v1.1.0

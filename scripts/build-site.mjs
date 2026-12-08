@@ -18,6 +18,10 @@
 //   Historie vollständig ist), robots.txt, OpenGraph-/Twitter-Tags, App-Icon
 //   und strukturierte Daten (JSON-LD: WebSite, SoftwareApplication,
 //   BreadcrumbList).
+// - Eine Sitemap für Besucher (/sitemap/ und /en/sitemap/): dieselbe
+//   Seitenliste wie sitemap.xml, als Baum nach URL-Pfaden. Kurztexte je Seite
+//   stehen in SITEMAP_TEXT; fehlt dort eine Seite (oder steht dort eine, die
+//   es nicht gibt), bricht der Build ab.
 //
 // Keine externen Ressourcen: alles liegt unter site-dist/.
 import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -126,6 +130,7 @@ const UI = {
       { label: "Wie du uns erreichst", href: "kontakt/" },
       { label: "Datenschutz", href: "doku/datenschutz/", hreflang: "en" },
       { label: "Impressum", href: "impressum/" },
+      { key: "sitemap", label: "Sitemap", href: "sitemap/" },
       { label: "Quellcode auf GitHub", href: `${REPO}` },
       { label: "English", href: "en/", lang: "en" },
     ],
@@ -139,6 +144,7 @@ const UI = {
     nav: [
       { key: "en", label: "Home", href: "en/" },
       { key: "download", label: "Download", href: "en/#download" },
+      { key: "faq", label: "FAQ", href: "en/#faq" },
       { key: "doku", label: "Manual (German)", href: "doku/anleitung/", hreflang: "de" },
       { key: "start", label: "Deutsch", href: "", lang: "de" },
     ],
@@ -147,6 +153,7 @@ const UI = {
       { label: "Code signing policy", href: "doku/code-signing-policy/" },
       { label: "How to reach us (German)", href: "kontakt/", hreflang: "de" },
       { label: "Legal notice (Impressum)", href: "impressum/", hreflang: "de" },
+      { key: "sitemap", label: "Sitemap", href: "en/sitemap/" },
       { label: "Source code on GitHub", href: `${REPO}` },
     ],
     footerLine: (v) => `Code-Prüfer ${v} · <a href="${REPO}/blob/main/LICENSE">MIT License</a> · private, non-commercial open-source project`,
@@ -609,15 +616,17 @@ function breadcrumbJsonLd(items) {
  * Fußzeile ein eigenes lang-Attribut. `noindex`: kein Canonical, nicht in
  * Suchmaschinen (404-Seite).
  */
-function layout({ urlPath, title, description, lang = "de", ui: uiLang = lang, nav, body, version, alternates = false, absoluteRoot = false, script = false, noindex = false, jsonLd = [], extraMeta = [] }) {
+function layout({ urlPath, title, description, lang = "de", ui: uiLang = lang, nav, body, version, alternates = null, absoluteRoot = false, script = false, noindex = false, jsonLd = [], extraMeta = [] }) {
   const root = absoluteRoot ? SITE_PATH : rootFor(urlPath);
   const ui = UI[uiLang] ?? UI.de;
   const locale = (UI[lang] ?? UI.de).locale;
   const uiAttr = uiLang !== lang ? ` lang="${uiLang}"` : "";
   const canonical = new URL(urlPath, SITE_URL).href;
   const ogImage = new URL(OG_IMAGE, SITE_URL).href;
+  // alternates: Pfade der deutschen und englischen Fassung, z. B.
+  // { de: "", en: "en/" }; x-default ist die deutsche.
   const alt = alternates
-    ? `\n  <link rel="alternate" hreflang="de" href="${SITE_URL}">\n  <link rel="alternate" hreflang="en" href="${SITE_URL}en/">\n  <link rel="alternate" hreflang="x-default" href="${SITE_URL}">`
+    ? `\n  <link rel="alternate" hreflang="de" href="${SITE_URL}${alternates.de}">\n  <link rel="alternate" hreflang="en" href="${SITE_URL}${alternates.en}">\n  <link rel="alternate" hreflang="x-default" href="${SITE_URL}${alternates.de}">`
     : "";
   const indexing = noindex ? `\n  <meta name="robots" content="noindex">` : `\n  <link rel="canonical" href="${canonical}">${alt}`;
   const ld = jsonLd.map((d) => `\n  ${jsonLdScript(d)}`).join("");
@@ -674,7 +683,7 @@ ${body}
   <footer class="site-footer"${uiAttr}>
     <div class="container">
       <ul>
-        ${navLinks(ui.footer, root, null)}
+        ${navLinks(ui.footer, root, nav)}
       </ul>
       <p>${ui.footerLine(escapeHtml(version))}</p>
     </div>
@@ -744,6 +753,164 @@ ${items}
           <a href="${REPO}">Repository auf GitHub</a>, zum Beispiel das
           <a href="${REPO}/blob/main/CHANGELOG.md">Änderungsprotokoll</a> und die
           <a href="${REPO}/blob/main/SECURITY.md">Sicherheitsrichtlinie</a>.</p>
+      </div>
+    </div>`;
+}
+
+
+// ---------------------------------------------------------------------------
+// Sitemap für Besucher (/sitemap/, /en/sitemap/)
+
+// Kurzname und Kurzbeschreibung jeder Seite in beiden Sprachen. Schlüssel ist
+// der URL-Pfad wie in sitemap.xml; die Reihenfolge hier ist die Reihenfolge
+// unter Geschwistern im Baum. Die Seitenliste selbst kommt aus dem Build
+// (dieselbe wie für sitemap.xml); checkSitemapText prüft, dass beide
+// zusammenpassen.
+const SITEMAP_TEXT = {
+  "": {
+    de: { label: "Start", text: "Was der Code-Prüfer kann, Download für Windows und macOS, So funktioniert es und häufige Fragen." },
+    en: { label: "Start page (German)", text: "What Code-Prüfer does, downloads for Windows and macOS, how it works and FAQ." },
+  },
+  "doku/": {
+    de: { label: "Dokumentation", text: "Übersicht über alle Anleitungen und Dokumente." },
+    en: { label: "Documentation (German)", text: "Overview of all manuals and documents." },
+  },
+  "doku/anleitung/": {
+    de: { label: "Anleitung", text: "Installation, erster Start, Bedienung, häufige Probleme und Datenschutz." },
+    en: { label: "User manual (German)", text: "Installation, first start, everyday use, common problems and privacy." },
+  },
+  "doku/warnung-beim-installieren/": {
+    de: { label: "Warnung beim Installieren", text: "Warum Windows bzw. macOS warnt und wie du die Echtheit der Datei prüfst." },
+    en: { label: "Warning during installation (German)", text: "Why Windows or macOS shows a warning and how to verify the download." },
+  },
+  "doku/datenschutz/": {
+    de: { label: "Privacy policy (englisch)", text: "Verbindliche Datenschutzerklärung des Programms." },
+    en: { label: "Privacy policy", text: "Which network connections the app makes and which data never leaves your computer." },
+  },
+  "doku/code-signing-policy/": {
+    de: { label: "Code signing policy (englisch)", text: "Was signiert wird, wer welche Rolle hat und wie ein Release entsteht." },
+    en: { label: "Code signing policy", text: "What is signed, who holds which role and how a release is built and approved." },
+  },
+  "doku/mitmachen/": {
+    de: { label: "Mitmachen", text: "Für Entwicklerinnen und Entwickler: Aufbau, selbst bauen, Tests und Beitragsregeln." },
+    en: { label: "Contributing (German)", text: "For developers: architecture, building from source, tests and contribution rules." },
+  },
+  "kontakt/": {
+    de: { label: "Wie du uns erreichst", text: "Kontakt über GitHub, Sicherheitsmeldungen und Hinweise zum Betrieb dieser Website." },
+    en: { label: "How to reach us (German)", text: "Contact via GitHub, reporting security issues and notes on running this website." },
+  },
+  "impressum/": {
+    de: { label: "Impressum", text: "Anbieterkennzeichnung und Verantwortlicher für die Inhalte." },
+    en: { label: "Legal notice (Impressum, German)", text: "Provider identification and person responsible for the content." },
+  },
+  "sitemap/": {
+    de: { label: "Sitemap", text: "Diese Übersicht über alle Seiten." },
+    en: { label: "Sitemap (German)", text: "This overview of all pages, in German." },
+  },
+  "en/": {
+    de: { label: "English version", text: "Startseite auf Englisch: Download, Funktionen, Systemvoraussetzungen und Fragen." },
+    en: { label: "Home", text: "Download, features, system requirements and FAQ." },
+  },
+  "en/sitemap/": {
+    de: { label: "Sitemap (englisch)", text: "Diese Übersicht auf Englisch." },
+    en: { label: "Sitemap", text: "This overview of all pages." },
+  },
+};
+
+const SITEMAP_UI = {
+  de: {
+    urlPath: "sitemap/",
+    title: "Sitemap – Code-Prüfer",
+    description: "Alle Seiten der Website des Code-Prüfers auf einen Blick: Start, Download, Dokumentation, Kontakt und Impressum.",
+    h1: "Sitemap",
+    lead: "Alle Seiten dieser Website auf einen Blick. Unterseiten stehen eingerückt unter ihrer übergeordneten Seite.",
+    navLabel: "Alle Seiten der Website",
+    other: "englisch",
+    crumbs: [["Start", ""], ["Sitemap", "sitemap/"]],
+  },
+  en: {
+    urlPath: "en/sitemap/",
+    title: "Sitemap – Code-Prüfer",
+    description: "All pages of the Code-Prüfer website at a glance: home, download, documentation, contact and legal notice.",
+    h1: "Sitemap",
+    lead: "All pages of this website at a glance. Sub-pages are indented below their parent page. Most pages are in German; English ones are the home page, the privacy policy and the code signing policy.",
+    navLabel: "All pages of the website",
+    other: "German",
+    crumbs: [["Home", "en/"], ["Sitemap", "en/sitemap/"]],
+  },
+};
+
+/** Bricht ab, wenn SITEMAP_TEXT und die Seitenliste nicht zusammenpassen. */
+export function checkSitemapText(pages, text = SITEMAP_TEXT) {
+  const missing = pages.filter((p) => !(p in text));
+  const stale = Object.keys(text).filter((p) => !pages.includes(p));
+  const incomplete = Object.entries(text)
+    .filter(([, t]) => !["de", "en"].every((l) => t[l]?.label && t[l]?.text))
+    .map(([p]) => p);
+  const why = [
+    missing.length ? `ohne Eintrag: ${missing.map((p) => `/${p}`).join(", ")}` : "",
+    stale.length ? `Eintrag ohne Seite: ${stale.map((p) => `/${p}`).join(", ")}` : "",
+    incomplete.length ? `ohne Kurzname/-text in beiden Sprachen: ${incomplete.map((p) => `/${p}`).join(", ")}` : "",
+  ].filter(Boolean);
+  if (why.length) throw new Error(`SITEMAP_TEXT in scripts/build-site.mjs passt nicht zu den Seiten (${why.join("; ")})`);
+}
+
+/**
+ * Baum der Seiten nach URL-Pfaden: Eltern-Seite ist die Seite mit dem
+ * längsten Pfad, der Präfix des eigenen ist ("" ist die Wurzel). Für die
+ * englische Fassung steht der englische Teilbaum (en/) als eigene Wurzel vorn.
+ */
+export function sitemapTree(pages, lang, order = Object.keys(SITEMAP_TEXT)) {
+  const rank = (p) => (order.includes(p) ? order.indexOf(p) : order.length);
+  const parentOf = (p) =>
+    pages.filter((q) => q !== p && p.startsWith(q)).sort((a, b) => b.length - a.length)[0] ?? null;
+  const node = (p) => ({
+    path: p,
+    children: pages
+      .filter((q) => q !== p && parentOf(q) === p && !(lang === "en" && p === "" && q === "en/"))
+      .sort((a, b) => rank(a) - rank(b))
+      .map(node),
+  });
+  const roots = lang === "en" && pages.includes("en/") ? ["en/", ""] : [""];
+  return roots.filter((p) => pages.includes(p)).map(node);
+}
+
+/** Inhalt der Sitemap-Seite. `pageLang`: Sprache jeder Seite (URL-Pfad -> de/en). */
+function sitemapBody(lang, pages, pageLang) {
+  const ui = SITEMAP_UI[lang];
+  const root = rootFor(ui.urlPath);
+  const renderNodes = (nodes, depth) => {
+    const pad = "  ".repeat(depth * 2 + 6);
+    return nodes
+      .map(({ path: p, children }) => {
+        const t = SITEMAP_TEXT[p][lang];
+        const other = pageLang.get(p) !== lang;
+        const current = p === ui.urlPath;
+        const linkAttrs = [`href="${root}${p}"`, other ? `hreflang="${pageLang.get(p)}"` : "", current ? 'aria-current="page"' : ""]
+          .filter(Boolean)
+          .join(" ");
+        const sub = children.length
+          ? `\n${pad}  <ul>\n${renderNodes(children, depth + 1)}\n${pad}  </ul>`
+          : "";
+        return `${pad}<li>
+${pad}  <div class="sitemap-entry">
+${pad}    <a ${linkAttrs}>${escapeHtml(t.label)}</a>
+${pad}    <span class="sitemap-path" aria-hidden="true">/${escapeHtml(p)}</span>
+${pad}    <p>${escapeHtml(t.text)}</p>
+${pad}  </div>${sub}
+${pad}</li>`;
+      })
+      .join("\n");
+  };
+  return `    <div class="container">
+      <div class="page">
+        <h1>${escapeHtml(ui.h1)}</h1>
+        <p class="lead">${escapeHtml(ui.lead)}</p>
+        <nav class="sitemap" aria-label="${escapeHtml(ui.navLabel)}">
+          <ul class="sitemap-tree">
+${renderNodes(sitemapTree(pages, lang), 0)}
+          </ul>
+        </nav>
       </div>
     </div>`;
 }
@@ -820,6 +987,8 @@ export async function build() {
   const verification = verificationMeta(JSON.parse(await readFile(path.join(SRC, "verification.json"), "utf8")));
   // Quelldateien je Seite (für lastmod in der Sitemap).
   const sources = new Map();
+  // Sprache je Seite (für die Sitemap-Seiten).
+  const pageLang = new Map();
 
   for (const rel of await listHtml(SRC)) {
     const { meta, content } = parsePage(await readFile(path.join(SRC, rel), "utf8"), `site/${rel}`);
@@ -840,7 +1009,7 @@ export async function build() {
         nav: meta.nav,
         body,
         version,
-        alternates: home,
+        alternates: home ? { de: "", en: "en/" } : null,
         absoluteRoot,
         noindex: absoluteRoot,
         script: body.includes("data-download"),
@@ -850,6 +1019,7 @@ export async function build() {
     );
     if (!absoluteRoot) {
       pages.push(urlPath);
+      pageLang.set(urlPath, lang);
       sources.set(urlPath, home ? [`site/${rel}`, "src-tauri/tauri.conf.json"] : [`site/${rel}`]);
     }
   }
@@ -867,6 +1037,7 @@ export async function build() {
     }),
   );
   pages.push("doku/");
+  pageLang.set("doku/", "de");
   sources.set("doku/", ["scripts/build-site.mjs"]);
 
   for (const doc of DOCS) {
@@ -888,7 +1059,35 @@ export async function build() {
       }),
     );
     pages.push(doc.slug);
+    pageLang.set(doc.slug, doc.lang);
     sources.set(doc.slug, [doc.src]);
+  }
+
+  // Sitemap für Besucher: aus derselben Seitenliste wie sitemap.xml, die
+  // beiden Sitemap-Seiten eingeschlossen.
+  const sitemapSources = [...new Set([...sources.values()].flat().filter((f) => f.startsWith("site/") || f.endsWith(".md")))];
+  for (const lang of ["de", "en"]) {
+    pages.push(SITEMAP_UI[lang].urlPath);
+    pageLang.set(SITEMAP_UI[lang].urlPath, lang);
+    sources.set(SITEMAP_UI[lang].urlPath, ["scripts/build-site.mjs", ...sitemapSources]);
+  }
+  checkSitemapText(pages);
+  for (const lang of ["de", "en"]) {
+    const ui = SITEMAP_UI[lang];
+    await write(
+      `${ui.urlPath}index.html`,
+      layout({
+        urlPath: ui.urlPath,
+        title: ui.title,
+        description: ui.description,
+        lang,
+        nav: "sitemap",
+        body: sitemapBody(lang, pages, pageLang),
+        version,
+        alternates: { de: SITEMAP_UI.de.urlPath, en: SITEMAP_UI.en.urlPath },
+        jsonLd: [breadcrumbJsonLd(ui.crumbs)],
+      }),
+    );
   }
 
   const urls = [...new Set(pages)].sort((a, b) => a.length - b.length || a.localeCompare(b));

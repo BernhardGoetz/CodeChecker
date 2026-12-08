@@ -43,25 +43,50 @@ jobs:
           owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
           echo "image=ghcr.io/${owner}/code-pruefer-${LANGUAGE}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Gebaut wird mit Podman (wie die App die Images betreibt). arm64 über
+      # QEMU-Emulation (binfmt aus dem Ubuntu-Paket qemu-user-binfmt; ab
+      # Ubuntu 26.04 ist qemu-user-static nur noch ein virtuelles Paket).
+      - name: Podman und QEMU
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y podman skopeo qemu-user-binfmt
+          # Registrierung explizit anstoßen und prüfen: arm64-RUN-Schritte im
+          # Podman-Build brauchen das F-Flag (statisches qemu, fix-binary).
+          sudo systemctl restart systemd-binfmt
+          binfmt=/proc/sys/fs/binfmt_misc/qemu-aarch64
+          cat "$binfmt"
+          if ! grep -Eq '^flags:.*F' "$binfmt"; then
+            echo "::error::qemu-aarch64 ist ohne F-Flag registriert (arm64-Build würde scheitern)"
+            exit 1
+          fi
+          podman version
+          skopeo --version
 
       - name: Login GHCR
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$TOKEN" | podman login ghcr.io --username "$ACTOR" --password-stdin
 
+      # Ohne Build-Cache über Läufe hinweg (kein gha-Cache für Podman).
       - name: Build (und Push auf main)
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: images/${{ matrix.language }}
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: |
-            ${{ steps.meta.outputs.image }}:edge
-            ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.language }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.language }}
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          LANGUAGE: ${{ matrix.language }}
+          PUSH: ${{ github.event_name != 'pull_request' }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          podman build --platform linux/amd64,linux/arm64 \
+            --manifest "$IMAGE:edge" "images/$LANGUAGE"
+          podman manifest inspect "$IMAGE:edge"
+          if [ "$PUSH" = true ]; then
+            podman manifest push --all --digestfile digest.txt \
+              "$IMAGE:edge" "docker://$IMAGE:sha-$SHA"
+            # Gleiche Manifest-Liste (gleicher Digest) unter :edge.
+            skopeo copy --all --preserve-digests \
+              "docker://$IMAGE:sha-$SHA" "docker://$IMAGE:edge"
+            echo "$IMAGE@$(cat digest.txt)" >> "$GITHUB_STEP_SUMMARY"
+          fi

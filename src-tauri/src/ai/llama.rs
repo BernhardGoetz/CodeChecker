@@ -42,8 +42,27 @@ pub const SERVER_ENV: &str = "CODE_PRUEFER_LLAMA_SERVER";
 /// Context size in tokens (prompt + answer) at least.
 pub const CTX_SIZE: u32 = 8192;
 /// Context per parallel slot; with `--kv-unified` the slots share one pool,
-/// so a single long request can still use the whole context.
-pub const CTX_PER_SLOT: u32 = 4096;
+/// so a single long request can still use the whole context. Sized so that
+/// a repair round of [`MAX_PARALLEL_REQUESTS`] solutions fits at the same
+/// time: per solution at most about 2 500 prompt tokens (multi-file task
+/// with layout and context) + 1 600 old answer + 1 600 new answer
+/// (`SOLUTION_MAX_TOKENS_FILES`) = 5 700 < 6 144; 3 × 6 144 = 18 432 tokens
+/// in total. KV cache of a 7B model (28 layers, 4 KV heads × 128, f16):
+/// 56 KiB per token, about 1 GiB for 18 432 tokens (half with q8_0).
+pub const CTX_PER_SLOT: u32 = 6144;
+/// At most this many requests run in llama-server at the same time
+/// (`--parallel`, one per solution); further requests wait for a slot.
+pub const MAX_PARALLEL_REQUESTS: usize = 3;
+/// Upper bound of llama-server's prompt cache in RAM (`--cache-ram`, MiB;
+/// default of the pinned build: 8 192), so that model, KV cache and three
+/// sandbox containers fit next to each other.
+pub const CACHE_RAM_MIB: u32 = 1024;
+
+/// Server slots for `solutions` candidate solutions: one each, at least 1,
+/// at most [`MAX_PARALLEL_REQUESTS`]. Pure.
+pub fn server_slots(solutions: usize) -> usize {
+    solutions.clamp(1, MAX_PARALLEL_REQUESTS)
+}
 /// Loading a 7B model from a slow disk can take a while.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
 const HEALTH_INTERVAL: Duration = Duration::from_millis(300);
@@ -130,6 +149,14 @@ pub fn ctx_size(parallel: usize) -> u32 {
     (parallel.max(1) as u32 * CTX_PER_SLOT).max(CTX_SIZE)
 }
 
+/// llama-server's answer when prompt and answer do not fit into the
+/// context („Context size has been exceeded.“, „the request exceeds the
+/// available context size“). Pure, unit-tested.
+pub fn context_exceeded(body: &str) -> bool {
+    let b = body.to_ascii_lowercase();
+    b.contains("context size") && b.contains("exceed")
+}
+
 /// Threads for prompt processing (batches): the physical cores, like
 /// [`thread_count`]. Measured with the pinned build on a CPU: hyper-threads
 /// brought nothing for the prompt either, and more threads than cores made
@@ -210,6 +237,8 @@ pub fn server_args(c: &ServerConfig) -> Vec<String> {
         "--parallel".into(),
         c.parallel.max(1).to_string(),
         "--kv-unified".into(),
+        "--cache-ram".into(),
+        CACHE_RAM_MIB.to_string(),
         "--flash-attn".into(),
         "on".into(),
         "--jinja".into(),
@@ -236,7 +265,7 @@ pub fn server_args(c: &ServerConfig) -> Vec<String> {
 
 /// Free memory beyond the model file below which the KV cache is
 /// quantized: the f16 cache of all slots needs up to about 1 GB (7B model,
-/// 16k tokens), plus room for the containers of the check.
+/// 18k tokens), plus room for the containers of the check.
 pub const KV_QUANT_HEADROOM: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Whether the KV cache is stored as q8_0: only if the available memory
@@ -1034,6 +1063,12 @@ impl LlamaClient {
             .map_err(|e| AiError::Http(e.to_string()))?;
         if !status.is_success() {
             let snippet: String = text.chars().take(300).collect();
+            if context_exceeded(&text) {
+                return Err(AiError::Other(format!(
+                    "Die Anfrage passt nicht in den Kontext der KI (Kontextgröße überschritten). \
+                     Bitte die Aufgabe kürzen oder erneut versuchen. (HTTP {status}: {snippet})"
+                )));
+            }
             return Err(AiError::Http(format!("HTTP {status}: {snippet}")));
         }
         Ok(text)
@@ -1137,7 +1172,7 @@ mod tests {
             template,
             threads: 6,
             threads_batch: 6,
-            parallel: 4,
+            parallel: 3,
             kv_quant: false,
         }
     }
@@ -1158,10 +1193,12 @@ mod tests {
             .iter()
             .any(|a| a == "--api-key" || a.contains(&"k".repeat(64))));
         assert!(!args.iter().any(|a| a == "--chat-template"));
-        assert_eq!(pair("--ctx-size"), "16384");
+        // 3 slots × 6 144 tokens (a parallel repair round of 3 solutions).
+        assert_eq!(pair("--ctx-size"), "18432");
+        assert_eq!(pair("--cache-ram"), "1024");
         assert_eq!(pair("--threads"), "6");
         assert_eq!(pair("--threads-batch"), "6");
-        assert_eq!(pair("--parallel"), "4");
+        assert_eq!(pair("--parallel"), "3");
         assert_eq!(pair("--flash-attn"), "on");
         for flag in ["--no-webui", "--offline", "--jinja", "--kv-unified"] {
             assert!(args.iter().any(|a| a == flag), "{flag}");
@@ -1316,9 +1353,25 @@ mod tests {
     fn context_grows_with_slots() {
         assert_eq!(ctx_size(0), CTX_SIZE);
         assert_eq!(ctx_size(1), CTX_SIZE);
-        assert_eq!(ctx_size(2), CTX_SIZE);
-        assert_eq!(ctx_size(4), 4 * CTX_PER_SLOT);
-        assert_eq!(ctx_size(6), 6 * CTX_PER_SLOT);
+        assert_eq!(ctx_size(2), 2 * CTX_PER_SLOT);
+        assert_eq!(ctx_size(3), 3 * CTX_PER_SLOT);
+        // Never more than three requests at once, never fewer than one.
+        assert_eq!(server_slots(0), 1);
+        assert_eq!(server_slots(3), 3);
+        assert_eq!(server_slots(5), MAX_PARALLEL_REQUESTS);
+        assert_eq!(MAX_PARALLEL_REQUESTS, 3);
+        // A parallel repair round of three multi-file solutions fits:
+        // prompt ~2 500 + old and new answer (SOLUTION_MAX_TOKENS_FILES).
+        let per_solution = 2500 + 2 * crate::ai::pipeline::SOLUTION_MAX_TOKENS_FILES;
+        assert!(per_solution <= CTX_PER_SLOT, "{per_solution}");
+        // llama-server's context errors get a German message.
+        assert!(context_exceeded(
+            r#"{"error":{"code":500,"message":"Context size has been exceeded."}}"#
+        ));
+        assert!(context_exceeded(
+            "the request exceeds the available context size, try increasing it"
+        ));
+        assert!(!context_exceeded("model not found"));
         assert!(batch_thread_count() >= 1);
         // The b11700 message for head sizes q8_0 cannot hold.
         assert!(kv_quant_unsupported(

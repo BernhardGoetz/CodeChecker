@@ -1,16 +1,32 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+/**
+ * Windows: the installed Podman is older than 6.2. scope: where it is installed
+ * (perUser: updated without administrator rights; perMachine: for all users
+ * with one administrator prompt; legacy: the older Podman setup for all users,
+ * removed first, then Podman is installed for all users).
+ */
+export interface PodmanOutdated {
+  found: string;
+  target: string;
+  scope: "perUser" | "perMachine" | "legacy";
+  /** This build bundles the installer (the update button works). */
+  upgradeAvailable: boolean;
+}
+
 export type DockerStatus =
-  | { state: "notInstalled" }
+  /** No podman CLI found. installAvailable: this build bundles the Podman installer (Windows). */
+  | { state: "notInstalled"; installAvailable: boolean }
   /** reason: what the connection attempt said, per endpoint (German). */
-  | { state: "notRunning"; reason?: string }
+  | { state: "notRunning"; reason?: string; outdated?: PodmanOutdated }
   | {
       state: "ok";
       version: string;
       product: string;
       /** German security warning, e.g. for an unencrypted DOCKER_HOST. */
       warning?: string;
+      outdated?: PodmanOutdated;
     };
 
 export interface LanguageInfo {
@@ -39,6 +55,13 @@ export interface TestCase {
   /** Agreement of the AI solutions and their differing outputs (frontend only). */
   aiAgreement?: number;
   aiAlternatives?: AlternativeOutput[];
+  /**
+   * Test program (class and method tasks): run instead of feeding `input` to the
+   * submission's main; `expected` is the program's output. Java: a class with main
+   * (e.g. `public class CodePrueferTest`) or just statements; Python: a script that
+   * uses the submission's classes and functions directly.
+   */
+  program?: string;
 }
 
 export interface StepOutput {
@@ -68,7 +91,9 @@ export type TestStatus =
   /** Matched the expectation, but not the output template of the task sheet. */
   | "formatMismatch"
   /** Passed, but the variation check showed it is only right for the given values. */
-  | "wrongLogic";
+  | "wrongLogic"
+  /** The test program does not fit the code (missing class/method, other signature). */
+  | "apiMismatch";
 
 /** Output template with placeholders (OutputTemplate in src-tauri/src/runner/template.rs). */
 export interface OutputTemplate {
@@ -89,6 +114,8 @@ export interface TestResult {
   onlyTrailingWhitespaceDiffers: boolean;
   /** Passed only because these input prompts were ignored (AI tests only). */
   promptsIgnored?: string[];
+  /** The test program of the test, if it has one. */
+  program?: string | null;
 }
 
 export interface RunReport {
@@ -100,6 +127,12 @@ export interface RunReport {
   tests: TestResult[];
   passed: number;
   total: number;
+  /** Started class (Java, qualified) or start file (Python), if any. */
+  entry?: string | null;
+  /** Paths of the source files in the container. */
+  files?: string[];
+  /** Warnings about the files (e.g. package and folder differ). */
+  warnings?: string[];
 }
 
 export type Progress =
@@ -125,11 +158,31 @@ export type CompareMode =
 /** Same limit as MAX_TOLERANCE in src-tauri/src/runner/compare.rs. */
 export const MAX_TOLERANCE = 1e6;
 
+/** One source file of a submission; `path` is relative with "/" (e.g. "bank/Konto.java"). */
+export interface SourceFile {
+  path: string;
+  content: string;
+}
+
+/** Result of inspect_sources: start candidates, hints and container paths (no engine needed). */
+export interface SourcesInfo {
+  entries: string[];
+  entry: string | null;
+  hint: string | null;
+  warnings: string[];
+  targets: string[];
+}
+
 export interface RunRequest {
   language: string;
+  /** Single-file submission; ignored when `files` is set. */
   code: string;
+  /** The submission as files (packages, modules); empty or missing = `code`. */
+  files?: SourceFile[];
+  /** Start class (Java, qualified) or start file (Python); missing = automatic. */
+  entry?: string | null;
   /** origin "ai": input prompts in the output are tolerated (AI tests only). */
-  tests: { name: string; input: string; expected: string; origin?: "ai" }[];
+  tests: { name: string; input: string; expected: string; origin?: "ai"; program?: string }[];
   trimWhitespace: boolean;
   compareMode?: CompareMode;
   /** Outputs ending with a line break fail (independent of the mode). */
@@ -141,24 +194,41 @@ export interface RunRequest {
 export const dockerStatus = () => invoke<DockerStatus>("docker_status");
 export const listLanguages = () => invoke<LanguageInfo[]>("list_languages");
 export const runTests = (request: RunRequest) => invoke<RunReport>("run_tests", { request });
+export const inspectSources = (language: string, files: SourceFile[], entry: string | null = null) =>
+  invoke<SourcesInfo>("inspect_sources", { language, files, entry });
 export const onProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("run-progress", (e) => cb(e.payload));
 
-export type Engine = "docker" | "podman";
+/** Since 1.2.0 the only engine is Podman. */
+export type Engine = "podman";
 export interface EngineChoice {
   engine: Engine;
-  /** Where the choice came from: app setting, installer (registry) or default. */
+  /** Where the stored value came from: app setting, installer (registry) or default. */
   source: "config" | "registry" | "default";
+  /** Docker Desktop was chosen before 1.2.0; the one-time notice is still due. */
+  dockerMigration: boolean;
 }
 
-export const ENGINE_NAMES: Record<Engine, string> = {
-  docker: "Docker Desktop",
-  podman: "Podman",
-};
+export const ENGINE_NAME = "Podman";
 
 export const getEngine = () => invoke<EngineChoice>("get_engine");
-export const setEngine = (engine: Engine) => invoke<EngineChoice>("set_engine", { engine });
-/** Starts the chosen engine and resolves with the status once its API answers. */
+/** Confirms the notice „Ab 1.2.0 nutzt der Code-Prüfer Podman“. */
+export const acknowledgeEngineNotice = () => invoke<EngineChoice>("acknowledge_engine_notice");
+/** Windows: installs Podman from the bundled installer (per user); resolves with a German message. */
+export const installPodman = () => invoke<string>("install_podman");
+/**
+ * „Podman-Umgebung reparieren“ (only after the user confirmed): re-creates the
+ * Podman machine (rootful as last resort), reloads the images, probes the limits.
+ */
+export const repairPodman = () => invoke<string>("repair_podman");
+/**
+ * „Podman auf 6.2.1 aktualisieren“ (only after the user confirmed): updates an
+ * outdated Podman where it is installed (for all users: one administrator prompt).
+ */
+export const upgradePodman = () => invoke<string>("upgrade_podman");
+/** German limits error („cgroup-Controller“) in a run or AI error text. */
+export const isLimitsError = (text: string) => text.includes("cgroup-Controller");
+/** Starts Podman and resolves with the status once its API answers. */
 export const startEngine = () => invoke<DockerStatus>("start_engine");
 export const onEngineProgress = (cb: (message: string) => void): Promise<UnlistenFn> =>
   listen<string>("engine-progress", (e) => cb(e.payload));
@@ -168,6 +238,8 @@ export interface ImagesReport {
   done: string[];
   /** German, non-fatal error messages. */
   errors: string[];
+  /** The probe container could not apply the sandbox limits (German); offer the repair. */
+  limitsError?: string;
 }
 
 /** Loads bundled image archives into the active engine if images are missing. */
@@ -207,6 +279,39 @@ export const importTaskDocument = (token: string) =>
   invoke<ImportResult>("import_task_document", { token });
 export const onDocsProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("docs-progress", (e) => cb(e.payload));
+
+// --- Opening a submission: files, folder, ZIP, drag and drop (src-tauri/src/sources_import.rs) ---
+
+export type SourcePickKind = "sourceFiles" | "sourceFolder" | "sourceZip";
+
+/** A file or folder that was not imported, with the German reason. */
+export interface SkippedSource {
+  path: string;
+  reason: string;
+}
+
+export interface ImportedSources {
+  /** Language of the files (the app switches to it). */
+  language: string;
+  /** Checked files (valid paths, LF line breaks). */
+  files: SourceFile[];
+  skipped: SkippedSource[];
+  /** German notes (Windows-1252, removed common folder, renamed single file). */
+  notes: string[];
+}
+
+/** Opens the backend dialog for source files, a folder or a ZIP file; null if cancelled. */
+export const pickSources = (kind: SourcePickKind) =>
+  invoke<PickedFiles | null>("pick_files", { kind, catalogId: null });
+/** Reads the submission behind a pickSources or drop token; `language` is the selected language. */
+export const importSources = (token: string, language: string) =>
+  invoke<ImportedSources>("import_sources", { token, language });
+/** Files, folders or a ZIP dropped onto the window (token for importSources). */
+export const onSourcesDropped = (cb: (p: PickedFiles) => void): Promise<UnlistenFn> =>
+  listen<PickedFiles>("sources-dropped", (e) => cb(e.payload));
+/** true while something is dragged over the window. */
+export const onSourcesDrag = (cb: (over: boolean) => void): Promise<UnlistenFn> =>
+  listen<boolean>("sources-drag", (e) => cb(e.payload));
 
 // ---------------------------------------------------------------------------
 // Local AI (src-tauri/src/ai/)
@@ -312,6 +417,8 @@ export interface GeneratedTest {
   agreement: number;
   /** Outputs of the solutions outside the majority (empty when all agree). */
   alternatives?: AlternativeOutput[];
+  /** Test program (class and method tasks); `input` is empty then. */
+  program?: string | null;
 }
 
 /** A differing output of the minority of the AI solutions. */
@@ -337,6 +444,9 @@ export interface GenerateStats {
   /** Model templates joined into one or subsumed by a longer one. */
   templatesMerged?: number;
   inputsGenerated: number;
+  /** Class and method tasks: test programs written by the AI and the ones discarded. */
+  programsGenerated?: number;
+  programsDiscarded?: number;
   testsDropped: number;
   /** Model inputs on which every solution crashed or timed out (not taken over). */
   inputsInvalid?: number;
@@ -344,6 +454,8 @@ export interface GenerateStats {
   testsRedundant?: number;
   /** Model inputs outside the limits the task states (dropped). */
   inputsOutOfRange?: number;
+  /** Model "inputs" that were really outputs (contain a line of the output format; dropped). */
+  inputsLikeOutput?: number;
   /** Java tests dropped as a suspected int overflow. */
   testsOverflow?: number;
   /** The task reads no input (confirmed): no inputs were requested from the model. */
@@ -374,6 +486,8 @@ export interface GenerateStats {
 export interface GenerateResult {
   tests: GeneratedTest[];
   referenceSolution: string | null;
+  /** The reference solution as files, only if it has several (a task asking for several files). */
+  referenceFiles?: SourceFile[];
   confidence: { level: ConfidenceLevel; reasons: string[] };
   /** The model's suggestion; applied only when the user accepts it. */
   suggestedCompareMode: CompareMode | null;
@@ -388,8 +502,13 @@ export interface GenerateResult {
   stats: GenerateStats;
   /** Variation check suggested (fixed values or no input); the app sets its switch to this. */
   variationSuggested?: boolean;
-  /** Task kind the generation cannot check yet ("API_TASK": only a class, no main program). */
+  /**
+   * Task kind the generation cannot check ("API_TASK": only a class, no main program, in a
+   * language without test programs; since 1.2.0 only a fallback).
+   */
   unsupported?: "API_TASK" | null;
+  /** "api": class or method task, the tests are test programs (issue #59). */
+  taskKind?: "program" | "api";
   /**
    * Method task with a demo program: the text asks for a method, not for console
    * input/output, so the tests' input/output is an assumption (at most yellow).
@@ -471,8 +590,12 @@ export interface VariationRequest {
   taskText: string;
   language: string;
   studentCode: string;
+  /** The submission as files; several files are not checked yet (skipped). */
+  studentFiles?: SourceFile[];
   /** Reference solution from the test generation (required, else skipped). */
   referenceSolution: string | null;
+  /** The reference solution as files; several files are not checked yet (skipped). */
+  referenceFiles?: SourceFile[];
   compareMode?: CompareMode;
   outputTemplates: OutputTemplate[];
   tests: { name: string; input: string; expected: string }[];

@@ -6,8 +6,10 @@ pub mod docker_detect;
 pub mod docs;
 pub mod engine;
 pub mod picker;
+pub mod podman_setup;
 pub mod proc_guard;
 pub mod runner;
+pub mod sources_import;
 
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, RunEvent, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -30,6 +32,12 @@ pub const OCR_FIX_EVENT: &str = "ocr-fix-progress";
 pub const VARIATION_EVENT: &str = "variation-progress";
 /// Event name for model download/import progress.
 pub const MODELS_EVENT: &str = "models-progress";
+/// Event name for files, folders or a ZIP dropped onto the window (payload:
+/// [`picker::Picked`], the token is for `import_sources`).
+pub const SOURCES_DROPPED_EVENT: &str = "sources-dropped";
+/// Event name while something is dragged over the window (payload: `true`
+/// on enter, `false` on leave or drop).
+pub const SOURCES_DRAG_EVENT: &str = "sources-drag";
 
 #[tauri::command]
 async fn docker_status() -> docker_detect::DockerStatus {
@@ -41,16 +49,138 @@ fn get_engine() -> engine::EngineChoice {
     engine::current()
 }
 
+/// Confirms the one-time notice „Ab 1.2.0 nutzt der Code-Prüfer Podman“.
 #[tauri::command]
-fn set_engine(engine: engine::Engine) -> Result<engine::EngineChoice, String> {
-    engine::save(engine)
+fn acknowledge_engine_notice() -> Result<engine::EngineChoice, String> {
+    engine::acknowledge_migration()
 }
 
-/// Starts the chosen engine (if it is not reachable yet), waits for its API
-/// and returns the resulting status.
+/// Windows: installs Podman from the bundled MSI (per user, no
+/// administrator rights) and returns a German result message.
+#[tauri::command]
+async fn install_podman() -> Result<String, String> {
+    let dir = engine::config_dir()
+        .ok_or_else(|| "Konfigurationsordner ist nicht bekannt.".to_string())?;
+    match podman_setup::install(dir).await? {
+        podman_setup::Installed::Done => Ok(
+            "Podman wurde installiert. Die Podman-Maschine wird beim ersten Prüfen eingerichtet \
+             (einmalig, kann einige Minuten dauern)."
+                .to_string(),
+        ),
+        podman_setup::Installed::RestartRequired => Ok(
+            "Podman wurde installiert. Windows verlangt einen Neustart; bitte den Computer neu \
+             starten."
+                .to_string(),
+        ),
+    }
+}
+
+/// Updates an installed Podman older than 6.2 from the bundled MSI where it
+/// is installed (per user, or for all users after a UAC prompt) and checks
+/// that the `podman` the app uses now is new enough. `Ok(Some(text))`:
+/// Windows wants a restart first.
+async fn upgrade_podman_inner() -> Result<Option<String>, String> {
+    let dir = engine::config_dir()
+        .ok_or_else(|| "Konfigurationsordner ist nicht bekannt.".to_string())?;
+    engine::stop_machine().await;
+    if podman_setup::upgrade_installed(dir).await? == podman_setup::Installed::RestartRequired {
+        return Ok(Some(
+            "Podman wurde aktualisiert. Windows verlangt einen Neustart; bitte den Computer neu \
+             starten."
+                .to_string(),
+        ));
+    }
+    let path = engine::podman_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "podman".into());
+    match engine::podman_version().await {
+        Some(v) if v >= podman_setup::MIN_PODMAN => Ok(None),
+        Some(v) => Err(format!(
+            "Nach der Aktualisierung meldet {path} noch Podman {}. Bitte ältere \
+             Podman-Installationen unter „Einstellungen → Apps“ entfernen.",
+            podman_setup::version_text(v)
+        )),
+        None => Err(format!(
+            "Nach der Aktualisierung antwortet {path} nicht auf „--version“."
+        )),
+    }
+}
+
+/// „Podman auf 6.2.1 aktualisieren“ (after the user confirmed): see
+/// [`upgrade_podman_inner`]. Returns a German result message.
+#[tauri::command]
+async fn upgrade_podman() -> Result<String, String> {
+    if let Some(restart) = upgrade_podman_inner().await? {
+        return Ok(restart);
+    }
+    let v = engine::podman_version()
+        .await
+        .map(podman_setup::version_text)
+        .unwrap_or_default();
+    Ok(format!(
+        "Podman wurde auf Version {v} aktualisiert. Funktionieren danach die Grenzen der \
+         Prüf-Container nicht (Podman-Maschine aus der alten Version), bitte „Podman-Umgebung \
+         reparieren“ wählen."
+    ))
+}
+
+/// „Podman-Umgebung reparieren“ (after the user confirmed that the Podman
+/// machine is re-created): on Windows first upgrades an older Podman from
+/// the bundled installer, then re-creates the machine (rootful as last
+/// resort), reloads the bundled images and probes the limits. Returns a
+/// German result message.
+#[tauri::command]
+async fn repair_podman(app: AppHandle) -> Result<String, String> {
+    let emit = {
+        let app = app.clone();
+        move |m: String| {
+            let _ = app.emit(ENGINE_EVENT, m);
+        }
+    };
+    // Podman < 6.2 (e.g. 5.8 from an earlier test build or winget) is first
+    // updated from the bundled MSI where it is installed: per user without,
+    // for all users with an administrator prompt (never a second Podman next
+    // to it). A failed update is reported, the repair still runs.
+    let mut note = String::new();
+    if let Some(old) = podman_setup::outdated()
+        .await
+        .filter(|o| o.upgrade_available)
+    {
+        emit(format!(
+            "Podman {} wird auf Version {} aktualisiert …",
+            old.found, old.target
+        ));
+        match upgrade_podman_inner().await {
+            Ok(Some(restart)) => return Ok(restart),
+            Ok(None) => {}
+            Err(e) => {
+                note = format!(
+                    "Podman {} konnte nicht auf {} aktualisiert werden ({e}). ",
+                    old.found, old.target
+                )
+            }
+        }
+    }
+    let done = match engine::repair(emit)
+        .await
+        .map_err(|e| format!("{note}{e}"))?
+    {
+        engine::Repaired::Recreated => "Die Podman-Umgebung wurde neu angelegt. Die Grenzen der \
+             Prüf-Container funktionieren."
+            .to_string(),
+        engine::Repaired::Rootful => "Die Podman-Umgebung wurde neu angelegt und läuft jetzt \
+             „rootful“; die Grenzen der Prüf-Container funktionieren. Die Programme laufen \
+             weiterhin als eingeschränkter Benutzer ohne Netzwerk."
+            .to_string(),
+    };
+    Ok(format!("{note}{done}"))
+}
+
+/// Starts Podman (if it is not reachable yet), waits for its API and
+/// returns the resulting status.
 #[tauri::command]
 async fn start_engine(app: AppHandle) -> Result<docker_detect::DockerStatus, String> {
-    engine::start(engine::current().engine, |message| {
+    engine::start(|message| {
         let _ = app.emit(ENGINE_EVENT, message);
     })
     .await?;
@@ -60,6 +190,18 @@ async fn start_engine(app: AppHandle) -> Result<docker_detect::DockerStatus, Str
 #[tauri::command]
 fn list_languages() -> Vec<languages::LanguageInfo> {
     languages::infos()
+}
+
+/// Checks and plans source files like a run would (paths, limits, start
+/// class/file, warnings), without the engine; for the editor. Async, so
+/// up to 1 MB of code is analysed off the main thread.
+#[tauri::command]
+async fn inspect_sources(
+    language: String,
+    files: Vec<runner::sources::SourceFile>,
+    entry: Option<String>,
+) -> runner::project::SourcesInfo {
+    runner::project::inspect(&language, &files, entry.as_deref())
 }
 
 /// "Prüfen": starts the chosen engine first if it does not answer (the
@@ -83,10 +225,16 @@ async fn run_tests(app: AppHandle, request: RunRequest) -> Result<RunReport, Run
 async fn prepare_images(app: AppHandle) -> Result<images::ImagesReport, RunnerError> {
     let docker = docker::connect().await?;
     let _ = docker::remove_orphans(&docker, docker::ORPHAN_AGE).await;
-    let report = images::prepare_all(&docker, |p| {
+    let mut report = images::prepare_all(&docker, |p| {
         let _ = app.emit(IMAGES_EVENT, p);
     })
     .await;
+    // Probe container with the sandbox's limits (see runner::probe_limits).
+    match runner::probe_present_image(&docker).await {
+        Err(RunnerError::Limits(msg)) => report.limits_error = Some(msg),
+        Err(e) => report.errors.push(format!("Probe-Container: {e}")),
+        Ok(_) => {}
+    }
     spawn_cleanup(&docker, &report);
     Ok(report)
 }
@@ -141,23 +289,28 @@ async fn pick_files(
         }
         _ => None,
     };
+    if kind == picker::PickKind::Dropped {
+        return Err("Diese Auswahl entsteht nur durch Ziehen ins Fenster.".into());
+    }
     let (title, filter, extensions) =
         picker::dialog_spec(kind, catalog_id.as_ref().map(|m| m.name.as_str()));
-    let dialog = app
-        .dialog()
-        .file()
-        .set_parent(&window)
-        .set_title(title)
-        .add_filter(filter, &extensions);
+    let mut dialog = app.dialog().file().set_parent(&window).set_title(title);
+    if !extensions.is_empty() {
+        dialog = dialog.add_filter(filter, &extensions);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    if kind == picker::PickKind::ModelParts {
-        dialog.pick_files(move |files| {
-            let _ = tx.send(files);
-        });
-    } else {
-        dialog.pick_file(move |file| {
+    match kind {
+        picker::PickKind::ModelParts | picker::PickKind::SourceFiles => {
+            dialog.pick_files(move |files| {
+                let _ = tx.send(files);
+            })
+        }
+        picker::PickKind::SourceFolder => dialog.pick_folder(move |dir| {
+            let _ = tx.send(dir.map(|d| vec![d]));
+        }),
+        _ => dialog.pick_file(move |file| {
             let _ = tx.send(file.map(|f| vec![f]));
-        });
+        }),
     }
     let Some(files) = rx.await.map_err(|e| e.to_string())? else {
         return Ok(None);
@@ -201,6 +354,51 @@ async fn import_task_document(
     })
     .await
     .map_err(|e| docs::DocsError::Invalid(format!("Interner Fehler beim Import: {e}")))?
+}
+
+/// Imports a submission (files, folder, ZIP or dropped items) chosen with
+/// `pick_files` or dropped onto the window; `language` is the language
+/// selected in the app (the files' language wins). Reads files, so on a
+/// blocking thread. See `sources_import.rs`.
+#[tauri::command]
+async fn import_sources(
+    token: String,
+    language: String,
+) -> Result<sources_import::ImportedSources, String> {
+    let selection = picker::selection(&token, &picker::PickKind::SOURCES)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        sources_import::import(selection.kind, &selection.paths, &language)
+    })
+    .await
+    .map_err(|e| format!("Interner Fehler beim Import: {e}"))?
+}
+
+/// Files, folders or a ZIP dropped onto the window: the paths come from
+/// the operating system (not from the webview) and are kept behind a
+/// token like a dialog selection; the webview gets the token and the names.
+fn on_drag_drop(window: &tauri::Window, event: &tauri::DragDropEvent) {
+    match event {
+        tauri::DragDropEvent::Enter { .. } => {
+            let _ = window.emit(SOURCES_DRAG_EVENT, true);
+        }
+        tauri::DragDropEvent::Leave => {
+            let _ = window.emit(SOURCES_DRAG_EVENT, false);
+        }
+        tauri::DragDropEvent::Drop { paths, .. } => {
+            let _ = window.emit(SOURCES_DRAG_EVENT, false);
+            if paths.is_empty() {
+                return;
+            }
+            if let Ok(picked) = picker::remember(picker::Selection {
+                kind: picker::PickKind::Dropped,
+                catalog_id: None,
+                paths: paths.clone(),
+            }) {
+                let _ = window.emit(SOURCES_DROPPED_EVENT, picked);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Hardware, models (catalog and imported), selection and whether the AI
@@ -421,6 +619,7 @@ pub fn run() {
             if let Ok(dir) = app.path().resource_dir() {
                 images::init_bundle_dir(dir.join(images::BUNDLE_SUBDIR));
                 // llama-server and its libraries: <resource_dir>/llama.
+                podman_setup::init(dir.clone());
                 ai::llama::init_resource_dir(dir);
             }
             // Pid file of llama-server; ends a server left over from a
@@ -430,17 +629,27 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(drop) = event {
+                on_drag_drop(window, drop);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             docker_status,
             get_engine,
-            set_engine,
+            acknowledge_engine_notice,
+            install_podman,
+            repair_podman,
+            upgrade_podman,
             start_engine,
             list_languages,
+            inspect_sources,
             run_tests,
             prepare_images,
             update_images,
             pick_files,
             import_task_document,
+            import_sources,
             ai_status,
             download_model,
             import_model,
@@ -548,13 +757,23 @@ mod tests {
         );
         for file in [
             "../src/api.ts",
+            "../src/App.tsx",
             "../src/components/TaskStatement.tsx",
             "../src/components/ModelSetup.tsx",
+            "../src/components/CodeEditor.tsx",
+            "../src/components/FileTabs.tsx",
         ] {
             let src = std::fs::read_to_string(root.join(file)).unwrap();
             assert!(!src.contains("plugin-dialog"), "{file}");
         }
         let api = std::fs::read_to_string(root.join("../src/api.ts")).unwrap();
         assert!(api.contains("\"import_task_document\", { token }"));
+        assert!(api.contains("\"import_sources\", { token, language }"));
+        // Opening a submission uses the backend dialog, never a webview
+        // file input (which would hand file contents to scripts).
+        for file in ["../src/App.tsx", "../src/components/CodeEditor.tsx"] {
+            let src = std::fs::read_to_string(root.join(file)).unwrap();
+            assert!(!src.contains("type=\"file\""), "{file}");
+        }
     }
 }

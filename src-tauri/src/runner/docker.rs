@@ -46,13 +46,18 @@ const ENV: &[&str] = &["LANG=C.UTF-8", "LC_ALL=C.UTF-8", "HOME=/tmp"];
 /// Raw bytes per `write_file` exec; base64 inflates by 4/3 and must stay
 /// below the kernel's 128 KiB limit for a single argument.
 const WRITE_CHUNK: usize = 48 * 1024;
+/// Raw bytes of small files written together in one `exec` (base64 about
+/// 256 KB of arguments, well below the usual 2 MB limit).
+const WRITE_BATCH: usize = 192 * 1024;
 
-/// `DOCKER_HOST`, if set. It stays supported in release builds because some
-/// Podman and remote setups need it.
+/// `CONTAINER_HOST` (Podman's variable) or else `DOCKER_HOST`, if set. It
+/// stays supported in release builds because some Podman setups need it; it
+/// is only used if Podman answers there (see [`try_host`]).
 pub fn docker_host() -> Option<String> {
-    std::env::var("DOCKER_HOST")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
+    ["CONTAINER_HOST", "DOCKER_HOST"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .find(|h| !h.trim().is_empty())
 }
 
 /// German warning for a `DOCKER_HOST` that talks plain HTTP over the
@@ -63,7 +68,7 @@ pub fn insecure_host_warning(host: Option<&str>) -> Option<String> {
     let lower = host.to_ascii_lowercase();
     (lower.starts_with("tcp://") || lower.starts_with("http://")).then(|| {
         format!(
-            "Achtung: DOCKER_HOST={host} verbindet unverschlüsselt und ohne Anmeldung über das \
+            "Achtung: CONTAINER_HOST/DOCKER_HOST={host} verbindet unverschlüsselt und ohne Anmeldung über das \
              Netzwerk. Wer diesen Port erreicht, kann Container starten und den Rechner \
              übernehmen. Bitte nur auf dem eigenen Rechner verwenden oder auf den Socket bzw. \
              die Named Pipe der Engine umstellen."
@@ -71,8 +76,9 @@ pub fn insecure_host_warning(host: Option<&str>) -> Option<String> {
     })
 }
 
-/// Engine endpoints to try, in order. `DOCKER_HOST` (if set) wins exclusively;
-/// otherwise the endpoints of the chosen engine (see `crate::engine`) come first.
+/// Engine endpoints to try, in order. `CONTAINER_HOST`/`DOCKER_HOST` (if
+/// set) wins exclusively; otherwise Podman's own endpoints come first. Every
+/// endpoint must turn out to be Podman ([`try_host`]).
 pub fn candidate_hosts() -> Vec<String> {
     if let Some(h) = docker_host() {
         return vec![h];
@@ -107,7 +113,7 @@ pub fn candidate_hosts() -> Vec<String> {
         hosts.push("npipe:////./pipe/docker_engine".to_string());
         hosts.push("npipe:////./pipe/podman-machine-default".to_string());
     }
-    engine::prefer(hosts, engine::current().engine)
+    engine::prefer_podman(hosts)
 }
 
 /// How often and how patiently [`connect`] pings the engine.
@@ -203,8 +209,9 @@ pub fn describe_error(e: &bollard::errors::Error) -> String {
                     format!("Endpunkt nicht vorhanden – die Engine läuft nicht ({chain})")
                 }
                 Some(std::io::ErrorKind::PermissionDenied) => format!(
-                    "Zugriff verweigert – unter Windows ggf. Mitglied der Gruppe \
-                     „docker-users“ werden und neu anmelden ({chain})"
+                    "Zugriff verweigert – gehört der Endpunkt einem anderen Benutzer oder \
+                     einer anderen Engine? Podman bitte unter dem eigenen Benutzerkonto \
+                     einrichten ({chain})"
                 ),
                 Some(std::io::ErrorKind::ConnectionRefused) => {
                     format!("Verbindung abgelehnt ({chain})")
@@ -296,12 +303,53 @@ where
     Err(failure_reason(&errors))
 }
 
-/// One connection attempt: client for `host` plus a ping within `timeout`.
+/// Whether `/version` comes from Podman: its first component is „Podman
+/// Engine“ (Docker Desktop and Docker Engine name theirs „Engine“). Pure,
+/// unit-tested.
+pub fn is_podman(v: &bollard::models::SystemVersion) -> bool {
+    let named_podman = |n: &str| n.to_ascii_lowercase().contains("podman");
+    v.components
+        .as_ref()
+        .is_some_and(|c| c.iter().any(|c| named_podman(&c.name)))
+        || v.platform.as_ref().is_some_and(|p| named_podman(&p.name))
+}
+
+/// Product name for messages („Docker Desktop 4.40.0 (Engine 28.1)“).
+pub fn product_name(v: &bollard::models::SystemVersion) -> String {
+    let platform = v
+        .platform
+        .as_ref()
+        .map(|p| p.name.trim())
+        .filter(|n| !n.is_empty());
+    let version = v.version.as_deref().unwrap_or("unbekannt");
+    match platform {
+        Some(p) => format!("{p} (Engine {version})"),
+        None => format!("Engine {version}"),
+    }
+}
+
+/// German reason for an engine that answers but is not Podman.
+pub fn not_podman(v: &bollard::models::SystemVersion) -> String {
+    format!(
+        "antwortet, ist aber nicht Podman ({}) – der Code-Prüfer nutzt ab 1.2.0 nur Podman",
+        product_name(v)
+    )
+}
+
+/// One connection attempt: client for `host`, a ping within `timeout` and
+/// the product check (`/version` must say Podman: the generic endpoints
+/// `docker.sock` and the `docker_engine` pipe may belong to Docker Desktop).
 async fn try_host(host: String, timeout: Duration) -> Result<Docker, AttemptError> {
     let docker = Docker::connect_with_host(&host)
         .map_err(|e| AttemptError::Unreachable(describe_error(&e)))?;
     match tokio::time::timeout(timeout, docker.ping()).await {
-        Ok(Ok(_)) => Ok(docker),
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Err(AttemptError::Unreachable(describe_error(&e))),
+        Err(_) => return Err(AttemptError::Timeout(timeout)),
+    }
+    match tokio::time::timeout(timeout, docker.version()).await {
+        Ok(Ok(v)) if is_podman(&v) => Ok(docker),
+        Ok(Ok(v)) => Err(AttemptError::Unreachable(not_podman(&v))),
         Ok(Err(e)) => Err(AttemptError::Unreachable(describe_error(&e))),
         Err(_) => Err(AttemptError::Timeout(timeout)),
     }
@@ -587,6 +635,70 @@ pub fn instance_id() -> &'static str {
 }
 
 /// Names of the sandboxes this process is using right now.
+/// At most this many sandbox containers run at the same time, over all
+/// paths (Prüfen, variation test, test generation, probe). The AI pipeline
+/// keeps one container per candidate solution, so it needs as many permits
+/// as solutions (at most [`crate::ai::llama::MAX_PARALLEL_REQUESTS`]).
+pub const MAX_SANDBOXES: usize = 3;
+
+/// Permits for running sandbox containers ([`MAX_SANDBOXES`]).
+pub fn sandbox_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_SANDBOXES)))
+}
+
+/// Flows that keep several containers at once (test generation, variation
+/// test) take this lock for their whole run, so two such flows never wait
+/// for each other's permits (no deadlock): every other holder of a permit
+/// keeps only one container and never waits while holding it.
+pub fn multi_sandbox_lock() -> &'static Arc<tokio::sync::Mutex<()>> {
+    static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
+}
+
+/// The engine cannot apply the sandbox's resource limits: the cgroup
+/// controllers (memory, pids, cpu) are not available to it, e.g. crun's
+/// „open `memory.max` for writing“ in a rootless WSL machine created by
+/// Podman <= 6.1 on WSL >= 2.9 (Podman #29966, #29749). Restarting the
+/// engine does not help, so this is not an engine error to recover from.
+/// Pure, unit-tested.
+pub fn is_limits_error(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    ["memory.max", "pids.max", "cpu.max", "memory.swap.max"]
+        .iter()
+        .any(|f| t.contains(f))
+        || (t.contains("controller") && t.contains("not available"))
+        || t.contains("cgroup controller")
+}
+
+/// German message for [`is_limits_error`]; `detail` is the engine's text,
+/// `diagnosis` optional output of `podman info`.
+pub fn limits_message(detail: &str, diagnosis: Option<&str>) -> String {
+    let diag = diagnosis
+        .map(|d| format!(" Podman meldet: {d}."))
+        .unwrap_or_default();
+    format!(
+        "Podman kann für die Prüf-Container keine Speicher-, Prozess- und CPU-Grenzen setzen \
+         (in der Podman-Umgebung fehlen die cgroup-Controller). Ohne diese Grenzen startet der \
+         Code-Prüfer keine Programme. Bitte unter Einstellungen → Container-Engine „Podman-\
+         Umgebung reparieren“ klicken (die Podman-Maschine wird dabei neu angelegt).{diag} \
+         (Technisch: {})",
+        shorten(detail)
+    )
+}
+
+/// Converts an engine error of container creation/start: limit errors
+/// become [`RunnerError::Limits`], everything else stays an engine error.
+async fn sandbox_error(e: bollard::errors::Error) -> RunnerError {
+    let text = describe_error(&e);
+    if is_limits_error(&text) {
+        let diagnosis = engine::podman_info_summary().await;
+        RunnerError::Limits(limits_message(&text, diagnosis.as_deref()))
+    } else {
+        e.into()
+    }
+}
+
 fn active() -> std::sync::MutexGuard<'static, HashSet<String>> {
     static ACTIVE: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
     ACTIVE
@@ -674,6 +786,10 @@ pub fn sandbox_config(image: &str) -> ContainerCreateBody {
     ContainerCreateBody {
         image: Some(image.to_string()),
         cmd: Some(vec!["sleep".into(), "infinity".into()]),
+        // `sleep` as PID 1 ignores SIGTERM: Podman's forced removal would
+        // wait its 10 s stop timeout before SIGKILL (measured: 10.3 s per
+        // container instead of 0.2 s), with a sandbox slot held meanwhile.
+        stop_signal: Some("SIGKILL".to_string()),
         user: Some(SANDBOX_USER.to_string()),
         working_dir: Some(WORK_DIR.to_string()),
         env: Some(ENV.iter().map(|s| s.to_string()).collect()),
@@ -717,10 +833,17 @@ pub struct Sandbox {
     docker: Docker,
     id: String,
     name: String,
+    /// One of [`MAX_SANDBOXES`]; released when the sandbox is dropped.
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Sandbox {
     pub async fn create(docker: &Docker, image: &str) -> Result<Self, RunnerError> {
+        let slot = sandbox_slots()
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| RunnerError::Other("Prüf-Container nicht verfügbar.".into()))?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -740,17 +863,18 @@ impl Sandbox {
             Ok(created) => created.id,
             Err(e) => {
                 active().remove(&name);
-                return Err(e.into());
+                return Err(sandbox_error(e).await);
             }
         };
         let sandbox = Sandbox {
             docker: docker.clone(),
             id,
             name,
+            _slot: slot,
         };
         if let Err(e) = sandbox.docker.start_container(&sandbox.id, None).await {
             sandbox.remove().await;
-            return Err(e.into());
+            return Err(sandbox_error(e).await);
         }
         Ok(sandbox)
     }
@@ -774,9 +898,13 @@ impl Sandbox {
             chunks.push(&[]);
         }
         for (i, chunk) in chunks.iter().enumerate() {
-            let redirect = if i == 0 { ">" } else { ">>" };
-            let script = format!("printf %s \"$1\" | base64 -d {redirect} \"$2\"");
-            let cmd = ["sh", "-c", &script, "sh", &b64.encode(chunk), path];
+            // The first chunk creates missing folders (packages, modules).
+            let script = if i == 0 {
+                "mkdir -p \"$(dirname \"$2\")\" && printf %s \"$1\" | base64 -d > \"$2\""
+            } else {
+                "printf %s \"$1\" | base64 -d >> \"$2\""
+            };
+            let cmd = ["sh", "-c", script, "sh", &b64.encode(chunk), path];
             let out = self.exec(&cmd, Duration::from_secs(10)).await?;
             if out.exit_code != Some(0) {
                 return Err(RunnerError::Other(format!(
@@ -788,10 +916,68 @@ impl Sandbox {
         Ok(())
     }
 
+    /// Writes several files (absolute paths below [`WORK_DIR`], folders
+    /// are created). Small files share one `exec` (a submission may have
+    /// up to 50 files); larger ones go through [`Sandbox::write_file`].
+    pub async fn write_files(&self, files: &[(String, &[u8])]) -> Result<(), RunnerError> {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        const SCRIPT: &str = "while [ $# -gt 0 ]; do mkdir -p \"$(dirname \"$1\")\" && \
+                              printf %s \"$2\" | base64 -d > \"$1\" || exit 1; shift 2; done";
+        let mut batch: Vec<String> = Vec::new();
+        let mut batch_bytes = 0usize;
+        let flush = |batch: Vec<String>| async move {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let mut cmd = vec!["sh", "-c", SCRIPT, "sh"];
+            cmd.extend(batch.iter().map(String::as_str));
+            let out = self.exec(&cmd, Duration::from_secs(10)).await?;
+            if out.exit_code != Some(0) {
+                return Err(RunnerError::Other(format!(
+                    "Dateien konnten nicht in den Container geschrieben werden: {}",
+                    out.stderr.trim()
+                )));
+            }
+            Ok(())
+        };
+        for (path, content) in files {
+            if content.len() > WRITE_CHUNK {
+                self.write_file(path, content).await?;
+                continue;
+            }
+            if batch_bytes + content.len() > WRITE_BATCH {
+                flush(std::mem::take(&mut batch)).await?;
+                batch_bytes = 0;
+            }
+            batch_bytes += content.len();
+            batch.push(path.clone());
+            batch.push(b64.encode(content));
+        }
+        flush(batch).await
+    }
+
+    /// Deletes everything in [`WORK_DIR`] (left-overs of an earlier
+    /// program, e.g. class files of another solution in the same session).
+    pub async fn clear_work_dir(&self) -> Result<(), RunnerError> {
+        let script =
+            format!("chmod -R u+rwX {WORK_DIR} 2>/dev/null; find {WORK_DIR} -mindepth 1 -delete");
+        let out = self
+            .exec(&["sh", "-c", &script], Duration::from_secs(10))
+            .await?;
+        if out.exit_code != Some(0) {
+            return Err(RunnerError::Other(format!(
+                "Der Arbeitsordner im Container konnte nicht geleert werden: {}",
+                out.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
     /// Runs user code (`cmd`, compile step or test) with stdin redirected
     /// from `stdin_file` (if given). Afterwards every remaining process of
     /// the sandbox user is killed, so nothing the program left running in
-    /// the background survives into the next test.
+    /// the background survives into the next test; if that fails, the
+    /// result is [`RunnerError::Isolation`].
     pub async fn exec_with_stdin_file(
         &self,
         cmd: &[&str],
@@ -801,12 +987,16 @@ impl Sandbox {
         let script = format!("exec \"$@\" < {}", stdin_file.unwrap_or("/dev/null"));
         let mut full = vec!["sh", "-c", &script, "sh"];
         full.extend_from_slice(cmd);
-        let out = self.exec(&full, timeout).await;
-        // `exec` already killed everything after a timeout.
-        if !matches!(&out, Ok(o) if o.timed_out) {
-            self.kill_user_processes().await;
+        match self.exec(&full, timeout).await {
+            // `exec` already killed everything after a timeout.
+            Ok(out) if out.timed_out => Ok(out),
+            Ok(out) => self.kill_user_processes().await.map(|()| out),
+            Err(e) => {
+                // Best effort; the engine error is what counts.
+                let _ = self.kill_user_processes().await;
+                Err(e)
+            }
         }
-        out
     }
 
     /// Runs a command, collecting capped stdout/stderr. If it does not end
@@ -814,6 +1004,15 @@ impl Sandbox {
     /// it counts as timed out and all sandbox user processes (except PID 1)
     /// are killed.
     pub async fn exec(&self, cmd: &[&str], timeout: Duration) -> Result<ExecOutput, RunnerError> {
+        let out = self.exec_raw(cmd, timeout).await?;
+        if out.timed_out {
+            self.kill_user_processes().await?;
+        }
+        Ok(out)
+    }
+
+    /// [`Sandbox::exec`] without killing anything after a timeout.
+    async fn exec_raw(&self, cmd: &[&str], timeout: Duration) -> Result<ExecOutput, RunnerError> {
         let config = ExecConfig {
             attach_stdin: Some(false),
             attach_stdout: Some(true),
@@ -864,7 +1063,6 @@ impl Sandbox {
         };
         if exit_code.is_none() {
             timed_out = true;
-            self.kill_user_processes().await;
         }
         let duration_ms = started.elapsed().as_millis() as u64;
         Ok(ExecOutput {
@@ -901,32 +1099,140 @@ impl Sandbox {
 
     /// `kill -9 -1` signals every process of the sandbox user except PID 1
     /// (the idle `sleep`), so the container stays usable for the next test.
-    async fn kill_user_processes(&self) {
-        let config = ExecConfig {
-            cmd: Some(vec!["sh".into(), "-c".into(), "kill -9 -1".into()]),
-            user: Some(SANDBOX_USER.to_string()),
-            ..Default::default()
-        };
-        if let Ok(created) = self.docker.create_exec(&self.id, config).await {
-            if let Ok(StartExecResults::Attached { mut output, .. }) =
-                self.docker.start_exec(&created.id, None).await
-            {
-                let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                    while output.next().await.is_some() {}
-                })
-                .await;
-            }
-        }
+    /// Afterwards [`KILL_SCRIPT`] checks that no such process is left alive
+    /// (zombies of PID 1 do not count); otherwise the sandbox is no longer
+    /// isolated between test cases and this fails instead of going on.
+    async fn kill_user_processes(&self) -> Result<(), RunnerError> {
+        let out = self
+            .exec_raw(&["sh", "-c", KILL_SCRIPT], KILL_TIMEOUT)
+            .await
+            .map_err(|e| RunnerError::Isolation(e.to_string()))?;
+        kill_outcome(&out).map_err(RunnerError::Isolation)
     }
+}
+
+/// Upper bound for [`KILL_SCRIPT`] (it gives up after about one second).
+const KILL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Kills every process of the sandbox user except PID 1 and itself, then
+/// lists the processes still alive (from `/proc`, zombies excluded). A
+/// process still in its exit (e.g. a JVM releasing its memory) gets up to
+/// ten rounds of 0.1 s. Only shell builtins run between kill and check
+/// (no subshells, which `kill -1` would hit), so the shell itself is the
+/// only process besides PID 1. Exit 0: nothing left; exit 3: the survivors
+/// as „PID (Name) Zustand“ lines on stdout.
+const KILL_SCRIPT: &str = r#"i=0
+while :; do
+  kill -9 -1
+  left=
+  for d in /proc/[0-9]*; do
+    p=${d#/proc/}
+    [ "$p" = 1 ] && continue
+    [ "$p" = "$$" ] && continue
+    read -r s 2>/dev/null < "$d/stat" || continue
+    t=${s##*) }
+    t=${t%% *}
+    [ "$t" = Z ] && continue
+    c=${s#*(}
+    left="$left$p (${c%)*}) $t
+"
+  done
+  [ -z "$left" ] && exit 0
+  i=$((i + 1))
+  if [ "$i" -ge 10 ]; then
+    printf '%s' "$left"
+    exit 3
+  fi
+  sleep 0.1
+done
+"#;
+
+/// Evaluates the run of [`KILL_SCRIPT`]: `Err` with a German detail if
+/// processes survived or the check itself did not finish.
+pub fn kill_outcome(out: &ExecOutput) -> Result<(), String> {
+    if out.exit_code == Some(0) {
+        return Ok(());
+    }
+    let first = |text: &str| text.lines().next().unwrap_or("").trim().to_string();
+    let survivors: Vec<&str> = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut detail = match out.exit_code {
+        Some(3) if !survivors.is_empty() => {
+            format!("noch aktiv: {}", survivors.join(", "))
+        }
+        None => "die Prüfung lief nicht zu Ende".to_string(),
+        Some(code) => format!("Prüfung endete mit Code {code}"),
+    };
+    let err = first(&out.stderr);
+    if !err.is_empty() {
+        detail.push_str(&format!("; Meldung: {err}"));
+    }
+    Err(detail)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn kill_run(stdout: &str, stderr: &str, exit_code: Option<i64>) -> ExecOutput {
+        ExecOutput {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            exit_code,
+            timed_out: exit_code.is_none(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn kill_outcome_accepts_only_a_clean_sandbox() {
+        assert_eq!(kill_outcome(&kill_run("", "", Some(0))), Ok(()));
+
+        let survivors = kill_outcome(&kill_run(
+            "23 (sleep) S\n31 (python3) R\n",
+            "sh: 3: kill: Operation not permitted\nmehr\n",
+            Some(3),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            survivors,
+            "noch aktiv: 23 (sleep) S, 31 (python3) R; Meldung: sh: 3: kill: Operation not permitted"
+        );
+
+        let hung = kill_outcome(&kill_run("", "", None)).unwrap_err();
+        assert_eq!(hung, "die Prüfung lief nicht zu Ende");
+        let broken = kill_outcome(&kill_run("", "sh: not found", Some(127))).unwrap_err();
+        assert_eq!(
+            broken,
+            "Prüfung endete mit Code 127; Meldung: sh: not found"
+        );
+    }
+
+    #[test]
+    fn isolation_error_says_what_happened() {
+        let e = RunnerError::Isolation("noch aktiv: 23 (sleep) S".into()).to_string();
+        assert!(e.starts_with("Prozesse eines Testfalls ließen sich im Prüf-Container nicht beenden (noch aktiv: 23 (sleep) S)."));
+        assert!(e.contains("weiteren Tests wurden nicht ausgeführt"));
+    }
+
+    #[test]
+    fn kill_script_spawns_no_subshell_before_the_check() {
+        // `kill -1` would hit a subshell's parent, and a running subshell
+        // would count as a survivor.
+        // `$((…))` is arithmetic, not a command substitution.
+        assert!(!KILL_SCRIPT.replace("$((", "").contains("$("));
+        assert!(!KILL_SCRIPT.contains('`'));
+        assert!(!KILL_SCRIPT.replace("||", "").contains('|'));
+    }
+
     #[test]
     fn sandbox_config_is_hardened() {
         let cfg = sandbox_config("img:1");
+        assert_eq!(cfg.stop_signal.as_deref(), Some("SIGKILL"));
         assert_eq!(cfg.image.as_deref(), Some("img:1"));
         assert_eq!(cfg.user.as_deref(), Some("1000:1000"));
         assert_eq!(cfg.network_disabled, Some(true));
@@ -1133,10 +1439,7 @@ mod tests {
         );
         let msg = RunnerError::NoEngine(reason).to_string();
         assert!(msg.starts_with("Keine laufende Container-Engine gefunden (npipe:"));
-        assert!(
-            msg.ends_with("Bitte Docker Desktop oder Podman starten."),
-            "{msg}"
-        );
+        assert!(msg.ends_with("Bitte Podman starten."), "{msg}");
         assert_eq!(CONNECT_POLICY.ping_timeout, Duration::from_secs(10));
         const { assert!(CONNECT_POLICY.attempts >= 2) };
     }
@@ -1172,7 +1475,7 @@ mod tests {
         );
         let d = describe_error(&io(std::io::ErrorKind::PermissionDenied, "os error 5"));
         assert!(
-            d.starts_with("Zugriff verweigert") && d.contains("docker-users"),
+            d.starts_with("Zugriff verweigert") && d.contains("os error 5"),
             "{d}"
         );
         let d = describe_error(&io(std::io::ErrorKind::ConnectionRefused, "refused"));
@@ -1244,13 +1547,122 @@ mod tests {
 
     #[test]
     fn docker_host_env_overrides_candidates() {
-        // Only this test touches DOCKER_HOST.
-        let old = std::env::var("DOCKER_HOST").ok();
+        // Only this test touches CONTAINER_HOST and DOCKER_HOST.
+        let old: Vec<(&str, Option<String>)> = ["CONTAINER_HOST", "DOCKER_HOST"]
+            .into_iter()
+            .map(|v| (v, std::env::var(v).ok()))
+            .collect();
+        std::env::remove_var("CONTAINER_HOST");
         std::env::set_var("DOCKER_HOST", "tcp://127.0.0.1:2375");
         assert_eq!(candidate_hosts(), vec!["tcp://127.0.0.1:2375".to_string()]);
-        match old {
-            Some(v) => std::env::set_var("DOCKER_HOST", v),
-            None => std::env::remove_var("DOCKER_HOST"),
+        // Podman's own variable wins.
+        std::env::set_var("CONTAINER_HOST", "unix:///run/podman/podman.sock");
+        assert_eq!(
+            candidate_hosts(),
+            vec!["unix:///run/podman/podman.sock".to_string()]
+        );
+        for (v, value) in old {
+            match value {
+                Some(x) => std::env::set_var(v, x),
+                None => std::env::remove_var(v),
+            }
         }
+    }
+
+    fn version(components: &[&str], platform: Option<&str>) -> bollard::models::SystemVersion {
+        bollard::models::SystemVersion {
+            version: Some("5.8.6".into()),
+            platform: platform
+                .map(|name| bollard::models::SystemVersionPlatform { name: name.into() }),
+            components: Some(
+                components
+                    .iter()
+                    .map(|n| bollard::models::SystemVersionComponents {
+                        name: n.to_string(),
+                        version: "1".into(),
+                        details: None,
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn missing_cgroup_controllers_are_recognised() {
+        // crun on a rootless WSL machine of Podman <= 6.1 on WSL >= 2.9.
+        let crun = "HTTP 500: crun: open `/sys/fs/cgroup/user.slice/libpod-x.scope/container/memory.max` for writing: No such file or directory: OCI runtime attempted to invoke a command that was not found";
+        assert!(is_limits_error(crun));
+        assert!(is_limits_error(
+            "crun: opening file `pids.max` for writing: Permission denied"
+        ));
+        assert!(is_limits_error(
+            "HTTP 500: crun: open `cpu.max`: No such file"
+        ));
+        assert!(is_limits_error(
+            "the requested cgroup controller `memory` is not available: OCI runtime error"
+        ));
+        assert!(!is_limits_error("HTTP 500: no such image"));
+        assert!(!is_limits_error(
+            "Endpunkt nicht vorhanden – die Engine läuft nicht"
+        ));
+        let m = limits_message(crun, Some("cgroup=v2 controllers=[] rootless=true"));
+        assert!(m.contains("Podman-Umgebung reparieren"), "{m}");
+        assert!(m.contains("controllers=[]"), "{m}");
+        assert!(m.contains("memory.max"), "{m}");
+        // Not an engine error: no restart/reconnect attempts.
+        assert!(!RunnerError::Limits(m).is_engine_error());
+    }
+
+    #[test]
+    fn at_most_three_sandboxes_at_once() {
+        assert_eq!(MAX_SANDBOXES, 3);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let slots = sandbox_slots();
+            let held: Vec<_> = (0..MAX_SANDBOXES)
+                .map(|_| slots.clone().try_acquire_owned().expect("frei"))
+                .collect();
+            // A fourth container waits.
+            assert!(slots.clone().try_acquire_owned().is_err());
+            let waiting =
+                tokio::time::timeout(Duration::from_millis(20), slots.clone().acquire_owned())
+                    .await;
+            assert!(waiting.is_err(), "vierter Container darf nicht starten");
+            drop(held);
+            assert_eq!(slots.available_permits(), MAX_SANDBOXES);
+            // Multi-container runs are serialised.
+            let a = multi_sandbox_lock().clone().try_lock_owned().unwrap();
+            assert!(multi_sandbox_lock().clone().try_lock_owned().is_err());
+            drop(a);
+        });
+    }
+
+    #[test]
+    fn only_podman_is_accepted() {
+        // Podman 4.9 (Linux) and 5.x (machine): platform is the OS.
+        assert!(is_podman(&version(
+            &["Podman Engine", "Conmon", "OCI Runtime (runc)"],
+            Some("linux/amd64/ubuntu-24.04")
+        )));
+        // Docker Desktop / Docker Engine.
+        let docker = version(
+            &["Engine", "containerd", "runc"],
+            Some("Docker Desktop 4.40.0 (187762)"),
+        );
+        assert!(!is_podman(&docker));
+        let why = not_podman(&docker);
+        assert!(
+            why.contains("nicht Podman") && why.contains("Docker Desktop 4.40.0"),
+            "{why}"
+        );
+        assert!(!is_podman(&version(
+            &["Engine"],
+            Some("Docker Engine - Community")
+        )));
+        assert!(!is_podman(&bollard::models::SystemVersion::default()));
     }
 }

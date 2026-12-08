@@ -4,6 +4,8 @@ import { CompareModeSelect } from "./CompareModeSelect";
 import { endingStatus, endsWithNewline } from "./VisibleWhitespace";
 
 interface Props {
+  /** Language of the submission (template of a new test program). */
+  language: string;
   tests: TestCase[];
   onChange: (tests: TestCase[]) => void;
   /** null while the settings are invalid (e.g. tolerance). */
@@ -26,6 +28,30 @@ export const newTestCase = (n: number): TestCase => ({
   input: "",
   expected: "",
 });
+
+/** Starting point of a hand-written test program (issue #59). */
+export function programTemplate(language: string): string {
+  return language === "java"
+    ? `public class CodePrueferTest {
+    public static void main(String[] args) {
+        // Klassen und Methoden der Abgabe direkt aufrufen, jedes Ergebnis ausgeben, z. B.:
+        // BankAccount konto = new BankAccount("Max");
+        // System.out.println(konto.deposit(100));
+    }
+}
+`
+    : `# Klassen und Funktionen der Abgabe sind schon definiert, z. B.:
+# konto = BankAccount("Max")
+# print(konto.deposit(100))
+`;
+}
+
+const PROGRAM_HINT: Record<string, string> = {
+  java:
+    "Eine Klasse mit main (z. B. CodePrueferTest) oder nur Anweisungen. Die Klassen der Abgabe sind ohne import erreichbar (Pakete werden automatisch importiert); eine eigene main der Abgabe wird nicht gestartet.",
+  python:
+    "Ein Skript; die Klassen und Funktionen der Abgabe sind schon definiert. Beim Laden der Abgabe läuft kein Demo-Code unter if __name__ == \"__main__\", input() bekommt keine Eingabe.",
+};
 
 /** "67 %" */
 const percent = (x: number) => `${Math.round(x * 100)} %`;
@@ -66,6 +92,7 @@ function Disagreement({
 }
 
 export function TestCaseEditor({
+  language,
   tests,
   onChange,
   compareMode,
@@ -133,6 +160,20 @@ export function TestCaseEditor({
               onChange={(e) => update(t.id, { name: e.target.value })}
               aria-label="Name des Testfalls"
             />
+            <select
+              className="test-kind small"
+              value={t.program !== undefined ? "program" : "input"}
+              onChange={(e) =>
+                update(t.id, {
+                  program: e.target.value === "program" ? programTemplate(language) : undefined,
+                })
+              }
+              aria-label="Art des Testfalls"
+              title="Eingabe: das Programm bekommt die Eingabe über stdin. Testprogramm: ein kleines Programm ruft Klassen und Methoden der Abgabe direkt auf (für Aufgaben ohne Hauptprogramm)."
+            >
+              <option value="input">Eingabe (stdin)</option>
+              <option value="program">Testprogramm</option>
+            </select>
             <button
               className="danger ghost"
               onClick={() => onChange(tests.filter((x) => x.id !== t.id))}
@@ -141,18 +182,32 @@ export function TestCaseEditor({
               Entfernen
             </button>
           </div>
-          <div className="io">
+          <div className={t.program !== undefined ? "io io-program" : "io"}>
+            {t.program !== undefined ? (
+              <label>
+                Testprogramm
+                <textarea
+                  className="code"
+                  rows={9}
+                  value={t.program}
+                  spellCheck={false}
+                  onChange={(e) => update(t.id, { program: e.target.value })}
+                />
+                <span className="field-status">{PROGRAM_HINT[language] ?? ""}</span>
+              </label>
+            ) : (
+              <label>
+                Eingabe (stdin)
+                <textarea
+                  rows={4}
+                  value={t.input}
+                  spellCheck={false}
+                  onChange={(e) => update(t.id, { input: e.target.value })}
+                />
+              </label>
+            )}
             <label>
-              Eingabe (stdin)
-              <textarea
-                rows={4}
-                value={t.input}
-                spellCheck={false}
-                onChange={(e) => update(t.id, { input: e.target.value })}
-              />
-            </label>
-            <label>
-              Erwartete Ausgabe (stdout)
+              {t.program !== undefined ? "Erwartete Ausgabe des Testprogramms" : "Erwartete Ausgabe (stdout)"}
               <textarea
                 rows={4}
                 value={t.expected}
@@ -177,8 +232,9 @@ export function TestCaseEditor({
               )}
               {t.aiExpected !== undefined && t.expected !== t.aiExpected && (
                 <p className="muted">
-                  Erwartung geändert – der Testfall ist weiterhin als KI-Testfall markiert und wird
-                  tolerant geprüft (Eingabeaufforderungen zählen nicht als Ausgabe).
+                  {t.program !== undefined
+                    ? "Erwartung geändert – der Testfall ist weiterhin als KI-Testfall markiert."
+                    : "Erwartung geändert – der Testfall ist weiterhin als KI-Testfall markiert und wird tolerant geprüft (Eingabeaufforderungen zählen nicht als Ausgabe)."}
                 </p>
               )}
               <label className="inline" htmlFor={`strict-${t.id}`}>

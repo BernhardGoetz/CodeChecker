@@ -1,7 +1,7 @@
 [package]
 name = "code-pruefer"
-version = "1.1.2"
-description = "Code-Prüfer: Programmieraufgaben lokal in Docker-Containern testen"
+version = "1.2.0"
+description = "Code-Prüfer: Programmieraufgaben lokal in Podman-Containern testen"
 authors = ["Bernhard Goetz"]
 edition = "2021"
 license = "MIT"
@@ -33,6 +33,9 @@ sha2 = "0.11"
 # Document import (task sheets): DOCX = ZIP + XML, PDF text layer.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 quick-xml = "0.42"
+# Source import: files that are not UTF-8 are read as Windows-1252
+# (sources_import.rs); already a transitive dependency.
+encoding_rs = "0.8"
 pdf-extract = "0.12.1"
 # Bounded LZW decoding in the PDF checks (docs/pdf_guard.rs); lopdf uses
 # the same crate.

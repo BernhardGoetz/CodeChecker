@@ -1,5 +1,5 @@
 import type { RefObject } from "react";
-import type { AiStatus, Engine, UpdateInfo, UpdateInterval } from "../api";
+import type { AiStatus, UpdateInfo, UpdateInterval } from "../api";
 import type { ThemePref } from "../theme";
 import { EngineSettings, type EngineState } from "./DockerBanner";
 import { Modal } from "./Modal";
@@ -14,8 +14,9 @@ interface Props {
   engine: EngineState;
   /** A check or AI run is in progress. */
   busy: boolean;
-  onEngineChange: (e: Engine) => void;
   onStart: () => void;
+  onInstall: () => void;
+  onRepair: () => void;
   onRetry: () => void;
   onUpdateImages: () => void;
   ai: AiStatus | null;
@@ -49,12 +50,13 @@ export function SettingsDialog(p: Props) {
         <p className="setting-hint muted">„System“ folgt der Einstellung des Betriebssystems.</p>
       </section>
       <section className="settings-section" aria-labelledby="set-engine">
-        <h3 id="set-engine">Container-Engine</h3>
+        <h3 id="set-engine">Container-Engine (Podman)</h3>
         <EngineSettings
           state={p.engine}
           busy={p.busy}
-          onEngineChange={p.onEngineChange}
           onStart={p.onStart}
+          onInstall={p.onInstall}
+          onRepair={p.onRepair}
           onRetry={p.onRetry}
           onUpdateImages={p.onUpdateImages}
         />

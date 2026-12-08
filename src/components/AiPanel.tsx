@@ -29,7 +29,8 @@ interface Props {
   onOpenSetup: () => void;
   onRunningChange: (running: boolean) => void;
   /** Called when a generation ended: the backend may have started the engine (or found it gone). */
-  onFinished: (failed: boolean) => void;
+  /** `error`: the German error text of a failed generation. */
+  onFinished: (failed: boolean, error?: string) => void;
 }
 
 /** Same rule as placeholder_kind in src-tauri/src/runner/template.rs. */
@@ -158,6 +159,7 @@ export function AiPanel({
     const started = Date.now();
     timer.current = window.setInterval(() => setSeconds(Math.round((Date.now() - started) / 1000)), 1000);
     let failed = false;
+    let errorText: string | undefined;
     try {
       const text = taskText;
       const r = await generateTests({
@@ -170,7 +172,8 @@ export function AiPanel({
     } catch (e) {
       if (String(e) === CANCELLED) setCancelled(true);
       else {
-        setError(String(e));
+        errorText = String(e);
+        setError(errorText);
         failed = true;
       }
     } finally {
@@ -178,7 +181,7 @@ export function AiPanel({
       timer.current = null;
       setRunning(false);
       onRunningChange(false);
-      onFinished(failed);
+      onFinished(failed, errorText);
     }
   };
 
@@ -221,8 +224,9 @@ export function AiPanel({
       {!running && !result && !error && !cancelled && (
         <p className="muted small">
           Die KI schreibt mehrere Lösungen und Testeingaben; die erwarteten Ausgaben entstehen durch
-          Ausführen der Lösungen, die die Beispiele des Blatts bestehen. Je nach Rechner dauert das
-          1–10 Minuten.
+          Ausführen der Lösungen, die die Beispiele des Blatts bestehen. Bei Klassen- und
+          Methoden-Aufgaben ohne Hauptprogramm schreibt sie stattdessen Testprogramme, die die
+          Methoden direkt aufrufen. Je nach Rechner dauert das 1–10 Minuten.
         </p>
       )}
       {cancelled && <p className="muted small">Abgebrochen.</p>}
@@ -259,7 +263,16 @@ export function AiPanel({
                 <li key={r}>{r}</li>
               ))}
           </ul>
-          <p className="small muted">
+          {result.taskKind === "api" && (
+            <p className="small muted">
+              {result.tests.length} Testfälle mit Testprogramm übernommen (mit „KI“ markiert) ·{" "}
+              {result.stats.solutionsPassed} von {result.stats.solutionsRequested} Lösungen übersetzt ·{" "}
+              {result.stats.programsGenerated ?? 0} Testprogramm(e) geschrieben
+              {(result.stats.programsDiscarded ?? 0) > 0 && `, ${result.stats.programsDiscarded} verworfen`} ·{" "}
+              {Math.round(result.stats.durationMs / 1000)} s · kein Variationstest (Testprogramme)
+            </p>
+          )}
+          <p className="small muted" hidden={result.taskKind === "api"}>
             {result.tests.length} Testfälle übernommen (mit „KI“ markiert) ·{" "}
             {result.stats.solutionsPassed} von {result.stats.solutionsRequested} Lösungen bestanden ·{" "}
             {result.stats.examplesFound} Beispiel(e) aus dem Blatt
@@ -278,6 +291,8 @@ export function AiPanel({
               ` · ${result.stats.testsRedundant} gleichartige Testfälle weggelassen`}
             {(result.stats.inputsOutOfRange ?? 0) > 0 &&
               ` · ${result.stats.inputsOutOfRange} KI-Eingabe(n) außerhalb der Grenzen der Aufgabe verworfen`}
+            {(result.stats.inputsLikeOutput ?? 0) > 0 &&
+              ` · ${result.stats.inputsLikeOutput} KI-Eingabe(n) verworfen, weil sie Ausgaben statt Eingaben waren`}
             {(result.stats.testsOverflow ?? 0) > 0 &&
               ` · ${result.stats.testsOverflow} Testfall/-fälle mit vermutetem Überlauf verworfen`} ·{" "}
             {Math.round(result.stats.durationMs / 1000)} s
@@ -371,10 +386,25 @@ export function AiPanel({
                 onClick={() => setShowSolution((v) => !v)}
               >
                 {showSolution ? "Musterlösung ausblenden" : "Musterlösung anzeigen"}
+                {(result.referenceFiles?.length ?? 0) > 1 && ` (${result.referenceFiles?.length} Dateien)`}
               </button>
-              <pre id={solutionId} className="output solution-code" hidden={!showSolution}>
-                {result.referenceSolution}
-              </pre>
+              {(result.referenceFiles?.length ?? 0) > 1 ? (
+                // Several files: one block per file, headed by its path.
+                <div id={solutionId} hidden={!showSolution}>
+                  {result.referenceFiles?.map((f) => (
+                    <div key={f.path}>
+                      <p className="small muted">
+                        <code>{f.path}</code>
+                      </p>
+                      <pre className="output solution-code">{f.content}</pre>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <pre id={solutionId} className="output solution-code" hidden={!showSolution}>
+                  {result.referenceSolution}
+                </pre>
+              )}
             </>
           )}
         </div>

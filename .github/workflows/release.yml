@@ -45,7 +45,10 @@ name: Release (QAS und Abnahme)
 #  3. den Windows-Installer (NSIS, x64) und macOS-DMGs (Apple Silicon + Intel)
 #     mit eingebetteten Images und llama-server (KI-Laufzeit, Version und
 #     SHA-256 gepinnt in scripts/fetch-llama-server.sh;
-#     src-tauri/tauri.release.conf.json). KI-Modelle sind nicht enthalten.
+#     src-tauri/tauri.release.conf.json), Windows zusätzlich mit dem
+#     offiziellen Podman-Installer (scripts/fetch-podman-installer.sh;
+#     src-tauri/tauri.release.windows.conf.json). KI-Modelle sind nicht
+#     enthalten.
 #     Windows wird über SignPath signiert, sobald SignPath im jeweiligen
 #     Environment eingerichtet ist (docs/RELEASE_SIGNING.md), sonst
 #     unsigniert.
@@ -280,45 +283,60 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Login GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build und Push (linux/amd64, linux/arm64)
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: images/${{ matrix.language }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          # Nur QAS-Tags; :<version> setzt promote-images nach der Abnahme
-          # (gleicher Digest, kein Neubau).
-          tags: |
-            ${{ env.REPO }}:sha-${{ needs.version.outputs.sha }}
-            ${{ env.REPO }}:${{ env.QAS_IMAGE_TAG }}
-          # Bewusst ohne Build-Cache (Schutz vor Cache-Poisoning).
-          no-cache: true
-
-      # Diagnose: Version und Image-Store der Runner-Engine (klassischer
-      # Store "overlay2" bzw. containerd "driver-type io.containerd...").
-      # Der klassische Store hält je Referenz nur eine Plattform, daher
-      # zieht export-image-archives.sh je Plattform per Manifest-Digest.
-      - name: Docker-Engine (Diagnose)
+      # Gebaut wird mit Podman (wie die App die Images betreibt). arm64 über
+      # QEMU-Emulation (binfmt aus dem Ubuntu-Paket qemu-user-binfmt; ab
+      # Ubuntu 26.04 ist qemu-user-static nur noch ein virtuelles Paket).
+      - name: Podman, skopeo und QEMU
         run: |
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y podman skopeo qemu-user-binfmt
+          # Registrierung explizit anstoßen und prüfen: arm64-RUN-Schritte im
+          # Podman-Build brauchen das F-Flag (statisches qemu, fix-binary).
+          sudo systemctl restart systemd-binfmt
+          binfmt=/proc/sys/fs/binfmt_misc/qemu-aarch64
+          cat "$binfmt"
+          if ! grep -Eq '^flags:.*F' "$binfmt"; then
+            echo "::error::qemu-aarch64 ist ohne F-Flag registriert (arm64-Build würde scheitern)"
+            exit 1
+          fi
           {
-            echo '### Docker-Engine'
+            echo '### Podman'
             echo '```'
-            docker version
-            docker info --format 'Storage-Driver: {{.Driver}} {{json .DriverStatus}}'
+            podman version
+            skopeo --version
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Login GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$TOKEN" | podman login ghcr.io --username "$ACTOR" --password-stdin
+
+      # Nur QAS-Tags; :<version> setzt promote-images nach der Abnahme
+      # (gleicher Digest, kein Neubau). Bewusst ohne Build-Cache (Schutz
+      # vor Cache-Poisoning).
+      - name: Build und Push (linux/amd64, linux/arm64)
+        id: build
+        env:
+          SHA: ${{ needs.version.outputs.sha }}
+          LANGUAGE: ${{ matrix.language }}
+        run: |
+          set -euo pipefail
+          podman build --no-cache --platform linux/amd64,linux/arm64 \
+            --manifest "$REPO:build" "images/$LANGUAGE"
+          podman manifest push --all --digestfile digest.txt \
+            "$REPO:build" "docker://$REPO:sha-$SHA"
+          digest="$(cat digest.txt)"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Kein Digest nach dem Push: $digest"
+            exit 1
+          fi
+          # Dieselbe Manifest-Liste (gleicher Digest) unter dem QAS-Tag.
+          skopeo copy --all --preserve-digests \
+            "docker://$REPO@$digest" "docker://$REPO:$QAS_IMAGE_TAG"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       # Die Archive werden aus den gerade gepushten Images (per Digest)
       # erzeugt, damit Offline- und Online-Variante identische Digests haben.
@@ -575,6 +593,14 @@ jobs:
           cp artifacts/images/*.tar.gz src-tauri/resources/images/
           jq -s 'reduce .[] as $d ({}; . * $d)' digests/*/image-digests.json > src-tauri/resources/images/image-digests.json
 
+      # Offizieller Podman-Installer (MSI, Version und SHA-256 gepinnt), den
+      # der NSIS-Installer bzw. die App für den aktuellen Benutzer
+      # installiert (src-tauri/tauri.release.windows.conf.json -> podman/).
+      # Das MSI ist von Red Hat signiert und wird nicht neu signiert.
+      - name: Podman-Installer (Windows) holen und prüfen
+        shell: bash
+        run: scripts/fetch-podman-installer.sh
+
       # Signatur nur, wenn Secret SIGNPATH_API_TOKEN und die Variablen
       # SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG und
       # SIGNPATH_SIGNING_POLICY_SLUG im Environment des Jobs gesetzt sind
@@ -639,7 +665,7 @@ jobs:
       - name: Installer bauen (unsigniert)
         if: steps.mode.outputs.enabled != 'true' && steps.mode.outputs.reuse != 'true'
         shell: bash
-        run: npm run tauri -- bundle --bundles nsis --no-binary-patching --config src-tauri/tauri.release.conf.json
+        run: npm run tauri -- bundle --bundles nsis --no-binary-patching --config src-tauri/tauri.release.windows.conf.json
 
       # Nach der Abnahme: der getestete QAS-Installer, zum Vergleich bzw. zur
       # unveränderten Übernahme.
@@ -682,7 +708,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run tauri -- bundle --bundles nsis --no-binary-patching \
-            --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.sign.conf.json
+            --config src-tauri/tauri.release.windows.conf.json --config src-tauri/tauri.sign.conf.json
           scripts/signpath-round.sh "$SIGNPATH_STAGE_DIR"
 
       - name: "Runde 1: Artefakt für SignPath"
@@ -723,7 +749,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run tauri -- bundle --bundles nsis --no-binary-patching \
-            --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.sign.conf.json
+            --config src-tauri/tauri.release.windows.conf.json --config src-tauri/tauri.sign.conf.json
           scripts/signpath-round.sh "$SIGNPATH_STAGE_DIR"
 
       - name: "Runde 2: Artefakt für SignPath"
@@ -764,7 +790,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run tauri -- bundle --bundles nsis --no-binary-patching \
-            --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.sign.conf.json
+            --config src-tauri/tauri.release.windows.conf.json --config src-tauri/tauri.sign.conf.json
           # Letzte Runde: hier darf nur noch der Installer offen sein.
           scripts/signpath-round.sh "$SIGNPATH_STAGE_DIR" --last
 
@@ -1340,20 +1366,27 @@ jobs:
           DIGESTS_JAVA: ${{ needs.images.outputs.digests_java }}
         run: scripts/artifact-manifest.sh verify digests "$DIGESTS_PYTHON" "$DIGESTS_JAVA"
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: skopeo
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || { sudo apt-get update && sudo apt-get install -y skopeo; }
+          skopeo --version
 
       - name: Login GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$TOKEN" | skopeo login ghcr.io --username "$ACTOR" --password-stdin
 
       - name: ":<version> auf den QAS-Digest setzen"
         run: |
           set -euo pipefail
           digest_of() {
-            docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -r .digest
+            # Digest des Manifests bzw. der Manifest-Liste, wie die Registry
+            # ihn führt.
+            local sum
+            sum="$(skopeo inspect --raw "docker://$1" | sha256sum)" || return 1
+            printf 'sha256:%s\n' "${sum%% *}"
           }
           for f in digests/*/image-digests.json; do
             for lang in $(jq -r '.images | keys[]' "$f"); do
@@ -1382,7 +1415,8 @@ jobs:
                 fi
                 echo "$repo:$VERSION zeigt schon auf $digest."
               else
-                docker buildx imagetools create --tag "$repo:$VERSION" "$repo@$digest"
+                skopeo copy --all --preserve-digests \
+                  "docker://$repo@$digest" "docker://$repo:$VERSION"
               fi
               promoted="$(digest_of "$repo:$VERSION")"
               if [ "$promoted" != "$digest" ]; then

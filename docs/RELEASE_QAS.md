@@ -138,7 +138,7 @@ weit er war:
    Commit ist.
 2. **promote-images:** Für jede Sprache wird geprüft, dass `:<version>-qas.<n>` noch auf
    den getesteten Digest zeigt. Dann wird `:<version>` per
-   `docker buildx imagetools create` auf **denselben Digest** gesetzt, ohne Neubau. Gibt
+   `skopeo copy --all --preserve-digests` auf **denselben Digest** gesetzt, ohne Neubau. Gibt
    es `:<version>` schon mit anderem Digest, bricht der Job ab.
 3. **promote-windows:** Nimmt die unsignierten Programmdateien aus `build-windows`. Ihre
    `SHA256SUMS.txt` muss dasselbe SHA-256 haben wie im QAS-Lauf, sonst Abbruch. Dann

@@ -82,7 +82,7 @@ ersten Lauf automatisch **ohne** Schutzregeln an (siehe Abschnitt 5).
       `pull_request` verwendet die Workflow-Datei des PRs.
 - [ ] **Actions erlauben:** Settings → Actions → General → „Actions permissions“:
       „Allow all actions and reusable workflows“. Wenn du einschränkst, müssen erlaubt
-      sein: `actions/*`, `docker/*`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
+      sein: `actions/*`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
       `signpath/github-action-submit-signing-request` (alle per Commit-SHA gepinnt).
 - [ ] **Workflow permissions** (gleiche Seite, unten):
   - [ ] „Read repository contents and packages permissions“ (die Jobs fordern ihre
@@ -458,7 +458,7 @@ Diese erste Version mit Updater muss jeder einmal von Hand installieren.
 | `.github/workflows/release-qas.yml` | nach dem Merge in `qas`: PR `qas` → `main` (prüft Merge-Commit) |
 | `.github/workflows/release-main.yml` | nach dem Merge in `main`: Entwurfs-Release veröffentlichen (latest) |
 | `.github/workflows/pin-models.yml` | „KI-Modellkatalog pinnen“: Pins per PR |
-| `.github/workflows/ci.yml` | CI auf `main`, `qas` und PRs (Build, Tests, Clippy, Docker-Tests) |
+| `.github/workflows/ci.yml` | CI auf `main`, `qas` und PRs (Build, Tests, Clippy, Podman-Integrationstests) |
 | `.github/workflows/images.yml` | Runner-Images `:edge`/`:sha-…` bei Änderungen unter `images/` |
 | `.signpath/artifact-configurations/default.xml` | SignPath-Artefaktkonfiguration (nur eigene Dateien) |
 | `scripts/check-version-unreleased.sh` | prüft, ob `v<version>` noch frei ist |

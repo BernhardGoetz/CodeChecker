@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CANCELLED,
-  ENGINE_NAMES,
+  ENGINE_NAME,
+  acknowledgeEngineNotice,
+  installPodman,
   aiStatus,
   applyVariation,
   cancelVariations,
@@ -11,14 +13,21 @@ import {
   checkForUpdate,
   dockerStatus,
   getEngine,
+  importSources,
+  inspectSources,
   listLanguages,
+  onSourcesDrag,
+  onSourcesDropped,
+  pickSources,
   onEngineProgress,
   onImagesProgress,
   onProgress,
   prepareImages,
+  repairPodman,
+  upgradePodman,
+  isLimitsError,
   progressText,
   runTests,
-  setEngine,
   setUpdateInterval,
   updateInfo,
   warmUpAi,
@@ -27,15 +36,18 @@ import {
   type AiStatus,
   type DockerStatus,
   type GenerateResult,
-  type Engine,
   type CompareMode,
   type EngineChoice,
   type ImagesReport,
   type ImportResult,
+  type ImportedSources,
   type LanguageInfo,
   type OutputTemplate,
   type Progress,
   type RunReport,
+  type SourcePickKind,
+  type SourceFile,
+  type SourcesInfo,
   type TestCase,
   type UpdateInfo,
   type UpdateInterval,
@@ -43,6 +55,8 @@ import {
   type VariationResult,
 } from "./api";
 import { CodeEditor } from "./components/CodeEditor";
+import { DropOverlay } from "./components/DropOverlay";
+import { Modal } from "./components/Modal";
 import { EngineNotices, EngineStatus, type EngineState } from "./components/DockerBanner";
 import { LanguageSelect } from "./components/LanguageSelect";
 import { ResultsPanel } from "./components/ResultsPanel";
@@ -55,6 +69,10 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
 import type { CheckNote } from "./components/UpdateSettings";
 import { readStored, useTheme, writeStored } from "./theme";
+import { fromFiles, hasCode, isPristine, runPayload, templateWorkspace, type Workspace } from "./workspace";
+
+/** Delay before the files are checked again after an edit (inspect_sources). */
+const INSPECT_DELAY_MS = 300;
 
 function reportText(r: ImagesReport, what: string): string | null {
   const parts: string[] = [];
@@ -88,12 +106,29 @@ export default function App() {
   const [engine, setEngineChoice] = useState<EngineChoice | null>(null);
   const [starting, setStarting] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
-  // The engine is started automatically once per app start (and after a switch).
+  const [installing, setInstalling] = useState(false);
+  const [upgrading, setUpgrading] = useState(false);
+  const [installNote, setInstallNote] = useState<{ text: string; error: boolean } | null>(null);
+  // Sandbox limits cannot be applied (probe container or a run): offer the repair.
+  const [limitsError, setLimitsError] = useState<string | null>(null);
+  const [repairing, setRepairing] = useState(false);
+  const [repairNote, setRepairNote] = useState<{ text: string; error: boolean } | null>(null);
+  const noteLimits = useCallback((text: string) => {
+    if (isLimitsError(text)) setLimitsError(text);
+  }, []);
+  // Podman is started automatically once per app start (only if it is installed).
   const autoStartTried = useRef(false);
-  const engineRef = useRef<EngineChoice | null>(null);
   const [languages, setLanguages] = useState<LanguageInfo[]>([]);
   const [languageId, setLanguageId] = useState("python");
-  const [codeByLang, setCodeByLang] = useState<Record<string, string>>({});
+  // Open files per language (in memory only, like the code before; nothing is stored).
+  const [workspaces, setWorkspaces] = useState<Record<string, Workspace>>({});
+  // inspect_sources for several files: start candidates, hints, container paths.
+  const [sourcesInfo, setSourcesInfo] = useState<SourcesInfo | null>(null);
+  // Opening a submission: running, result notes, import waiting for „Ersetzen?“, drag over the window.
+  const [importing, setImporting] = useState(false);
+  const [importNote, setImportNote] = useState<{ result: ImportedSources | null; switched: string | null; error: string | null } | null>(null);
+  const [pendingImport, setPendingImport] = useState<ImportedSources | null>(null);
+  const [dragOver, setDragOver] = useState(false);
   const [task, setTask] = useState("");
   // "Text geprüft und korrigiert": reset by an import, kept on manual edits.
   // Required before test cases are generated from the task text.
@@ -124,7 +159,7 @@ export default function App() {
   const [aiData, setAiData] = useState<{
     taskText: string;
     templates: OutputTemplate[];
-    reference: { code: string; language: string } | null;
+    reference: { code: string; language: string; files: SourceFile[] } | null;
     inputFormat: string;
     inputConstraints: string;
     /** Method task: the tests' input/output is an assumption (shown with failed checks). */
@@ -166,6 +201,7 @@ export default function App() {
       setImagesNote(null);
       try {
         const r = await task();
+        if (r.limitsError) setLimitsError(r.limitsError);
         const text = reportText(r, doneText);
         if (text) setImagesNote({ text, error: r.errors.length > 0 });
       } catch (e) {
@@ -198,14 +234,15 @@ export default function App() {
     );
 
   const doStart = useCallback(async () => {
-    const name = engineRef.current ? ENGINE_NAMES[engineRef.current.engine] : "Container-Engine";
     setStartError(null);
-    setStarting(`${name} wird gestartet …`);
+    setStarting(`${ENGINE_NAME} wird gestartet …`);
     try {
       setDocker(await startEngine());
     } catch (e) {
       setStartError(String(e));
-      setDocker(await dockerStatus().catch((): DockerStatus => ({ state: "notInstalled" })));
+      setDocker(
+        await dockerStatus().catch((): DockerStatus => ({ state: "notInstalled", installAvailable: false })),
+      );
     } finally {
       setStarting(null);
     }
@@ -221,36 +258,81 @@ export default function App() {
           void doStart();
         }
       })
-      .catch(() => setDocker({ state: "notInstalled" }));
+      .catch(() => setDocker({ state: "notInstalled", installAvailable: false }));
   }, [doStart]);
 
-  const onEngineChange = async (e: Engine) => {
+  // „Podman installieren“ (Windows): runs the bundled installer, then checks
+  // again and starts Podman (machine setup on first start).
+  const doInstall = useCallback(async () => {
+    setInstallNote(null);
+    setStartError(null);
+    setInstalling(true);
     try {
-      const choice = await setEngine(e);
-      engineRef.current = choice;
-      setEngineChoice(choice);
-      setStartError(null);
+      const text = await installPodman();
+      setInstallNote({ text, error: false });
       autoStartTried.current = false;
-      // Each engine has its own image store.
-      imagesPrepared.current = false;
-      refreshDocker();
-    } catch (err) {
-      setStartError(String(err));
+    } catch (e) {
+      setInstallNote({ text: String(e), error: true });
+    } finally {
+      setInstalling(false);
     }
-  };
+    refreshDocker();
+  }, [refreshDocker]);
+
+  // „Podman auf … aktualisieren“ (confirmed in the banner): updates an outdated
+  // Podman where it is installed, then checks again.
+  const doUpgrade = useCallback(async () => {
+    setInstallNote(null);
+    setStartError(null);
+    setInstalling(true);
+    setUpgrading(true);
+    try {
+      const text = await upgradePodman();
+      setInstallNote({ text, error: false });
+      autoStartTried.current = false;
+      imagesPrepared.current = false;
+    } catch (e) {
+      setInstallNote({ text: String(e), error: true });
+    } finally {
+      setInstalling(false);
+      setUpgrading(false);
+    }
+    refreshDocker();
+  }, [refreshDocker]);
+
+  // „Podman-Umgebung reparieren“ (confirmed in the banner): re-create the
+  // machine, then check again; the images are prepared anew afterwards.
+  const doRepair = useCallback(async () => {
+    setRepairNote(null);
+    setStartError(null);
+    setRepairing(true);
+    try {
+      const text = await repairPodman();
+      setRepairNote({ text, error: false });
+      setLimitsError(null);
+      imagesPrepared.current = false;
+    } catch (e) {
+      setRepairNote({ text: String(e), error: true });
+    } finally {
+      setRepairing(false);
+    }
+    refreshDocker();
+  }, [refreshDocker]);
+
+  const onAcknowledgeNotice = () =>
+    void acknowledgeEngineNotice()
+      .then(setEngineChoice)
+      .catch((e) => setStartError(String(e)));
 
   useEffect(() => {
     getEngine()
-      .then((choice) => {
-        engineRef.current = choice;
-        setEngineChoice(choice);
-      })
+      .then(setEngineChoice)
       .catch(() => undefined)
       .finally(refreshDocker);
     listLanguages()
       .then((langs) => {
         setLanguages(langs);
-        setCodeByLang(Object.fromEntries(langs.map((l) => [l.id, l.template])));
+        setWorkspaces(Object.fromEntries(langs.map((l) => [l.id, templateWorkspace(l)])));
       })
       .catch((e) => setError(String(e)));
     aiStatus()
@@ -323,18 +405,108 @@ export default function App() {
   };
 
   const language = languages.find((l) => l.id === languageId);
-  const code = codeByLang[languageId] ?? "";
+  const workspace = workspaces[languageId];
+  const setWorkspace = (ws: Workspace) => setWorkspaces((m) => ({ ...m, [languageId]: ws }));
   // "Prüfen" starts the engine itself if it is installed but not running.
   const canRun =
     docker !== null &&
     docker.state !== "notInstalled" &&
     starting === null &&
+    !installing &&
+    !repairing &&
     imagesBusy === null &&
     !running &&
     !generating &&
     tests.length > 0 &&
     compareMode !== null &&
-    code.trim() !== "";
+    !importing &&
+    hasCode(workspace);
+
+  // Several files: check them like a run would (start candidates, hints),
+  // shortly after the last edit. One file stays exactly as before (no check).
+  const inspectFiles = workspace && workspace.files.length > 1 ? workspace.files : null;
+  useEffect(() => {
+    if (!inspectFiles) {
+      setSourcesInfo(null);
+      return;
+    }
+    let current = true;
+    const timer = window.setTimeout(() => {
+      inspectSources(languageId, inspectFiles, null)
+        .then((info) => current && setSourcesInfo(info))
+        .catch(() => current && setSourcesInfo(null));
+    }, INSPECT_DELAY_MS);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [languageId, inspectFiles]);
+  // The chosen start, if it still exists (otherwise automatic).
+  const chosenEntry =
+    workspace?.entry && sourcesInfo?.entries.includes(workspace.entry) ? workspace.entry : null;
+
+  // „Öffnen“ and drag & drop replace the open files and switch the language
+  // if needed; not while a check or the AI runs.
+  const openBlocked = running
+    ? "Bitte warten, bis die Prüfung fertig ist."
+    : generating
+      ? "Bitte warten, bis die KI fertig ist."
+      : importing
+        ? "Wird geöffnet …"
+        : pendingImport !== null
+          ? "Bitte zuerst die Frage „Geöffnete Dateien ersetzen?“ beantworten."
+          : null;
+  // Current files for the „Ersetzen?“ decision after the (awaited) import:
+  // edits made meanwhile count.
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
+  const applyImport = (r: ImportedSources) => {
+    const target = languages.find((l) => l.id === r.language);
+    setWorkspaces((m) => ({ ...m, [r.language]: fromFiles(r.files) }));
+    const switched = r.language !== languageId ? (target?.name ?? r.language) : null;
+    if (switched) setLanguageId(r.language);
+    setImportNote({ result: r, switched, error: null });
+  };
+  const importToken = async (token: string) => {
+    setImporting(true);
+    setImportNote(null);
+    try {
+      const r = await importSources(token, languageId);
+      const target = languages.find((l) => l.id === r.language);
+      if (target && !isPristine(workspacesRef.current[r.language], target)) setPendingImport(r);
+      else applyImport(r);
+    } catch (e) {
+      setImportNote({ result: null, switched: null, error: String(e) });
+    } finally {
+      setImporting(false);
+    }
+  };
+  const onOpen = async (kind: SourcePickKind) => {
+    setImportNote(null);
+    try {
+      const picked = await pickSources(kind);
+      if (picked) await importToken(picked.token);
+    } catch (e) {
+      setImportNote({ result: null, switched: null, error: String(e) });
+    }
+  };
+  // Drop events come from the backend (paths stay there, see picker.rs).
+  const dropRef = useRef<(token: string) => void>(() => undefined);
+  dropRef.current = (token: string) => {
+    if (openBlocked !== null) {
+      setImportNote({ result: null, switched: null, error: `Ablegen gerade nicht möglich: ${openBlocked}` });
+      return;
+    }
+    void importToken(token);
+  };
+  useEffect(() => {
+    const unDrop = onSourcesDropped((p) => dropRef.current(p.token));
+    const unDrag = onSourcesDrag(setDragOver);
+    return () => {
+      void unDrop.then((f) => f());
+      void unDrag.then((f) => f());
+    };
+  }, []);
 
   const onImported = (r: ImportResult) => {
     setImported(r);
@@ -349,7 +521,8 @@ export default function App() {
     if (task.trim() === "" || !taskConfirmed)
       return "Zuerst die Aufgabenstellung einfügen, prüfen und „Text geprüft und korrigiert“ anhaken.";
     // The backend starts the engine itself; only a start in progress blocks.
-    if (starting !== null) return "Docker oder Podman wird gerade gestartet …";
+    if (starting !== null) return "Podman wird gerade gestartet …";
+    if (installing) return "Podman wird gerade installiert …";
     if (imagesBusy !== null) return "Die Runner-Images werden noch vorbereitet …";
     if (ai === null) return "KI-Status wird geladen …";
     if (!ai.hardware.aiAvailable)
@@ -384,7 +557,9 @@ export default function App() {
     setAiData({
       taskText,
       templates: r.outputTemplates ?? [],
-      reference: r.referenceSolution ? { code: r.referenceSolution, language: languageId } : null,
+      reference: r.referenceSolution
+        ? { code: r.referenceSolution, language: languageId, files: r.referenceFiles ?? [] }
+        : null,
       inputFormat: r.inputFormat ?? "",
       inputConstraints: r.inputConstraints ?? "",
       ioAssumptionNote: r.ioAssumptionNote ?? null,
@@ -409,6 +584,7 @@ export default function App() {
         aiExpected: t.expected,
         aiAgreement: t.agreement,
         aiAlternatives: t.alternatives ?? [],
+        program: t.program ?? undefined,
       })),
     ]);
   };
@@ -446,6 +622,16 @@ export default function App() {
   // reference solution exists and the switch is on.
   const startVariation = (r: RunReport, request: Parameters<typeof checkVariations>[0]) => {
     if (!variationEnabled || !r.compileOk || r.passed < 1) return;
+    // Several files: not supported yet (the backend says the same).
+    if ((request.studentFiles?.length ?? 0) > 1 || (request.referenceFiles?.length ?? 0) > 1) {
+      setVariation(skippedVariation("Der Variationstest ist bei mehreren Dateien noch nicht möglich."));
+      return;
+    }
+    // Test programs call methods with values of their own: nothing to vary.
+    if (request.tests.length === 0) {
+      setVariation(skippedVariation("Bei Testprogrammen gibt es keinen Variationstest."));
+      return;
+    }
     if (!reference) {
       setVariation(
         skippedVariation(
@@ -474,7 +660,8 @@ export default function App() {
   };
 
   const onRun = async () => {
-    if (compareMode === null) return;
+    if (compareMode === null || !workspace) return;
+    const payload = runPayload({ ...workspace, entry: chosenEntry });
     const runId = ++runCounter.current;
     // A variation check of the previous run is outdated now.
     stopVariation();
@@ -484,11 +671,17 @@ export default function App() {
     setError(null);
     setReport(null);
     setProgress(null);
-    const testData = tests.map(({ name, input, expected, origin }) => ({ name, input, expected, origin }));
+    const testData = tests.map(({ name, input, expected, origin, program }) => ({
+      name,
+      input,
+      expected,
+      origin,
+      program,
+    }));
     try {
       const r = await runTests({
         language: languageId,
-        code,
+        ...payload,
         tests: testData,
         // Old field kept for the default (lines) comparison.
         trimWhitespace: compareMode.kind === "lines" ? compareMode.trim : true,
@@ -501,11 +694,14 @@ export default function App() {
       startVariation(r, {
         taskText: task,
         language: languageId,
-        studentCode: code,
+        studentCode: payload.code,
+        studentFiles: payload.files,
         referenceSolution: reference?.code ?? null,
+        referenceFiles: reference?.files ?? [],
         compareMode,
         outputTemplates,
-        tests: testData,
+        // Only stdin tests are varied (test programs bring their own values).
+        tests: testData.filter((t) => t.program === undefined),
         inputFormat: activeAi?.inputFormat ?? "",
         inputConstraints: activeAi?.inputConstraints ?? "",
       });
@@ -514,6 +710,7 @@ export default function App() {
     } catch (e) {
       if (runId !== runCounter.current) return;
       setError(String(e));
+      noteLimits(String(e));
       refreshDocker();
     } finally {
       if (runId === runCounter.current) setRunning(false);
@@ -566,9 +763,9 @@ export default function App() {
     : imagesBusy !== null
       ? imagesBusy
       : docker?.state === "notInstalled"
-        ? "Zum Prüfen wird Docker oder Podman benötigt."
+        ? "Zum Prüfen wird Podman benötigt."
         : docker?.state === "notRunning"
-          ? "Die Container-Engine wird beim Prüfen automatisch gestartet."
+          ? "Podman wird beim Prüfen automatisch gestartet."
           : null;
 
   // Updates never interrupt a check or an AI job: the offer waits until
@@ -584,8 +781,10 @@ export default function App() {
         : imagesBusy !== null
           ? "Die Runner-Images werden gerade vorbereitet."
           : starting !== null
-            ? "Die Container-Engine wird gerade gestartet."
-            : null;
+            ? "Podman wird gerade gestartet."
+            : installing
+              ? "Podman wird gerade installiert."
+              : null;
   useEffect(() => {
     if (updateOffer !== null && !updateOpen && updateBusy === null && !settingsOpen && !setupOpen) setUpdateOpen(true);
   }, [updateOffer, updateOpen, updateBusy, settingsOpen, setupOpen]);
@@ -595,6 +794,12 @@ export default function App() {
     engine,
     starting,
     startError,
+    installing,
+    upgrading,
+    installNote,
+    limitsError,
+    repairing,
+    repairNote,
     images: { busy: imagesBusy, note: imagesNote },
   };
 
@@ -617,19 +822,36 @@ export default function App() {
           <GearIcon />
         </button>
       </header>
-      <EngineNotices state={engineState} onRetry={refreshDocker} onOpenSettings={() => setSettingsOpen(true)} />
+      <EngineNotices
+        state={engineState}
+        onRetry={refreshDocker}
+        onInstall={() => void doInstall()}
+        onRepair={() => void doRepair()}
+        onUpgrade={() => void doUpgrade()}
+        onAcknowledge={onAcknowledgeNotice}
+      />
       <main>
         <CodeEditor
           language={language}
-          code={code}
+          workspace={workspace}
           theme={theme}
-          onChange={(c) => setCodeByLang((m) => ({ ...m, [languageId]: c }))}
+          onChange={setWorkspace}
+          onOpen={(kind) => void onOpen(kind)}
+          openBlocked={openBlocked}
+          info={sourcesInfo}
+          notices={
+            <ImportNotice
+              importing={importing}
+              note={importNote}
+              onDismiss={() => setImportNote(null)}
+            />
+          }
           toolbarStart={
             <LanguageSelect
               languages={languages}
               value={languageId}
               onChange={setLanguageId}
-              disabled={running || generating}
+              disabled={running || generating || importing}
             />
           }
           toolbarEnd={
@@ -686,6 +908,7 @@ export default function App() {
         <TabPanel id="tests" active={tab === "tests"}>
           <div className="tests-layout">
             <TestCaseEditor
+              language={languageId}
               tests={tests}
               onChange={setTests}
               compareMode={compareMode}
@@ -710,8 +933,9 @@ export default function App() {
                 }}
                 onOpenSetup={() => setSetupOpen(true)}
                 onRunningChange={setGenerating}
-                onFinished={(failed) => {
+                onFinished={(failed, err) => {
                   selectTab("tests");
+                  if (err) noteLimits(err);
                   // Engine errors, or the backend started the engine: show the real state.
                   if (failed || docker?.state !== "ok") refreshDocker();
                 }}
@@ -753,6 +977,28 @@ export default function App() {
           </section>
         </TabPanel>
       </main>
+      {pendingImport && (
+        <Modal title="Geöffnete Dateien ersetzen?" onClose={() => setPendingImport(null)}>
+          <p>
+            {pendingImport.files.length === 1 ? "Die Datei" : `Die ${pendingImport.files.length} Dateien`} ersetzen die
+            geöffneten {languages.find((l) => l.id === pendingImport.language)?.name ?? ""}-Dateien im Editor. Änderungen,
+            die nicht gespeichert sind, gehen verloren.
+          </p>
+          <div className="row">
+            <button
+              className="primary"
+              onClick={() => {
+                applyImport(pendingImport);
+                setPendingImport(null);
+              }}
+            >
+              Ersetzen
+            </button>
+            <button onClick={() => setPendingImport(null)}>Abbrechen</button>
+          </div>
+        </Modal>
+      )}
+      {dragOver && <DropOverlay />}
       {settingsOpen && (
         <SettingsDialog
           onClose={() => setSettingsOpen(false)}
@@ -761,8 +1007,9 @@ export default function App() {
           onThemeChange={setThemePref}
           engine={engineState}
           busy={running || generating}
-          onEngineChange={(e) => void onEngineChange(e)}
           onStart={() => void doStart()}
+          onInstall={() => void doInstall()}
+          onRepair={() => void doRepair()}
           onRetry={refreshDocker}
           onUpdateImages={onUpdateImages}
           ai={ai}
@@ -805,5 +1052,60 @@ function GearIcon() {
       <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
       <circle cx="12" cy="12" r="3" />
     </svg>
+  );
+}
+
+/** Result of „Öffnen“ below the toolbar: opened files, notes, skipped files, or the error. */
+function ImportNotice({
+  importing,
+  note,
+  onDismiss,
+}: {
+  importing: boolean;
+  note: { result: ImportedSources | null; switched: string | null; error: string | null } | null;
+  onDismiss: () => void;
+}) {
+  if (importing) return <span className="note busy">Wird geöffnet …</span>;
+  if (!note) return null;
+  const dismiss = (
+    <button type="button" className="link-button" onClick={onDismiss} title="Hinweis ausblenden">
+      Ausblenden
+    </button>
+  );
+  if (note.error)
+    return (
+      <span className="note error import-note" role="alert">
+        {note.error} {dismiss}
+      </span>
+    );
+  const r = note.result;
+  if (!r) return null;
+  const n = r.files.length;
+  return (
+    <div className="note ok import-note" role="status">
+      <span>
+        {n === 1 ? "1 Datei geöffnet" : `${n} Dateien geöffnet`}
+        {note.switched && ` – Sprache auf ${note.switched} umgestellt`}. {dismiss}
+      </span>
+      {r.notes.map((t) => (
+        <span key={t} className="import-detail">
+          {t}
+        </span>
+      ))}
+      {r.skipped.length > 0 && (
+        <details>
+          <summary>
+            {r.skipped.length === 1 ? "1 Eintrag" : `${r.skipped.length} Einträge`} nicht übernommen
+          </summary>
+          <ul className="skipped-list">
+            {r.skipped.map((x, i) => (
+              <li key={i}>
+                <code>{x.path}</code> – {x.reason}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
   );
 }

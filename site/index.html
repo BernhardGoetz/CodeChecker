@@ -5,12 +5,14 @@
       <h1 id="hero-title">Programmieraufgaben automatisch prüfen – direkt auf deinem Computer</h1>
       <p class="lead">
         Der Code-Prüfer testet dein Programm in <strong>Python</strong> oder <strong>Java</strong> mit Testfällen
-        und zeigt dir, ob es richtig arbeitet. Gemacht für Schülerinnen und Schüler, Studierende und Lehrkräfte.
+        und zeigt dir, ob es richtig arbeitet, etwa für ein Übungsblatt oder die Hausaufgabe. Gemacht für
+        Schülerinnen und Schüler, Studierende und Lehrkräfte.
       </p>
       <ul class="facts" aria-label="Das Wichtigste in Kürze">
         <li>kostenlos</li>
         <li>Open Source</li>
         <li>alles lokal</li>
+        <li>prüft offline</li>
       </ul>
       <div class="actions">
         <a class="button primary" href="#download">Herunterladen</a>
@@ -85,6 +87,10 @@
         </p>
       </div>
     </div>
+    <p>
+      Wie die Installation abläuft und was beim ersten Start passiert, steht in der Anleitung unter
+      <a href="{{root}}doku/anleitung/#3-installation-schritt-für-schritt">Installation Schritt für Schritt</a>.
+    </p>
     <p class="section-intro">
       Für Linux gibt es keinen fertigen Installer. Hinweise zum Selbstbauen stehen in der Anleitung
       <a href="{{root}}doku/mitmachen/">Mitmachen</a>.
@@ -99,17 +105,18 @@
     <ol class="steps">
       <li>
         <h3>Code eingeben</h3>
-        <p>Schreib dein Programm in Python oder Java in den Editor oder lade eine Datei hoch. Auf Wunsch fügst du die Aufgabenstellung dazu, auch als Foto, PDF oder Word-Datei.</p>
+        <p>Schreib dein Programm in Python oder Java in den Editor oder öffne Dateien, einen Ordner oder eine ZIP-Datei. Auf Wunsch fügst du die Aufgabenstellung dazu, auch als Foto, PDF oder Word-Datei.</p>
       </li>
       <li>
         <h3>Testfälle anlegen</h3>
-        <p>Ein Testfall sagt: „Das tippt jemand ein“ und „das soll das Programm antworten“. Du legst Testfälle selbst an oder lässt dir von der KI welche vorschlagen.</p>
+        <p>Ein Testfall sagt: „Das tippt jemand ein“ und „das soll das Programm antworten“. Du legst Testfälle selbst an oder lässt sie automatisch erzeugen – mit lokaler KI, die aus der Aufgabenstellung Vorschläge macht.</p>
       </li>
       <li>
         <h3>Prüfen</h3>
         <p>Ein Klick auf „Prüfen“ startet dein Programm in einem abgeschotteten Bereich ohne Internet. Du siehst für jeden Testfall: bestanden oder nicht, und bei Fehlern genau, was anders war.</p>
       </li>
     </ol>
+    <p>Jeden Knopf und jede Einstellung erklärt die Anleitung unter <a href="{{root}}doku/anleitung/#6-bedienung-schritt-für-schritt">Bedienung Schritt für Schritt</a>.</p>
   </div>
 </section>
 
@@ -150,7 +157,7 @@
         <h3>Zum Prüfen</h3>
         <ul class="checklist">
           <li>Ein aktuelles <strong>Windows 10 oder 11</strong> (64 Bit) oder ein aktuelles <strong>macOS</strong> (Apple Silicon oder Intel).</li>
-          <li><strong>Docker Desktop</strong> (empfohlen) oder <strong>Podman</strong>. Das Programm startet dein Programm darin, abgeschottet vom restlichen Computer. Unter Windows kann der Installer es auf Wunsch gleich mitinstallieren.</li>
+          <li><strong>Podman</strong> (Open Source). Das Programm startet dein Programm darin, abgeschottet vom restlichen Computer. Unter Windows bringt der Installer Podman mit und installiert es auf Wunsch gleich für dich, ohne Administratorrechte. Auf dem Mac installierst du Podman vorher von <a href="https://podman.io/">podman.io</a>.</li>
           <li>Mindestens <strong>8&nbsp;GB Arbeitsspeicher</strong> und etwa <strong>10&nbsp;GB</strong> freier Speicherplatz.</li>
           <li>Internet nur zum Installieren, für Updates und für das KI-Modell. Zum Prüfen brauchst du kein Internet.</li>
         </ul>
@@ -158,10 +165,11 @@
       <div>
         <h3>Für die KI (freiwillig)</h3>
         <ul class="checklist">
-          <li>Die KI schlägt Testfälle vor und hilft bei schlecht lesbaren, eingescannten Aufgabenblättern.</li>
+          <li>Die KI erzeugt Testfälle automatisch aus der Aufgabenstellung und hilft bei schlecht lesbaren, eingescannten Aufgabenblättern.</li>
           <li>Sie nutzt das Modell <strong>Qwen2.5-Coder 7B</strong> und braucht dafür <strong>mindestens 12&nbsp;GB Arbeitsspeicher</strong>. Das Modell (ca. 4,4&nbsp;GB) lädt die App einmalig herunter.</li>
           <li>Die KI läuft ebenfalls nur auf deinem Computer. Ohne sie funktioniert das Prüfen genauso.</li>
           <li>Ob dein Code richtig ist, entscheidet immer das tatsächliche Ausführen, nie die KI.</li>
+          <li>Wie du das Modell einrichtest: <a href="{{root}}doku/anleitung/#ki-modell-einrichten-freiwillig">KI-Modell einrichten</a>.</li>
         </ul>
       </div>
     </div>
@@ -175,8 +183,8 @@
     <ul class="checklist prose">
       <li>Dein Code, deine Aufgaben und Testfälle <strong>verlassen deinen Computer nie</strong>.</li>
       <li>Es gibt <strong>keine Benutzerkonten, keine Nutzungsstatistik und keine Absturzberichte</strong>.</li>
-      <li>Ins Internet geht das Programm nur für den Download des KI-Modells, die Suche nach Updates (abschaltbar), das Nachladen der Prüf-Umgebungen, falls nötig, und auf Wunsch für die Installation von Docker Desktop bzw. Podman.</li>
-      <li>Docker Desktop und Podman sind Programme anderer Hersteller und richten sich nach ihren eigenen Einstellungen.</li>
+      <li>Ins Internet geht das Programm nur für den Download des KI-Modells, die Suche nach Updates (abschaltbar), das Nachladen der Prüf-Umgebungen, falls nötig, und das einmalige Einrichten der Podman-Maschine.</li>
+      <li>Podman ist ein Programm eines anderen Projekts und richtet sich nach seinen eigenen Einstellungen.</li>
     </ul>
     <p>Die verbindliche Fassung (englisch): <a href="{{root}}doku/datenschutz/">Privacy policy</a>.</p>
   </div>
@@ -198,8 +206,12 @@
       <div><p>Python und Java. Dein Programm liest Eingaben von der Tastatur (z.&nbsp;B. mit <code>input()</code>) und gibt sein Ergebnis aus (z.&nbsp;B. mit <code>print()</code>). Genau das prüft der Code-Prüfer.</p></div>
     </details>
     <details>
-      <summary>Warum brauche ich Docker oder Podman?</summary>
-      <div><p>Dein Programm läuft in einem sogenannten Container, einer Art „Mini-Computer im Computer“. Darin hat es kein Internet und kann nichts auf deinem Rechner verändern. Docker Desktop und Podman sind die Programme, die solche Container starten.</p></div>
+      <summary>Funktioniert der Code-Prüfer offline?</summary>
+      <div><p>Ja. Zum Testen deines Programms brauchst du kein Internet. Internet brauchst du nur zum Installieren (dazu gehört das einmalige Einrichten der Podman-Maschine), für Updates und einmalig für den Download des KI-Modells.</p></div>
+    </details>
+    <details>
+      <summary>Warum brauche ich Podman?</summary>
+      <div><p>Dein Programm läuft in einem sogenannten Container, einer Art „Mini-Computer im Computer“. Darin hat es kein Internet und kann nichts auf deinem Rechner verändern. Podman ist das Programm, das solche Container startet. Der Code-Prüfer nutzt Podman; Docker Desktop wird nicht mehr unterstützt.</p></div>
     </details>
     <details>
       <summary>Warum warnt Windows beim Installieren?</summary>
@@ -215,7 +227,7 @@
     </details>
     <details>
       <summary>Geht das auf einem Schulrechner?</summary>
-      <div><p>Für die Installation von Docker Desktop oder Podman braucht man oft Administratorrechte. Auf Schulrechnern hat die nicht jede und jeder. Frag dann bitte deine IT-Betreuung.</p></div>
+      <div><p>Unter Windows installiert der Code-Prüfer Podman für dein Benutzerkonto, ohne Administratorrechte. Für WSL&nbsp;2, das Podman unter Windows braucht, sind beim ersten Einrichten aber Administratorrechte nötig. Auf Schulrechnern hat die nicht jede und jeder; frag dann bitte deine IT-Betreuung.</p></div>
     </details>
     <details>
       <summary>Es klappt etwas nicht. Wo finde ich Hilfe?</summary>

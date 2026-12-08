@@ -22,36 +22,76 @@ pub const MAX_INPUTS: usize = 10;
 /// Longest input/output format description of the structure step.
 pub const MAX_FORMAT_CHARS: usize = 300;
 
+/// How a Java solution reads its input (or that it reads none).
+fn java_input_rule(no_input: bool) -> &'static str {
+    if no_input {
+        "The program reads no input: never use `java.util.Scanner`, \
+         `java.io.BufferedReader` or System.in."
+    } else {
+        "Read the input with `java.util.Scanner` or `java.io.BufferedReader` from \
+         System.in. Never print a prompt before reading input (no \
+         `System.out.print(\"Zahl eingeben: \")`) – prompts would end up in the output."
+    }
+}
+
+/// How a Python solution reads its input (or that it reads none).
+fn python_input_rule(no_input: bool) -> &'static str {
+    if no_input {
+        "The program reads no input: never call `input()` and never read `sys.stdin`."
+    } else {
+        "Read the input from standard input (`input()` or `sys.stdin`). Never pass a prompt \
+         string to `input()` – prompts would end up in the output."
+    }
+}
+
 /// `class_name`: Java class named by the task ([`class_name_from_task`]),
 /// else `Main`. `no_input`: the task reads no input (fixed values).
 fn language_rules(language: &str, class_name: Option<&str>, no_input: bool) -> String {
     let base = match language {
         "java" => {
             let class = class_name.unwrap_or(crate::runner::java::DEFAULT_CLASS);
-            let input = if no_input {
-                "The program reads no input: never use `java.util.Scanner`, \
-                 `java.io.BufferedReader` or System.in."
-            } else {
-                "Read the input with `java.util.Scanner` or `java.io.BufferedReader` from \
-                 System.in. Never print a prompt before reading input (no \
-                 `System.out.print(\"Zahl eingeben: \")`) – prompts would end up in the output."
-            };
             format!(
-                "Write Java 21. Put everything into `public class {class}` with \
+                "Write Java 25. Put everything into `public class {class}` with \
                  `public static void main(String[] args)` (the file is {class}.java), no \
                  package declaration, no other class with a main method, only the standard \
-                 library. {input}"
+                 library. {}",
+                java_input_rule(no_input)
             )
         }
-        _ => if no_input {
-            "Write Python 3.12 using only the standard library. The program reads no input: \
-             never call `input()` and never read `sys.stdin`."
-        } else {
-            "Write Python 3.12 using only the standard library. Read the input from \
-             standard input (`input()` or `sys.stdin`). Never pass a prompt string to \
-             `input()` – prompts would end up in the output."
-        }
-        .to_string(),
+        _ => format!(
+            "Write Python 3.15 using only the standard library. {}",
+            python_input_rule(no_input)
+        ),
+    };
+    format!("{base} {FIXED_VALUES_RULE}")
+}
+
+/// Language part of a multi-file program's solution (1.2.0): every class
+/// or module in its own file, one start (Python: `start`, see
+/// [`super::multi_file::FileLayout::python_start`]).
+fn multi_language_rules(language: &str, no_input: bool, start: &str) -> String {
+    let base = match language {
+        "java" => format!(
+            "Write Java 25, only the standard library. Put every class into its own file named \
+             after the class (`public class Punkt` in `Punkt.java`). A class in a package lies \
+             in the package's folder and starts with its package declaration (`package bank;` \
+             in `bank/Konto.java`); classes of other packages are imported. Exactly one class \
+             has `public static void main(String[] args)`. {}",
+            java_input_rule(no_input)
+        ),
+        _ => format!(
+            "Write Python 3.15 using only the standard library. Put every module into its own \
+             file; a package is a folder with an `__init__.py`. The program starts with \
+             `{start}` in the top folder, which imports the other modules (e.g. `from \
+             geometrie.punkt import Punkt`){}; the other modules only define classes, \
+             functions and constants. {}",
+            if start == crate::runner::python::DEFAULT_START {
+                ""
+            } else {
+                " and runs its code under `if __name__ == \"__main__\":`"
+            },
+            python_input_rule(no_input)
+        ),
     };
     format!("{base} {FIXED_VALUES_RULE}")
 }
@@ -109,7 +149,7 @@ const JDK_CLASSES: &[&str] = &[
 
 /// German nouns that follow "Klasse" without being a class name ("in der
 /// Klasse Methoden ergänzen"); only checked for unquoted names.
-const GERMAN_NOUNS: &[&str] = &[
+pub(crate) const GERMAN_NOUNS: &[&str] = &[
     "Attribute",
     "Datei",
     "Eigenschaften",
@@ -126,7 +166,7 @@ const GERMAN_NOUNS: &[&str] = &[
 
 /// A plausible class name: ASCII Java identifier with a capital first
 /// letter, not a JDK class.
-fn plausible_class(name: &str) -> bool {
+pub(crate) fn plausible_class(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_uppercase())
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -134,7 +174,7 @@ fn plausible_class(name: &str) -> bool {
         && !JDK_CLASSES.contains(&name)
 }
 
-const QUOTES: &[char] = &['`', '"', '\'', '„', '“', '”', '‚', '‘', '’', '»', '«', '*'];
+pub(crate) const QUOTES: &[char] = &['`', '"', '\'', '„', '“', '”', '‚', '‘', '’', '»', '«', '*'];
 
 /// The Java class an exercise sheet asks for, e.g. „Öffnen Sie die
 /// bereitgestellte Java-Klasse `Time`“ → `Time`. Conservative: recognised
@@ -189,6 +229,39 @@ fn fence(language: &str) -> &'static str {
     match language {
         "java" => "java",
         _ => "python",
+    }
+}
+
+/// German school grades in comparisons (1.2.0, KI-Benchmark
+/// java-klassen-mehrdatei: all three solutions read „4 oder besser“ as
+/// `note >= 4`, so the majority vote could not catch it). Only added to the
+/// solution prompts of tasks that compare grades ([`compares_grades`]).
+pub const GRADE_SCALE_HINT: &str = "German grades (Noten): 1 is the best grade and 5 (or 6) \
+the worst, so a better grade is a smaller number. \"4 oder besser\" means grade <= 4, \
+\"besser als 3\" means grade < 3, and the best grade is the smallest number.";
+
+/// The task speaks of grades („Note“, „Noten“) and compares them („besser“,
+/// „schlechter“, „beste“). Deterministic and narrow, so other tasks keep
+/// their prompts byte for byte. Pure, unit-tested.
+pub fn compares_grades(task_text: &str) -> bool {
+    let grade = task_text.match_indices("Note").any(|(i, _)| {
+        task_text[i + 4..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_lowercase() || c == 'n')
+    });
+    let lower = task_text.to_lowercase();
+    grade
+        && ["besser", "schlechter", "beste"]
+            .iter()
+            .any(|w| lower.contains(w))
+}
+
+/// [`GRADE_SCALE_HINT`] as the last context line of a solution prompt.
+fn push_grade_hint(user: &mut String, task_text: &str) {
+    if compares_grades(task_text) {
+        user.push_str("\n\n");
+        user.push_str(GRADE_SCALE_HINT);
     }
 }
 
@@ -374,6 +447,14 @@ pub fn solution_messages(
         // (KI-Benchmark 1.1.1, „parken“).
         if ctx.no_input { STEPS_RULE } else { "" }
     );
+    push_solution_context(&mut user, task_text, ctx);
+    push_grade_hint(&mut user, task_text);
+    task_messages(task_text, &user)
+}
+
+/// The context of a solution prompt after its rules (input/output format,
+/// examples, templates), the same for one and for several files.
+fn push_solution_context(user: &mut String, task_text: &str, ctx: &SolutionContext) {
     let rules = user.len();
     if ctx.no_input {
         user.push_str(&format!("\n\n{NO_INPUT_NOTE}"));
@@ -385,7 +466,7 @@ pub fn solution_messages(
         user.push_str(&format!("\n\nInput format: {}", ctx.input_format.trim()));
     }
     if !ctx.output_format.trim().is_empty() {
-        let sep = context_separator(&user, rules);
+        let sep = context_separator(user, rules);
         user.push_str(&format!("{sep}Output format: {}", ctx.output_format.trim()));
     }
     for (i, (input, output)) in ctx.examples.iter().enumerate() {
@@ -430,7 +511,6 @@ pub fn solution_messages(
             }
         }
     }
-    task_messages(task_text, &user)
 }
 
 /// Part of every solution prompt: code only, no comments and no
@@ -609,13 +689,57 @@ pub fn code_prefill(language: &str) -> String {
 /// Generation stops at the closing fence: nothing after the code.
 pub const CODE_STOP: &str = "\n```";
 
+/// How a solution answer is written: one code block (every task until
+/// 1.1.2 and every single-file task) or one code block per file (a task
+/// asking for several files, see [`super::multi_file`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SolutionFormat {
+    #[default]
+    Single,
+    Files,
+}
+
+/// The answer sentence of a follow-up: `what` is „complete corrected
+/// program“ or „complete program“.
+fn answer_sentence(format: SolutionFormat, language: &str, what: &str) -> String {
+    match format {
+        SolutionFormat::Single => format!(
+            "Answer with the {what} in exactly one ```{} code block.",
+            fence(language)
+        ),
+        SolutionFormat::Files => format!(
+            "Answer with all files of the {what}, one ```{} code block per file, each starting \
+             with its `{} File:` line.",
+            fence(language),
+            comment_marker(language)
+        ),
+    }
+}
+
 /// Follow-up after a failed compile: the previous answer plus the
 /// compiler message (truncated).
 pub fn repair_messages(
+    conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    compiler_output: &str,
+    language: &str,
+) -> Vec<ChatMessage> {
+    repair_messages_in(
+        conversation,
+        previous_answer,
+        compiler_output,
+        language,
+        SolutionFormat::Single,
+    )
+}
+
+/// [`repair_messages`] for an answer in `format`.
+pub fn repair_messages_in(
     mut conversation: Vec<ChatMessage>,
     previous_answer: &str,
     compiler_output: &str,
     language: &str,
+    format: SolutionFormat,
 ) -> Vec<ChatMessage> {
     let mut errors: String = compiler_output.chars().take(2000).collect();
     if errors.trim().is_empty() {
@@ -623,10 +747,44 @@ pub fn repair_messages(
     }
     conversation.push(ChatMessage::assistant(previous_answer));
     conversation.push(ChatMessage::user(format!(
-        "The program does not compile:\n```\n{}\n```\nFix the error. Answer with the complete \
-         corrected program in exactly one ```{} code block.",
+        "The program does not compile:\n```\n{}\n```\nFix the error. {}",
         errors.trim_end(),
-        fence(language)
+        answer_sentence(format, language, "complete corrected program")
+    )));
+    conversation
+}
+
+/// Longest error excerpt in [`runtime_repair_messages_in`] (characters, the
+/// end of the message: Python and Java name the error in the last lines).
+pub const RUNTIME_ERROR_CHARS: usize = 1500;
+
+/// Follow-up after a program compiled but stopped with an error that does
+/// not depend on the input (`NameError`, missing import, class not found –
+/// see `pipeline::startup_error`) on every example: the previous answer
+/// plus the end of the error message (German meaning: „Das Programm
+/// bricht mit diesem Fehler ab, bei jeder Eingabe; behebe den Fehler“).
+pub fn runtime_repair_messages_in(
+    mut conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    error_output: &str,
+    language: &str,
+    format: SolutionFormat,
+) -> Vec<ChatMessage> {
+    let chars: Vec<char> = error_output.trim().chars().collect();
+    let error: String = chars[chars.len().saturating_sub(RUNTIME_ERROR_CHARS)..]
+        .iter()
+        .collect();
+    let error = if error.trim().is_empty() {
+        "(no error message)".to_string()
+    } else {
+        error
+    };
+    conversation.push(ChatMessage::assistant(previous_answer));
+    conversation.push(ChatMessage::user(format!(
+        "The program compiles, but it stops with this error before it does its work, \
+         whatever the input:\n```\n{}\n```\nFix the error. {}",
+        error.trim_end(),
+        answer_sentence(format, language, "complete corrected program")
     )));
     conversation
 }
@@ -639,14 +797,29 @@ was complete. Write the program shorter: no comments, no explanations, no unused
 /// Follow-up after a solution answer was cut off at the token limit: the
 /// cut-off answer plus [`TRUNCATED_REPAIR`] (it was not compiled).
 pub fn truncated_repair_messages(
-    mut conversation: Vec<ChatMessage>,
+    conversation: Vec<ChatMessage>,
     previous_answer: &str,
     language: &str,
 ) -> Vec<ChatMessage> {
+    truncated_repair_messages_in(
+        conversation,
+        previous_answer,
+        language,
+        SolutionFormat::Single,
+    )
+}
+
+/// [`truncated_repair_messages`] for an answer in `format`.
+pub fn truncated_repair_messages_in(
+    mut conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    language: &str,
+    format: SolutionFormat,
+) -> Vec<ChatMessage> {
     conversation.push(ChatMessage::assistant(previous_answer));
     conversation.push(ChatMessage::user(format!(
-        "{TRUNCATED_REPAIR} Answer with the complete program in exactly one ```{} code block.",
-        fence(language)
+        "{TRUNCATED_REPAIR} {}",
+        answer_sentence(format, language, "complete program")
     )));
     conversation
 }
@@ -664,15 +837,29 @@ values given in the task as constants in the code and remove every read from sta
 
 /// Follow-up after a solution read input although the task reads none.
 pub fn no_input_repair_messages(
-    mut conversation: Vec<ChatMessage>,
+    conversation: Vec<ChatMessage>,
     previous_answer: &str,
     language: &str,
 ) -> Vec<ChatMessage> {
+    no_input_repair_messages_in(
+        conversation,
+        previous_answer,
+        language,
+        SolutionFormat::Single,
+    )
+}
+
+/// [`no_input_repair_messages`] for an answer in `format`.
+pub fn no_input_repair_messages_in(
+    mut conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    language: &str,
+    format: SolutionFormat,
+) -> Vec<ChatMessage> {
     conversation.push(ChatMessage::assistant(previous_answer));
     conversation.push(ChatMessage::user(format!(
-        "{NO_INPUT_REPAIR} Answer with the complete corrected program in exactly one ```{} \
-         code block.",
-        fence(language)
+        "{NO_INPUT_REPAIR} {}",
+        answer_sentence(format, language, "complete corrected program")
     )));
     conversation
 }
@@ -688,10 +875,27 @@ example values.";
 /// Follow-up after a solution printed the same for different inputs;
 /// `samples`: inputs with the program's output (shown to the model).
 pub fn input_ignored_repair_messages(
+    conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    language: &str,
+    samples: &[(String, String)],
+) -> Vec<ChatMessage> {
+    input_ignored_repair_messages_in(
+        conversation,
+        previous_answer,
+        language,
+        samples,
+        SolutionFormat::Single,
+    )
+}
+
+/// [`input_ignored_repair_messages`] for an answer in `format`.
+pub fn input_ignored_repair_messages_in(
     mut conversation: Vec<ChatMessage>,
     previous_answer: &str,
     language: &str,
     samples: &[(String, String)],
+    format: SolutionFormat,
 ) -> Vec<ChatMessage> {
     conversation.push(ChatMessage::assistant(previous_answer));
     let mut text = INPUT_IGNORED_REPAIR.to_string();
@@ -703,11 +907,101 @@ pub fn input_ignored_repair_messages(
         ));
     }
     text.push_str(&format!(
-        "\n\nAnswer with the complete corrected program in exactly one ```{} code block.",
-        fence(language)
+        "\n\n{}",
+        answer_sentence(format, language, "complete corrected program")
     ));
     conversation.push(ChatMessage::user(text));
     conversation
+}
+
+// --- Several files (1.2.0) ---------------------------------------------------
+
+/// Comment marker of the file header line.
+fn comment_marker(language: &str) -> &'static str {
+    match language {
+        "java" => "//",
+        _ => "#",
+    }
+}
+
+/// Answer format of a multi-file solution (see [`super::multi_file::extract_files`]).
+pub fn files_rule(language: &str) -> String {
+    let example = match language {
+        "java" => "// File: bank/Konto.java",
+        _ => "# File: geometrie/punkt.py",
+    };
+    format!(
+        "The solution consists of several files. Answer with one ```{} code block per file and \
+         nothing else. The first line of every code block is a comment with the file's path, \
+         e.g. `{example}` (this header line does not count as a comment); paths are \
+         relative, with `/` between folders and only letters, digits, `_`, `-` and `.`.",
+        fence(language)
+    )
+}
+
+/// Start of a multi-file answer: the model continues with the first path.
+pub fn files_prefill(language: &str) -> String {
+    format!(
+        "```{}\n{} File: ",
+        fence(language),
+        comment_marker(language)
+    )
+}
+
+/// What the task names about its files, as context lines (after the rules).
+fn push_layout(user: &mut String, language: &str, layout: &super::multi_file::FileLayout) {
+    let list = |names: &[String]| {
+        names
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines: Vec<String> = Vec::new();
+    if !layout.files.is_empty() {
+        lines.push(format!("Files named by the task: {}", list(&layout.files)));
+    }
+    if !layout.packages.is_empty() {
+        lines.push(format!(
+            "Packages named by the task: {}",
+            list(&layout.packages)
+        ));
+    }
+    if !layout.units.is_empty() {
+        lines.push(match language {
+            "java" => format!(
+                "Classes that go into files of their own: {}",
+                list(&layout.units)
+            ),
+            _ => format!("Modules named by the task: {}", list(&layout.units)),
+        });
+    }
+    if !lines.is_empty() {
+        user.push_str(&format!("\n\n{}", lines.join("\n")));
+    }
+}
+
+/// Messages of a solution for a program task that asks for several files
+/// (same shared prefix as every step; context as in [`solution_messages`],
+/// plus what the task names about the files).
+pub fn multi_solution_messages(
+    task_text: &str,
+    language: &str,
+    ctx: &SolutionContext,
+    layout: &super::multi_file::FileLayout,
+) -> Vec<ChatMessage> {
+    let mut user = format!(
+        "Solve the programming exercise with a complete, correct program. {} Print exactly \
+         the required output and nothing else (no prompts, no explanations, no extra spaces). \
+         {}{NO_COMMENTS_RULE}{}",
+        multi_language_rules(language, ctx.no_input, &layout.python_start()),
+        files_rule(language),
+        if ctx.no_input { STEPS_RULE } else { "" }
+    );
+    push_solution_context(&mut user, task_text, ctx);
+    push_layout(&mut user, language, layout);
+    push_grade_hint(&mut user, task_text);
+    task_messages(task_text, &user)
 }
 
 // --- Step 5: test inputs ----------------------------------------------------
@@ -723,6 +1017,30 @@ require the program to handle (invalid or malformed input) unless the task says 
 program has to do with them. Prefer inputs that lead to different outputs over many inputs \
 with the same output. Each input is the complete text given to the program on standard \
 input, with line breaks as \\n. Only inputs, never outputs. Answer with JSON only.";
+
+/// Follow-up when every test input was really an output (see
+/// `pipeline::looks_like_output`): `line` is a line of such an "input" that
+/// the program prints.
+pub fn inputs_are_outputs(line: &str) -> String {
+    format!(
+        "These are not inputs: they contain text that the program prints (\"{line}\"). An \
+         input is only the text a user types on standard input while the program runs (for \
+         example a single number), never the program's output. Write the test inputs again. \
+         Answer with JSON only."
+    )
+}
+
+/// The inputs conversation with the previous answer (`previous`, the JSON
+/// the model wrote) and the follow-up [`inputs_are_outputs`].
+pub fn inputs_retry_messages(
+    mut messages: Vec<ChatMessage>,
+    previous: &str,
+    line: &str,
+) -> Vec<ChatMessage> {
+    messages.push(ChatMessage::assistant(previous));
+    messages.push(ChatMessage::user(inputs_are_outputs(line)));
+    messages
+}
 
 pub fn inputs_schema() -> Value {
     json!({
@@ -792,11 +1110,237 @@ pub fn inputs_messages(task_text: &str, ctx: &InputsContext) -> Vec<ChatMessage>
     task_messages(task_text, &user)
 }
 
+// --- Class and method tasks: solutions and test programs (issue #59) -------
+
+/// Upper bound for test programs per test generation.
+pub const MAX_TEST_PROGRAMS: usize = 6;
+/// Test programs requested from the model per request.
+pub const TEST_PROGRAMS_REQUESTED: usize = 5;
+
+/// What the prompts of a class or method task know besides its text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApiContext<'a> {
+    /// The class the task is about (`super::api_task::api_class_name`).
+    pub class_name: Option<&'a str>,
+    /// Signatures and member names stated in the task
+    /// (`super::api_task::signature_hints`).
+    pub signatures: &'a [String],
+}
+
+/// Instructions of a solution of a class or method task (the solutions'
+/// counterpart of [`TEST_PROGRAM_RULES`]); followed by the language part.
+pub const API_SOLUTION_RULES: &str = "Solve the programming exercise above by implementing \
+exactly the classes and methods it asks for, with exactly the names, parameter types and \
+return types stated in the task. The code is not run as a program: test programs call the \
+methods directly. Do not write a main method, do not read input and print nothing unless the \
+task says so; methods return their results as the task describes. Return texts given in the \
+task exactly as written, in the format of the task's examples.";
+
+fn api_language_rules(language: &str, class_name: Option<&str>) -> String {
+    match language {
+        "java" => {
+            let class = class_name.unwrap_or(crate::runner::java::DEFAULT_CLASS);
+            format!(
+                "Write Java 25. Put the code into `public class {class}` (the file is \
+                 {class}.java); further classes the task asks for go into the same file without \
+                 `public`. No package declaration, only the standard library."
+            )
+        }
+        _ => "Write Python 3.15 using only the standard library. Define the classes and \
+              functions at module level with exactly the names from the task (keep names like \
+              `reverseString` as they are); a static method or a method of a program becomes a \
+              module-level function. No code at module level besides the definitions."
+            .to_string(),
+    }
+}
+
+/// Signatures and class name as context lines (after the rules).
+fn api_context_lines(user: &mut String, ctx: &ApiContext) {
+    if let Some(c) = ctx.class_name {
+        user.push_str(&format!("\n\nClass named by the task: {c}"));
+    }
+    if !ctx.signatures.is_empty() {
+        let sep = if ctx.class_name.is_some() {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        user.push_str(&format!(
+            "{sep}Signatures and names stated in the task: {}",
+            ctx.signatures
+                .iter()
+                .map(|s| format!("`{s}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+}
+
+/// Messages of a solution of a class or method task (same shared prefix as
+/// every step). The answer is one code block (see [`code_prefill`]).
+pub fn api_solution_messages(
+    task_text: &str,
+    language: &str,
+    ctx: &ApiContext,
+) -> Vec<ChatMessage> {
+    let mut user = format!(
+        "{API_SOLUTION_RULES} {} Answer with exactly one ```{} code block containing the whole \
+         code.{NO_COMMENTS_RULE}",
+        api_language_rules(language, ctx.class_name),
+        fence(language)
+    );
+    api_context_lines(&mut user, ctx);
+    push_grade_hint(&mut user, task_text);
+    task_messages(task_text, &user)
+}
+
+/// Language part of a multi-file class or method solution (1.2.0).
+fn api_multi_language_rules(language: &str) -> &'static str {
+    match language {
+        "java" => {
+            "Write Java 25, only the standard library. Put every class into its own file named \
+             after the class (`public class Student` in `Student.java`); a class in a package \
+             lies in the package's folder and starts with its package declaration, and classes \
+             of other packages are imported."
+        }
+        _ => {
+            "Write Python 3.15 using only the standard library. Put every module into its own \
+             file (a package is a folder with an `__init__.py`) and define the classes and \
+             functions at module level with exactly the names from the task. No code at module \
+             level besides the definitions and imports."
+        }
+    }
+}
+
+/// Messages of a class or method solution that asks for several files
+/// (same shared prefix as every step).
+pub fn api_multi_solution_messages(
+    task_text: &str,
+    language: &str,
+    ctx: &ApiContext,
+    layout: &super::multi_file::FileLayout,
+) -> Vec<ChatMessage> {
+    let mut user = format!(
+        "{API_SOLUTION_RULES} {} {}{NO_COMMENTS_RULE}",
+        api_multi_language_rules(language),
+        files_rule(language)
+    );
+    api_context_lines(&mut user, ctx);
+    push_layout(&mut user, language, layout);
+    push_grade_hint(&mut user, task_text);
+    task_messages(task_text, &user)
+}
+
+/// Instructions of the test program step: the model writes programs that
+/// call the methods, never expected outputs (they come from running the
+/// solutions).
+pub const TEST_PROGRAM_RULES: &str = "Write test programs for solutions of the programming \
+exercise above. The solutions implement the classes and methods the task asks for; each test \
+program calls them directly and prints what they return. Write 5 short, independent test \
+programs. Use fixed values only (no input, no randomness, no time or date). Call only the \
+constructors and methods the task names, with the parameter types the task states. Print the \
+result of every call on its own line, one print per line; for a method without a result, \
+print a getter afterwards. Together the test programs cover typical cases and every special \
+case the task mentions (e.g. invalid values, not enough money, an empty text). Never print \
+expected values, labels or explanations, only what the methods return. Never define the \
+task's classes or methods again.";
+
+fn test_program_language_rules(language: &str) -> &'static str {
+    match language {
+        "java" => {
+            "Java: each test program is a complete `public class CodePrueferTest` with \
+                   `public static void main(String[] args)`, without package declaration; the \
+                   solution's classes are in the same package (no import needed). Print with \
+                   `System.out.println`. Answer with one ```java code block per test program and \
+                   nothing else."
+        }
+        _ => {
+            "Python: each test program is a short script; the solution's classes and functions \
+              are already defined (do not import or define them). Print with `print`. Answer \
+              with one ```python code block per test program and nothing else."
+        }
+    }
+}
+
+/// Messages of the test program step (same shared prefix as every step).
+pub fn test_program_messages(
+    task_text: &str,
+    language: &str,
+    ctx: &ApiContext,
+) -> Vec<ChatMessage> {
+    let mut user = format!(
+        "{TEST_PROGRAM_RULES} {}",
+        test_program_language_rules(language)
+    );
+    api_context_lines(&mut user, ctx);
+    task_messages(task_text, &user)
+}
+
+/// Follow-up when too few test programs were usable (German meaning:
+/// „Schreibe 3 weitere, andere Testprogramme“).
+pub const MORE_PROGRAMS: &str = "Write 3 more test programs, different from the ones above, \
+following the same rules.";
+
+/// The test program conversation plus [`MORE_PROGRAMS`].
+pub fn more_programs_messages(
+    mut conversation: Vec<ChatMessage>,
+    previous_answer: &str,
+    language: &str,
+) -> Vec<ChatMessage> {
+    conversation.push(ChatMessage::assistant(previous_answer));
+    conversation.push(ChatMessage::user(format!(
+        "{MORE_PROGRAMS} {}",
+        test_program_language_rules(language)
+    )));
+    conversation
+}
+
+/// The test programs of a model answer: every complete code block of the
+/// language (an unclosed last block – answer cut off – is dropped), empty
+/// and repeated ones left out, at most [`MAX_TEST_PROGRAMS`].
+pub fn extract_blocks(answer: &str, language: &str) -> Vec<String> {
+    let tags: &[&str] = match language {
+        "java" => &["java"],
+        _ => &["python", "py", "python3"],
+    };
+    let mut out: Vec<String> = Vec::new();
+    for b in fenced_blocks(answer) {
+        let tagged = tags.contains(&b.info.to_ascii_lowercase().as_str());
+        let untagged_code = b.info.is_empty()
+            && match language {
+                "java" => b.body.contains(';'),
+                _ => b.body.contains("print("),
+            };
+        if !b.closed || !(tagged || untagged_code) {
+            continue;
+        }
+        let code = b.body.trim_matches('\n');
+        if code.trim().is_empty() {
+            continue;
+        }
+        let code = format!("{code}\n");
+        let key: String = code.split_whitespace().collect();
+        if out
+            .iter()
+            .any(|o| o.split_whitespace().collect::<String>() == key)
+        {
+            continue;
+        }
+        out.push(code);
+        if out.len() == MAX_TEST_PROGRAMS {
+            break;
+        }
+    }
+    out
+}
+
 // --- Code extraction --------------------------------------------------------
 
 struct Block<'a> {
     info: &'a str,
     body: String,
+    /// The closing fence was found (an answer cut off leaves it open).
+    closed: bool,
 }
 
 /// Fenced blocks (```info … ```); an unclosed last block (answer cut off)
@@ -811,6 +1355,7 @@ fn fenced_blocks(text: &str) -> Vec<Block<'_>> {
                 Some((info, lines)) => blocks.push(Block {
                     info,
                     body: lines.join("\n"),
+                    closed: true,
                 }),
                 None => current = Some((rest.trim(), Vec::new())),
             }
@@ -822,6 +1367,7 @@ fn fenced_blocks(text: &str) -> Vec<Block<'_>> {
         blocks.push(Block {
             info,
             body: lines.join("\n"),
+            closed: false,
         });
     }
     blocks
@@ -924,6 +1470,110 @@ mod tests {
         );
     }
 
+    /// All prompts of single-file tasks as text (solutions, repairs, test
+    /// programs), for [`single_file_prompts_are_unchanged`].
+    fn single_file_prompt_texts() -> String {
+        const TASK: &str = "Die Startzeit ist 15 Uhr, 10 Minuten und 30 Sekunden.\nGib die \
+            Sekunden seit Mitternacht aus:\n12345678 seconds have passed since midnight.";
+        let examples = [("3\n".to_string(), "6\n".to_string())];
+        let templates = [OutputTemplate {
+            text: "12345678 seconds have passed since midnight.".into(),
+            placeholders: vec!["12345678".into()],
+        }];
+        let signatures = ["deposit(double amount)".to_string()];
+        let mut all: Vec<(String, Vec<ChatMessage>)> = Vec::new();
+        for lang in ["python", "java"] {
+            for no_input in [false, true] {
+                for (class_name, tpl) in [(None, &templates[..0]), (Some("Time"), &templates[..])] {
+                    let ctx = SolutionContext {
+                        input_format: "zwei Zahlen",
+                        output_format: "eine Zahl",
+                        examples: &examples,
+                        output_templates: tpl,
+                        class_name,
+                        no_input,
+                    };
+                    let m = solution_messages(TASK, lang, &ctx);
+                    let tag = format!("{lang} no_input={no_input} class={class_name:?}");
+                    all.push((
+                        format!("repair {tag}"),
+                        repair_messages(m.clone(), "```\nx\n```", "err", lang),
+                    ));
+                    all.push((
+                        format!("truncated {tag}"),
+                        truncated_repair_messages(m.clone(), "```\nx", lang),
+                    ));
+                    all.push((
+                        format!("no input {tag}"),
+                        no_input_repair_messages(m.clone(), "```\nx\n```", lang),
+                    ));
+                    all.push((
+                        format!("input ignored {tag}"),
+                        input_ignored_repair_messages(
+                            m.clone(),
+                            "```\nx\n```",
+                            lang,
+                            &[("1".into(), "2".into())],
+                        ),
+                    ));
+                    all.push((format!("solution {tag}"), m));
+                }
+            }
+            for ctx in [
+                ApiContext::default(),
+                ApiContext {
+                    class_name: Some("BankAccount"),
+                    signatures: &signatures,
+                },
+            ] {
+                let tag = format!("{lang} class={:?}", ctx.class_name);
+                all.push((
+                    format!("api solution {tag}"),
+                    api_solution_messages(TASK, lang, &ctx),
+                ));
+                let p = test_program_messages(TASK, lang, &ctx);
+                all.push((
+                    format!("more programs {tag}"),
+                    more_programs_messages(p.clone(), "```\nx\n```", lang),
+                ));
+                all.push((format!("test programs {tag}"), p));
+            }
+            all.push((
+                format!("prefill {lang}"),
+                vec![ChatMessage::assistant(code_prefill(lang))],
+            ));
+        }
+        let mut out = String::new();
+        for (name, messages) in all {
+            out.push_str(&format!("===== {name}\n"));
+            // A follow-up repeats its conversation: only what it adds.
+            let skip = if messages.len() > 2 { 2 } else { 0 };
+            for m in messages.into_iter().skip(skip) {
+                out.push_str(&format!("--- {:?}\n{}\n", m.role, m.content));
+            }
+        }
+        out
+    }
+
+    /// Single-file tasks keep their prompts byte for byte (1.2.0, multiple
+    /// files must not change them). `CODE_PRUEFER_BLESS=1` rewrites the
+    /// snapshot after an intended change.
+    #[test]
+    fn single_file_prompts_are_unchanged() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/ai/testdata/single_file_prompts.txt");
+        let now = single_file_prompt_texts();
+        if std::env::var("CODE_PRUEFER_BLESS").is_ok() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &now).unwrap();
+        }
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            before == now,
+            "Prompts für Einzeldatei-Aufgaben haben sich geändert"
+        );
+    }
+
     /// Issue #47: every step starts with the same system prompt and the same
     /// task text, byte for byte (llama-server takes this part from its
     /// prompt cache); only the instructions after the heading differ.
@@ -976,6 +1626,84 @@ mod tests {
             ),
         ));
         steps.push(("inputs", inputs_messages(task, &InputsContext::default())));
+        // Class and method tasks (issue #59): solutions, their repairs and
+        // the test programs share the same prefix.
+        let signatures = ["deposit(double amount)".to_string()];
+        for lang in ["python", "java"] {
+            for ctx in [
+                ApiContext::default(),
+                ApiContext {
+                    class_name: Some("BankAccount"),
+                    signatures: &signatures,
+                },
+            ] {
+                let m = api_solution_messages(task, lang, &ctx);
+                steps.push((
+                    "api repair",
+                    repair_messages(m.clone(), "```\nx\n```", "err", lang),
+                ));
+                steps.push((
+                    "api truncated",
+                    truncated_repair_messages(m.clone(), "```\nx", lang),
+                ));
+                steps.push(("api solution", m));
+                let p = test_program_messages(task, lang, &ctx);
+                steps.push((
+                    "more programs",
+                    more_programs_messages(p.clone(), "```java\nx\n```", lang),
+                ));
+                steps.push(("test programs", p));
+            }
+        }
+        // Several files (1.2.0): solutions, their repairs, class solutions.
+        let layout = super::super::multi_file::FileLayout {
+            files: vec!["bank/Konto.java".into()],
+            packages: vec!["bank".into()],
+            units: vec!["Konto".into()],
+            own_files: true,
+            start_file: None,
+        };
+        let files = SolutionFormat::Files;
+        for lang in ["python", "java"] {
+            for no_input in [false, true] {
+                let ctx = SolutionContext {
+                    input_format: "zwei Zahlen",
+                    output_format: "eine Zahl",
+                    examples: &examples,
+                    output_templates: &[],
+                    class_name: None,
+                    no_input,
+                };
+                let m = multi_solution_messages(task, lang, &ctx, &layout);
+                steps.push((
+                    "files repair",
+                    repair_messages_in(m.clone(), "```\nx\n```", "err", lang, files),
+                ));
+                steps.push((
+                    "files truncated",
+                    truncated_repair_messages_in(m.clone(), "```\nx", lang, files),
+                ));
+                steps.push((
+                    "files no input",
+                    no_input_repair_messages_in(m.clone(), "```\nx\n```", lang, files),
+                ));
+                steps.push((
+                    "files runtime error",
+                    runtime_repair_messages_in(m.clone(), "```\nx\n```", "err", lang, files),
+                ));
+                steps.push((
+                    "files input ignored",
+                    input_ignored_repair_messages_in(m.clone(), "```\nx\n```", lang, &[], files),
+                ));
+                steps.push(("files solution", m));
+            }
+            let m = api_multi_solution_messages(task, lang, &ApiContext::default(), &layout);
+            steps.push((
+                "api files repair",
+                repair_messages_in(m.clone(), "```\nx\n```", "err", lang, files),
+            ));
+            steps.push(("api files solution", m));
+        }
         for (name, m) in &steps {
             assert_eq!(m[0].role, Role::System, "{name}");
             assert_eq!(m[0].content, COMMON_SYSTEM, "{name}");
@@ -1017,9 +1745,93 @@ mod tests {
             NO_COMMENTS_RULE,
             STEPS_RULE,
             FIXED_VALUES_RULE,
+            API_SOLUTION_RULES,
+            TEST_PROGRAM_RULES,
+            MORE_PROGRAMS,
         ] {
             assert!(!COMMON_SYSTEM.contains(rule.trim()));
         }
+        // The new steps are recognisable (benchmark) and distinct.
+        let p = test_program_messages(task, "java", &ApiContext::default());
+        assert!(is_step(&p, TEST_PROGRAM_RULES));
+        assert!(!is_step(&p, API_SOLUTION_RULES));
+        let a = api_solution_messages(task, "java", &ApiContext::default());
+        assert!(is_step(&a, API_SOLUTION_RULES));
+        assert!(!is_step(&a, TEST_PROGRAM_RULES));
+        assert!(!is_step(&structure_messages(task), TEST_PROGRAM_RULES));
+    }
+
+    /// The text of #47's shared prefix stays byte-identical (all earlier
+    /// measurements depend on it).
+    #[test]
+    fn common_system_prompt_is_unchanged() {
+        assert_eq!(
+            COMMON_SYSTEM,
+            "You are an expert programmer and work on programming exercises whose programs read \
+             from standard input and write to standard output. The user message starts with the \
+             task text, followed by the instructions for the current step under \"### \
+             Instructions\". Follow these instructions exactly."
+        );
+        assert_eq!(
+            shared_prefix("T"),
+            "Task (verbatim from the exercise sheet):\n<<<\nT\n>>>\n\n### Instructions\n"
+        );
+    }
+
+    #[test]
+    fn api_prompts_name_class_and_signatures() {
+        let signatures = [
+            "public static String reverseString(String str)".to_string(),
+            "getBalance".to_string(),
+        ];
+        let ctx = ApiContext {
+            class_name: Some("Backwards"),
+            signatures: &signatures,
+        };
+        let m = api_solution_messages("T", "java", &ctx);
+        let user = &m[1].content;
+        assert!(user.contains("`public class Backwards` (the file is Backwards.java)"));
+        assert!(user.contains("Do not write a main method"));
+        assert!(user.contains(NO_COMMENTS_RULE));
+        assert!(
+            user.ends_with(
+                "Class named by the task: Backwards\nSignatures and names stated in the task: \
+             `public static String reverseString(String str)`, `getBalance`"
+            ),
+            "{user}"
+        );
+        let m = api_solution_messages("T", "python", &ApiContext::default());
+        assert!(m[1].content.contains("module-level function"));
+        assert!(!m[1].content.contains("Class named"));
+        let m = test_program_messages("T", "java", &ctx);
+        assert!(m[1].content.contains("`public class CodePrueferTest`"));
+        assert!(m[1].content.contains("Never print expected values"));
+        assert!(m[1].content.contains("`getBalance`"));
+        let m = test_program_messages("T", "python", &ApiContext::default());
+        assert!(m[1]
+            .content
+            .contains("already defined (do not import or define them)"));
+        let more = more_programs_messages(m.clone(), "```python\nprint(1)\n```", "python");
+        assert_eq!(more.len(), 4);
+        assert!(more[3].content.starts_with(MORE_PROGRAMS));
+    }
+
+    #[test]
+    fn test_program_blocks() {
+        let answer = "```java\npublic class CodePrueferTest { public static void main(String[] a) { System.out.println(1); } }\n```\n\
+                      Some text.\n```java\npublic class CodePrueferTest { public static void main(String[] a) { System.out.println(1); } }\n```\n\
+                      ```\nSystem.out.println(2);\n```\n```text\nIgnored;\n```\n```java\n\n```\n\
+                      ```java\nSystem.out.println(3);";
+        let blocks = extract_blocks(answer, "java");
+        // Repeated, empty, foreign and unclosed (cut off) blocks are left out.
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(blocks[0].ends_with("} }\n"));
+        assert_eq!(blocks[1], "System.out.println(2);\n");
+        let many: String = (0..10)
+            .map(|i| format!("```python\nprint({i})\n```\n"))
+            .collect();
+        assert_eq!(extract_blocks(&many, "python").len(), MAX_TEST_PROGRAMS);
+        assert!(extract_blocks("no code", "python").is_empty());
     }
 
     #[test]
@@ -1446,5 +2258,122 @@ public class Main {",
             .unwrap()
             .iter()
             .any(|r| r == "inputConstraints"));
+    }
+
+    #[test]
+    fn grade_hint_only_for_tasks_that_compare_grades() {
+        let bench =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ki-bench/tasks");
+        let mut hit = Vec::new();
+        for e in std::fs::read_dir(bench).unwrap() {
+            let path = e.unwrap().path();
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            if compares_grades(v["text"].as_str().unwrap()) {
+                hit.push(v["name"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(hit, vec!["java-klassen-mehrdatei"]);
+        assert!(compares_grades("Wie viele Noten sind 4 oder besser?"));
+        assert!(compares_grades(
+            "int besteNote() gibt die kleinste Note zurück."
+        ));
+        // Grades without comparison, or no grades.
+        assert!(!compares_grades(
+            "Lies Punkte und gib die Note als Zahl aus."
+        ));
+        assert!(!compares_grades("Notebook: die beste Wahl ist besser."));
+        let ctx = ApiContext {
+            class_name: Some("Notenliste"),
+            signatures: &[],
+        };
+        let m = api_solution_messages("Noten: 4 oder besser zählen.", "java", &ctx);
+        assert!(m[1].content.ends_with(GRADE_SCALE_HINT), "{}", m[1].content);
+        let m = api_solution_messages("Konto mit Saldo.", "java", &ctx);
+        assert!(!m[1].content.contains("German grades"));
+    }
+
+    #[test]
+    fn multi_file_prompts() {
+        let layout = super::super::multi_file::expected_files(
+            "Legen Sie die Klasse Konto im Paket `bank` an und die Klasse Main im Paket `app`.",
+            "java",
+        );
+        let ctx = SolutionContext {
+            input_format: "Buchungen",
+            output_format: "Kontostand",
+            examples: &[],
+            output_templates: &[],
+            class_name: None,
+            no_input: false,
+        };
+        let m = multi_solution_messages("t", "java", &ctx, &layout);
+        let user = &m[1].content;
+        assert!(user.contains("one ```java code block per file"));
+        assert!(user.contains("`// File: bank/Konto.java`"));
+        assert!(user.contains("Exactly one class has `public static void main"));
+        assert!(!user.contains("no package declaration"));
+        assert!(user.contains(NO_COMMENTS_RULE));
+        assert!(user.contains("\n\nInput format: Buchungen\nOutput format: Kontostand"));
+        assert!(user.ends_with("Packages named by the task: `bank`, `app`"));
+        let m = multi_solution_messages("t", "python", &ctx, &layout);
+        assert!(m[1].content.contains("`# File: geometrie/punkt.py`"));
+        assert!(m[1]
+            .content
+            .contains("starts with `main.py` in the top folder, which imports"));
+        let named = super::super::multi_file::expected_files(
+            "Das Hauptprogramm programm.py importiert das Modul `geometrie` (geometrie.py).",
+            "python",
+        );
+        let m2 = multi_solution_messages("t", "python", &ctx, &named);
+        assert!(m2[1].content.contains(
+            "starts with `programm.py` in the top folder, which imports the other modules (e.g. \
+             `from geometrie.punkt import Punkt`) and runs its code under `if __name__ == \
+             \"__main__\":`;"
+        ));
+        assert_eq!(files_prefill("java"), "```java\n// File: ");
+        assert_eq!(files_prefill("python"), "```python\n# File: ");
+        let r = repair_messages_in(m, "a", "err", "python", SolutionFormat::Files);
+        assert!(r[3].content.ends_with(
+            "Answer with all files of the complete corrected program, one ```python code block \
+             per file, each starting with its `# File:` line."
+        ));
+        let m = api_multi_solution_messages("t", "java", &ApiContext::default(), &layout);
+        assert!(m[1]
+            .content
+            .starts_with(&format!("{}{API_SOLUTION_RULES}", shared_prefix("t"))));
+        assert!(m[1].content.contains("Put every class into its own file"));
+    }
+
+    /// Repair after an error that every input hits (1.2.0, py-package:
+    /// `NameError: name 'Punkt' is not defined`): the end of the message is
+    /// shown, the answer format matches the solution.
+    #[test]
+    fn runtime_repair_shows_the_end_of_the_error() {
+        let m = vec![ChatMessage::system("s"), ChatMessage::user("u")];
+        let long = format!(
+            "{}\nNameError: name 'Punkt' is not defined\n",
+            "Traceback line\n".repeat(200)
+        );
+        let r = runtime_repair_messages_in(
+            m.clone(),
+            "```python\nx\n```",
+            &long,
+            "python",
+            SolutionFormat::Files,
+        );
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[2].content, "```python\nx\n```");
+        let c = &r[3].content;
+        assert!(c.starts_with("The program compiles, but it stops with this error"));
+        assert!(
+            c.contains("NameError: name 'Punkt' is not defined\n```"),
+            "{c}"
+        );
+        assert!(c.chars().count() < RUNTIME_ERROR_CHARS + 400, "{}", c.len());
+        assert!(c.ends_with("each starting with its `# File:` line."));
+        let r = runtime_repair_messages_in(m, "a", "  ", "java", SolutionFormat::Single);
+        assert!(r[3].content.contains("(no error message)"));
+        assert!(r[3].content.ends_with("in exactly one ```java code block."));
     }
 }

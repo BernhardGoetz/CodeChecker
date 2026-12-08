@@ -1,0 +1,34 @@
+{
+  "name": "py-package",
+  "language": "python",
+  "kind": "program",
+  "multi_file": true,
+  "text": "Geometrie als Package\n\nLegen Sie das Package `geometrie` an (Ordner geometrie mit geometrie/__init__.py). Darin liegen zwei Module: geometrie/punkt.py mit der Klasse Punkt (Attribute x und y) und geometrie/rechteck.py mit der Klasse Rechteck. Ein Rechteck wird aus zwei gegenüberliegenden Eckpunkten (zwei Punkt-Objekten) erzeugt und hat die Methoden breite(), hoehe(), flaeche() und umfang(); Breite und Höhe sind immer positiv oder 0. Das Hauptprogramm main.py importiert die Klassen aus dem Package, liest vier ganze Zahlen x1 y1 x2 y2 (in einer Zeile, durch Leerzeichen getrennt) und gibt zwei Zeilen aus: „Fläche: <Fläche>“ und „Umfang: <Umfang>“.\n\nBeispiel\nEingabe:\n1 1 4 5\nAusgabe:\nFläche: 12\nUmfang: 14",
+  "reference": "x1, y1, x2, y2 = map(int, input().split())\nb = abs(x2 - x1)\nh = abs(y2 - y1)\nprint(f\"Fläche: {b * h}\")\nprint(f\"Umfang: {2 * (b + h)}\")\n",
+  "note": "Neu in 1.2.0-e2 (P5): ein Python-Package mit __init__.py und zwei Modulen, das Hauptprogramm main.py importiert daraus.",
+  "solution_start": "main.py",
+  "solution_files": {
+    "geometrie/__init__.py": "",
+    "geometrie/punkt.py": "class Punkt:\n    def __init__(self, x, y):\n        self.x = x\n        self.y = y\n",
+    "geometrie/rechteck.py": "from geometrie.punkt import Punkt\n\n\nclass Rechteck:\n    def __init__(self, p1: Punkt, p2: Punkt):\n        self.p1 = p1\n        self.p2 = p2\n\n    def breite(self):\n        return abs(self.p2.x - self.p1.x)\n\n    def hoehe(self):\n        return abs(self.p2.y - self.p1.y)\n\n    def flaeche(self):\n        return self.breite() * self.hoehe()\n\n    def umfang(self):\n        return 2 * (self.breite() + self.hoehe())\n",
+    "main.py": "from geometrie.punkt import Punkt\nfrom geometrie.rechteck import Rechteck\n\nx1, y1, x2, y2 = map(int, input().split())\nr = Rechteck(Punkt(x1, y1), Punkt(x2, y2))\nprint(f\"Fläche: {r.flaeche()}\")\nprint(f\"Umfang: {r.umfang()}\")\n"
+  },
+  "checks": [
+    {
+      "input": "1 1 4 5\n",
+      "expected": "Fläche: 12\nUmfang: 14\n"
+    },
+    {
+      "input": "4 5 1 1\n",
+      "expected": "Fläche: 12\nUmfang: 14\n"
+    },
+    {
+      "input": "0 0 0 7\n",
+      "expected": "Fläche: 0\nUmfang: 14\n"
+    },
+    {
+      "input": "-2 -3 2 3\n",
+      "expected": "Fläche: 24\nUmfang: 20\n"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "name": "py-temperaturrechner",
+  "language": "python",
+  "text": "Fehlerbehandlung\n Seite 1 von 1\nProgrammieren mit Python\n\nÜbung 1: Temperaturrechner mit Fehlerbehandlung\n\nSchreiben Sie ein Python-Programm, das eine Temperatur von Celsius in Kelvin\nund Fahrenheit umrechnet und fehlerhafte Eingaben mit try-except abfängt.\n\n1. Eingabe\n\n•  Geben Sie die Überschrift „Temperaturrechner“ aus.\n•  Fragen Sie den Benutzer nach einer Temperatur in Grad Celsius.\n•  Wandeln Sie die Eingabe in eine Gleitkommazahl um.\n\n2. Berechnung\n\n•  Berechnen Sie die Temperatur in Kelvin und Fahrenheit mit folgenden\nFormeln:\n 𝐾𝑒𝑙𝑣𝑖𝑛 = 𝐶𝑒𝑙𝑠𝑖𝑢𝑠 + 273,15\n\n𝐹𝑎ℎ𝑟𝑒𝑛ℎ𝑒𝑖𝑡 = 𝐶𝑒𝑙𝑠𝑖𝑢𝑠 ∗   9\n5 + 32\n\n3. Ausgabe\n\n•  Geben Sie beide Ergebnisse in vollständigen Sätzen mit den Einheiten K und\n°F aus.\n\n4. Fehlerbehandlung\n\n•  Setzen Sie die Eingabe, die Berechnungen und die Ergebnisausgaben in\neinen try-Block.\n•  Geben Sie im except-Block folgende Meldung aus: „Falsche Eingabe. Es sind\nnur Zahlen erlaubt.“\n\n5. Test\n\n•  Testen Sie Ihr Programm mit einer ganzen Zahl, einer Dezimalzahl mit\nDezimalpunkt und einer ungültigen Eingabe, beispielsweise abc.",
+  "kind": "program",
+  "compare": "numbers",
+  "phrases": [
+    "Falsche Eingabe. Es sind nur Zahlen erlaubt."
+  ],
+  "reference": "print(\"Temperaturrechner\")\ntry:\n    celsius = float(input(\"Temperatur in Grad Celsius: \"))\n    kelvin = celsius + 273.15\n    fahrenheit = celsius * 9 / 5 + 32\n    print(f\"Die Temperatur beträgt {kelvin} K.\")\n    print(f\"Die Temperatur beträgt {fahrenheit} °F.\")\nexcept ValueError:\n    print(\"Falsche Eingabe. Es sind nur Zahlen erlaubt.\")\n",
+  "checks": [
+    {
+      "input": "25\n",
+      "expected": "Temperaturrechner\nTemperatur in Grad Celsius: Die Temperatur beträgt 298.15 K.\nDie Temperatur beträgt 77.0 °F.\n"
+    },
+    {
+      "input": "25.5\n",
+      "expected": "Temperaturrechner\nTemperatur in Grad Celsius: Die Temperatur beträgt 298.65 K.\nDie Temperatur beträgt 77.9 °F.\n"
+    },
+    {
+      "input": "-40\n",
+      "expected": "Temperaturrechner\nTemperatur in Grad Celsius: Die Temperatur beträgt 233.14999999999998 K.\nDie Temperatur beträgt -40.0 °F.\n"
+    },
+    {
+      "input": "abc\n",
+      "expected": "Temperaturrechner\nTemperatur in Grad Celsius: Falsche Eingabe. Es sind nur Zahlen erlaubt.\n"
+    }
+  ]
+}

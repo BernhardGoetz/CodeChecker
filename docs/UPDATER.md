@@ -31,9 +31,11 @@ Eingaben beim Neustart verloren gehen.
   Neustart. Während dessen lässt sich der Dialog nicht schließen.
   - Windows: Der NSIS-Installer startet im **Passiv-Modus** (`installMode: "passive"` →
     `/P /UPDATE /R`): keine Fragen, nur Fortschrittsanzeige, danach startet er die App
-    neu. Die Engine-Auswahl aus der Erstinstallation bleibt erhalten, die Seite
-    „Container-Engine“ und die winget-Nachfrage entfallen (`hooks.nsh` überspringt sie
-    bei `/P`). Installiert wird wie bisher pro Benutzer (ohne UAC). **[ungeprüft unter
+    neu. Die Seite „Podman“ entfällt, und Podman wird im Passiv-Modus **nicht** still
+    installiert (`hooks.nsh` überspringt beides bei `/P`); fehlt Podman nach einem Update
+    von 1.1.x (Docker Desktop), zeigt die App einmalig den Hinweis mit „Podman
+    installieren“. Der Registry-Wert `Engine` wird auf „podman“ gesetzt (vorher „docker“:
+    zusätzlich `EngineMigratedFrom=docker`). Installiert wird wie bisher pro Benutzer (ohne UAC). **[ungeprüft unter
     Windows]**
   - macOS: Die `.app` wird ersetzt (liegt sie in `/Applications` ohne Schreibrecht,
     fragt macOS nach dem Admin-Passwort), danach Neustart. **[ungeprüft]**
@@ -225,7 +227,7 @@ Ohne Risiko für die echten Nutzer, auf einem **Fork**:
 3. Version `0.9.0` per QAS-Lauf → Abnahme → veröffentlichen → installieren.
 4. Version `0.9.1` genauso veröffentlichen. Die installierte 0.9.0 muss beim nächsten
    Start (oder über „Jetzt nach Updates suchen“) das Update anbieten, passiv
-   installieren und als 0.9.1 neu starten. Dabei prüfen: Engine-Auswahl erhalten,
+   installieren und als 0.9.1 neu starten. Dabei prüfen: Registry-Wert `Engine` = „podman“, kein stilles Podman-Setup,
    Startmenü-Eintrag unverändert, laufende KI wurde vorher beendet.
 
 Ein Pre-Release darf dabei nie angeboten werden: zum Test einen QAS-Lauf ohne Abnahme

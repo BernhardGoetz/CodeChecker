@@ -41,9 +41,34 @@ public class Main {
 `;
 
 const LANGUAGES: LanguageInfo[] = [
-  { id: "python", name: "Python 3.13", sourceFile: "main.py", extensions: ["py"], template: PY, image: "ghcr.io/bernhardgoetz/code-pruefer-python:1", runTimeoutSecs: 5 },
-  { id: "java", name: "Java 21", sourceFile: "<Klassenname>.java", extensions: ["java"], template: JAVA, image: "ghcr.io/bernhardgoetz/code-pruefer-java:1", runTimeoutSecs: 10 },
+  { id: "python", name: "Python 3.15", sourceFile: "main.py", extensions: ["py"], template: PY, image: "ghcr.io/bernhardgoetz/code-pruefer-python:1", runTimeoutSecs: 5 },
+  { id: "java", name: "Java 25", sourceFile: "<Klassenname>.java", extensions: ["java"], template: JAVA, image: "ghcr.io/bernhardgoetz/code-pruefer-java:1", runTimeoutSecs: 10 },
 ];
+
+const IMPORTED_SOURCES = {
+  language: "java",
+  files: [
+    {
+      path: "app/Main.java",
+      content:
+        "package app;\n\nimport bank.BankAccount;\n\npublic class Main {\n    public static void main(String[] args) {\n        BankAccount a = new BankAccount(\"Max\");\n        System.out.println(a.deposit(100));\n    }\n}\n",
+    },
+    {
+      path: "app/Demo.java",
+      content: "package app;\n\npublic class Demo {\n    public static void main(String[] args) {\n        System.out.println(\"Demo\");\n    }\n}\n",
+    },
+    {
+      path: "bank/BankAccount.java",
+      content:
+        "package bank;\n\npublic class BankAccount {\n    private double balance;\n    public BankAccount(String owner) {}\n    public String deposit(double amount) {\n        balance += amount;\n        return \"Your current balance is €\" + balance;\n    }\n}\n",
+    },
+  ],
+  skipped: [
+    { path: "Übung 1/notizen.txt", reason: "keine Quelltextdatei (nur .java und .py werden übernommen)" },
+    { path: "Übung 1/out/", reason: "Build- oder Systemordner – ignoriert" },
+  ],
+  notes: ["Der gemeinsame Ordner „Übung 1“ wurde entfernt; die Pfade beginnen darunter."],
+};
 
 const AI: AiStatus = {
   hardware: { totalRamBytes: 16e9, physicalCores: 8, appleSilicon: false, avx2: true, aiAvailable: true, suggestedModel: "qwen-7b", warnings: [] },
@@ -75,8 +100,11 @@ const IMPORTED: ImportResult = {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function report(req: RunRequest): RunReport {
+  const files = req.files && req.files.length > 0 ? req.files.map((f) => f.path) : undefined;
   return {
     language: req.language,
+    files,
+    entry: files ? (req.entry ?? null) : null,
     image: LANGUAGES.find((l) => l.id === req.language)?.image ?? "",
     compile: null,
     compileOk: true,
@@ -160,6 +188,10 @@ function updateMock(param: string) {
   };
 }
 
+let noticeShown = false;
+let repaired = false;
+let upgraded = false;
+
 export function installMock(): void {
   const params = new URLSearchParams(location.search);
   const state = params.get("engine") ?? "ok";
@@ -169,12 +201,14 @@ export function installMock(): void {
       const a = args as Record<string, unknown>;
       switch (cmd) {
         case "docker_status":
-          if (state === "missing") return { state: "notInstalled" };
+          // ?engine=missing: Windows build with bundled installer; ?engine=missingmac: only podman.io.
+          if (state === "missing" || state === "docker") return { state: "notInstalled", installAvailable: true };
+          if (state === "missingmac") return { state: "notInstalled", installAvailable: false };
           if (state === "stopped" || state === "stopfail")
             return {
               state: "notRunning",
               reason:
-                "npipe:////./pipe/docker_engine: HTTP 500: Internal Server Error; npipe:////./pipe/podman-machine-default: Endpunkt nicht vorhanden – die Engine läuft nicht (os error 2)",
+                "npipe:////./pipe/podman-machine-default: Endpunkt nicht vorhanden – die Engine läuft nicht (os error 2); npipe:////./pipe/docker_engine: antwortet, ist aber nicht Podman (Docker Desktop 4.40.0 (Engine 28.3.2)) – der Code-Prüfer nutzt ab 1.2.0 nur Podman",
             };
           if (state === "tcp")
             return {
@@ -182,33 +216,92 @@ export function installMock(): void {
               product: "Docker Desktop",
               version: "28.3.2",
               warning: 
-                "Achtung: DOCKER_HOST=tcp://192.168.1.20:2375 verbindet unverschlüsselt und ohne Anmeldung über das Netzwerk. Wer diesen Port erreicht, kann Container starten und den Rechner übernehmen. Bitte nur auf dem eigenen Rechner verwenden oder auf den Socket bzw. die Named Pipe der Engine umstellen.",
+                "Achtung: CONTAINER_HOST/DOCKER_HOST=tcp://192.168.1.20:2375 verbindet unverschlüsselt und ohne Anmeldung über das Netzwerk. Wer diesen Port erreicht, kann Container starten und den Rechner übernehmen. Bitte nur auf dem eigenen Rechner verwenden oder auf den Socket bzw. die Named Pipe der Engine umstellen.",
             };
-          return { state: "ok", product: "Docker Desktop", version: "28.3.2" };
+          // ?engine=outdated: Podman 5.8.11 for all users (older setup) – offers the update.
+          if (state === "outdated" && !upgraded)
+            return {
+              state: "ok",
+              product: "Podman",
+              version: "5.8.11",
+              outdated: { found: "5.8.11", target: "6.2.1", scope: "legacy", upgradeAvailable: true },
+            };
+          return { state: "ok", product: "Podman", version: "6.2.1" };
+        case "upgrade_podman":
+          await sleep(1500);
+          upgraded = true;
+          return "Podman wurde auf Version 6.2.1 aktualisiert. Funktionieren danach die Grenzen der Prüf-Container nicht (Podman-Maschine aus der alten Version), bitte „Podman-Umgebung reparieren“ wählen.";
         case "start_engine":
           await sleep(800);
           // ?engine=stopfail: the automatic start fails (header shows „… starten“).
-          if (state === "stopfail") throw "Docker Desktop hat nicht innerhalb von 2 Minuten geantwortet.";
-          return { state: "ok", product: "Docker Desktop", version: "28.3.2" };
+          if (state === "stopfail")
+            throw "Podman wurde gestartet, antwortet aber nach 120 s noch nicht. Bitte „Erneut prüfen“ klicken; hilft das nicht, den Computer neu starten.";
+          return { state: "ok", product: "Podman", version: "6.2.1" };
         case "get_engine":
-          return { engine: "docker", source: "config" };
-        case "set_engine":
-          return { engine: a.engine, source: "config" };
+          // ?engine=docker: update from 1.1.x with Docker Desktop (one-time notice).
+          return { engine: "podman", source: "registry", dockerMigration: state === "docker" && !noticeShown };
+        case "acknowledge_engine_notice":
+          noticeShown = true;
+          return { engine: "podman", source: "config", dockerMigration: false };
+        case "install_podman":
+          await sleep(1500);
+          return "Podman wurde installiert. Die Podman-Maschine wird beim ersten Prüfen eingerichtet (einmalig, kann einige Minuten dauern).";
         case "list_languages":
           return LANGUAGES;
         case "prepare_images":
+          await sleep(300);
+          // ?engine=limits: rootless machine without cgroup controllers (offers the repair).
+          if (state === "limits" && !repaired)
+            return {
+              done: [],
+              errors: [],
+              limitsError:
+                "Podman kann die Grenzen der Prüf-Container (Speicher, Prozesse, CPU) nicht setzen; ohne diese Grenzen startet der Code-Prüfer keine Prüfung. Bitte „Podman-Umgebung reparieren“ wählen. Podman meldet: cgroup=v2 controllers=[] rootless=true (Technisch: crun: open `memory.max` for writing: No such file or directory)",
+            };
+          return { done: [], errors: [] };
         case "update_images":
           await sleep(300);
           return { done: [], errors: [] };
+        case "repair_podman":
+          await sleep(2000);
+          repaired = true;
+          return "Die Podman-Umgebung wurde neu angelegt. Die Grenzen der Prüf-Container greifen wieder.";
         case "ai_status":
         case "select_model":
           return AI;
         case "warm_up_ai":
           return true;
         case "pick_files":
+          if (a.kind === "sourceFiles" || a.kind === "sourceFolder" || a.kind === "sourceZip")
+            return { token: `mock-${String(a.kind)}`, fileNames: ["Übung 1"] };
           return a.kind === "taskDocument"
             ? { token: "mock-token", fileNames: ["Aufgabe-3.png"] }
             : { token: "mock-token", fileNames: ["modell-q4_k_m.gguf"] };
+        case "import_sources":
+          await sleep(200);
+          // ?import=error: the ZIP is rejected.
+          if (params.get("import") === "error")
+            throw "Die ZIP-Datei enthält einen unsicheren Pfad („../evil.py“) und wird nicht geöffnet.";
+          return IMPORTED_SOURCES;
+        case "inspect_sources": {
+          const files = (a.files as { path: string; content: string }[]) ?? [];
+          const mains = files.filter((f) => f.content.includes("static void main"));
+          const entries = mains.map((f) => {
+            const pkg = /package\s+([\w.]+)\s*;/.exec(f.content)?.[1];
+            const cls = f.path.split("/").pop()!.replace(/\.java$/, "");
+            return pkg ? `${pkg}.${cls}` : cls;
+          });
+          return {
+            entries,
+            entry: entries.length === 1 ? entries[0] : null,
+            hint:
+              entries.length > 1
+                ? `Mehrere Klassen enthalten eine main-Methode (${entries.join(", ")}). Bitte bei „Startklasse“ eine auswählen.`
+                : null,
+            warnings: [],
+            targets: files.map((f) => f.path),
+          };
+        }
         case "import_task_document":
           await sleep(200);
           return IMPORTED;

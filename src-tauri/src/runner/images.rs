@@ -581,6 +581,10 @@ pub struct ImagesReport {
     pub done: Vec<String>,
     /// German error messages (non-fatal).
     pub errors: Vec<String>,
+    /// The probe container could not apply the sandbox's limits (German
+    /// message, see `runner::probe_limits`); the UI offers the repair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits_error: Option<String>,
 }
 
 /// Background preparation after the engine is up: loads every bundled

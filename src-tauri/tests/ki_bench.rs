@@ -2,16 +2,19 @@
 //! a real llama-server and the real sandbox on the tasks in
 //! `scripts/ki-bench/tasks/*.json` and writes one JSON line per run to
 //! `target/ki-bench/<label>.jsonl`. `scripts/ki-bench/evaluate.py` checks
-//! the generated tests against the reference programs.
+//! the generated tests against the reference programs (test programs of
+//! class and method tasks against the reference classes in the runner image).
 //!
 //! `#[ignore]`d; needs what `ai_integration.rs` needs (llama-server, a GGUF
-//! model, Docker with the `:dev` runner images). Environment:
+//! model, Podman with the `:dev` runner images). Environment:
 //! - `KI_BENCH_MODEL` (or `CODE_PRUEFER_TEST_MODEL`): path to the GGUF file,
 //! - `KI_BENCH_LLAMA_SERVER` (or `CODE_PRUEFER_LLAMA_SERVER`): llama-server,
 //! - `KI_BENCH_LABEL` (default `bench`): name of the result file,
 //! - `KI_BENCH_RUNS` (default 3): runs per task, seeds `KI_BENCH_SEED`,
 //!   `KI_BENCH_SEED + 1`, … (default 1),
 //! - `KI_BENCH_TASKS`: comma-separated task names (default: all),
+//! - `KI_BENCH_TASKS_DIR`: folder with the task files (default
+//!   `scripts/ki-bench/tasks`, e.g. for a quick check with an own task),
 //! - `KI_BENCH_SOLUTIONS` (default 3, as in the catalog),
 //! - `KI_BENCH_TIMEOUT_S` (default 3600): limit per run.
 //!
@@ -63,7 +66,9 @@ fn repo_root() -> PathBuf {
 }
 
 fn load_tasks() -> Vec<Task> {
-    let dir = repo_root().join("scripts/ki-bench/tasks");
+    let dir = env("KI_BENCH_TASKS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("scripts/ki-bench/tasks"));
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.unwrap().path())
@@ -89,6 +94,8 @@ fn request_kind(req: &ChatRequest) -> &'static str {
         "structure"
     } else if prompts::is_step(&req.messages, prompts::INPUTS_RULES) {
         "inputs"
+    } else if prompts::is_step(&req.messages, prompts::TEST_PROGRAM_RULES) {
+        "programs"
     } else if req.prefill.is_some() && req.messages.len() > 2 {
         "repair"
     } else if req.prefill.is_some() {
@@ -178,7 +185,7 @@ fn done_runs(path: &Path) -> HashSet<(String, u64)> {
 }
 
 #[tokio::test]
-#[ignore = "benötigt llama-server, ein GGUF-Modell und Docker mit den Runner-Images"]
+#[ignore = "benötigt llama-server, ein GGUF-Modell und Podman mit den Runner-Images"]
 async fn ki_bench() {
     for (var, img) in [
         ("CODE_PRUEFER_PYTHON_IMAGE", "code-pruefer-python:dev"),
@@ -199,7 +206,7 @@ async fn ki_bench() {
     let label = env("KI_BENCH_LABEL").unwrap_or_else(|| "bench".into());
     let runs: u64 = env_num("KI_BENCH_RUNS", 3);
     let first_seed: u64 = env_num("KI_BENCH_SEED", 1);
-    let solutions: usize = env_num("KI_BENCH_SOLUTIONS", 3);
+    let solutions: usize = llama::server_slots(env_num("KI_BENCH_SOLUTIONS", 3));
     let timeout = Duration::from_secs(env_num("KI_BENCH_TIMEOUT_S", 3600));
     let tasks = load_tasks();
     assert!(!tasks.is_empty(), "keine Aufgaben gefunden");
@@ -240,7 +247,7 @@ async fn ki_bench() {
             // runs with the same model and slots).
             let endpoint = llama::ensure_running(
                 &model,
-                solutions + 1,
+                llama::server_slots(solutions),
                 ChatTemplate::FromModel,
                 &server_cancel,
                 |m| eprintln!("  [Modell] {m}"),
@@ -319,6 +326,7 @@ async fn ki_bench() {
                     line["unsupported"] = serde_json::to_value(res.unsupported).unwrap();
                     line["ioAssumptionNote"] = json!(res.io_assumption_note);
                     line["variationSuggested"] = json!(res.variation_suggested);
+                    line["taskKind"] = serde_json::to_value(res.task_kind).unwrap();
                     line["reasons"] = json!(res.confidence.reasons);
                     line["testCount"] = json!(res.tests.len());
                     line["tests"] = json!(res
@@ -330,10 +338,12 @@ async fn ki_bench() {
                             "expected": t.expected,
                             "source": t.source,
                             "agreement": t.agreement,
+                            "program": t.program,
                         }))
                         .collect::<Vec<_>>());
                     line["compareMode"] = serde_json::to_value(res.compare_mode).unwrap();
                     line["referenceSolution"] = json!(res.reference_solution);
+                    line["referenceFiles"] = json!(res.reference_files);
                     line["phaseMs"] = serde_json::to_value(&s.phase_ms).unwrap();
                     line["promptTokens"] = json!(s.prompt_tokens);
                     line["cachedTokens"] = json!(s.cached_tokens);
