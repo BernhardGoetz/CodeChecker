@@ -7,12 +7,14 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 
 ## [Unveröffentlicht]
 
+## [1.2.0] - 2026-12-08
+
 ### Hinzugefügt
 
 - Windows: Der Installer bringt den offiziellen Podman-Installer mit (Podman 6.2.1,
-  Apache-2.0, Prüfsumme gepinnt; Podman 6 braucht Windows 11 und WSL 2.5.1 oder neuer). Fehlt Podman, bietet eine Installer-Seite „Podman
-  jetzt installieren (empfohlen)“ an; in der App gibt es dafür den Knopf „Podman
-  installieren“. Installiert wird für den aktuellen Benutzer, ohne Administratorrechte
+  Apache-2.0, Prüfsumme gepinnt; Podman 6 braucht Windows 11 und WSL 2.5.1 oder neuer).
+  Fehlt Podman, bietet eine Installer-Seite „Podman jetzt installieren (empfohlen)“ an;
+  in der App gibt es dafür den Knopf „Podman installieren“. Installiert wird für den aktuellen Benutzer, ohne Administratorrechte
   und ohne Download. Bei einem Update (Passiv-Modus) wird nichts still installiert.
 - Windows: **Veraltetes Podman (vor 6.2) wird erkannt.** Die App zeigt dann oben
   „Podman X ist veraltet“ mit dem Knopf „Podman auf 6.2.1 aktualisieren“ (nur nach
@@ -39,7 +41,7 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   Wiederholungen. Die Grenzen werden nie abgeschaltet.
 - Vor dem Einrichten der Podman-Maschine prüft die App unter Windows, ob WSL2 bereit ist,
   und zeigt sonst nur den Hinweis „wsl --install“ mit anschließendem Neustart.
-- Abgaben aus mehreren Dateien in der Oberfläche (Etappe 2 von Version 1.2.0): Der
+- Abgaben aus mehreren Dateien in der Oberfläche: Der
   Editor zeigt jede Datei in einem eigenen Tab. Dateien lassen sich anlegen („+ Datei“,
   Unterordner über den Namen, z. B. `bank/BankAccount.java`), umbenennen (Doppelklick
   oder F2) und schließen (mit Rückfrage). Bei mehreren `main`-Methoden bzw.
@@ -61,18 +63,18 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   verschlüsselte Einträge werden übersprungen, Größe und Anzahl werden vor dem Entpacken
   geprüft (ZIP höchstens 10 MB, höchstens 2000 Einträge, 50 Quelltextdateien und 1 MB
   Quelltext). Beim Ordner-Import werden Verknüpfungen nie verfolgt.
-- Grundlage für Abgaben aus mehreren Dateien (Etappe 1 von Version 1.2.0): Der Prüf-Teil im Hintergrund übersetzt und startet
-  jetzt auch Programme aus mehreren Dateien – Java mit mehreren Klassen und Packages in
+- Abgaben aus mehreren Dateien: Der Prüf-Teil im Hintergrund übersetzt und startet jetzt
+  auch Programme aus mehreren Dateien – Java mit mehreren Klassen und Packages in
   Ordnern (`import`, Start über den voll qualifizierten Klassennamen, bei mehreren
   `main`-Methoden mit wählbarer Startklasse), Python mit Modulen, Packages (mit und ohne
   `__init__.py`) und einer Startdatei auch in einem Unterordner. Jeder Dateipfad wird
   vorher geprüft: nur relative Pfade ohne `..`, ohne versteckte Namen, nur `.java`- bzw.
   `.py`-Dateien, höchstens 50 Dateien und 1 MB pro Abgabe.
-- Testprogramme für Klassen- und Methoden-Aufgaben (Issue #59, Etappe 3 von Version
-  1.2.0): Für Aufgaben ohne Hauptprogramm wie „BankAccount“ (Klasse mit `deposit` und
-  `withdraw`) oder „Backwards“ (Methode `reverseString`) schreibt die KI jetzt kleine
-  Testprogramme, die die Methoden direkt aufrufen, z. B. `new BankAccount("Max")` und
-  `deposit(100)` → „Your current balance is €100.0“. Die erwarteten Ausgaben entstehen
+- Testprogramme für Klassen- und Methoden-Aufgaben (#59): Für Aufgaben ohne
+  Hauptprogramm wie „BankAccount“ (Klasse mit `deposit` und `withdraw`) oder
+  „Backwards“ (Methode `reverseString`) schreibt die KI jetzt kleine Testprogramme,
+  die die Methoden direkt aufrufen, z. B. `new BankAccount("Max")` und `deposit(100)` →
+  „Your current balance is €100.0“. Die erwarteten Ausgaben entstehen
   weiterhin nur durch Ausführen der drei KI-Musterlösungen mit Mehrheitsentscheid je
   Testprogramm; ein Testprogramm, das sich gegen die Mehrheit der Lösungen nicht
   übersetzen lässt, wird verworfen. Konfidenz Grün nur bei mindestens drei
@@ -101,7 +103,7 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   aus mehreren Dateien und Packages – wird zusammen mit dem Testprogramm übersetzt; eine
   eigene `main` der Abgabe stört nicht, bei Python läuft kein Demo-Code unter
   `if __name__ == "__main__"`.
-- KI-Musterlösungen aus mehreren Dateien (Etappe 4 von Version 1.2.0): Verlangt eine
+- KI-Musterlösungen aus mehreren Dateien: Verlangt eine
   Aufgabe mehrere Dateien – Klassen „jeweils in einer eigenen Datei“, Java-Pakete wie
   `bank` mit `import`, Python-Module wie `geometrie` neben `main.py` oder ausdrücklich
   genannte Dateien wie `bank/Konto.java` –, schreibt die KI ihre drei Musterlösungen
@@ -123,6 +125,14 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 - Neuer Prüfstatus „Testprogramm passt nicht zum Code“ mit verständlicher Meldung, z. B.
   „Methode deposit(int) fehlt in BankAccount oder hat eine andere Signatur.“, „Klasse
   Konto nicht gefunden“ oder „Konstruktor BankAccount(String) … hat andere Parameter“.
+- Website: eigene Seitentitel und Beschreibungen, überarbeitete deutsche und ausgebaute
+  englische Startseite, strukturierte Daten für Suchmaschinen, ein Impressum und eine
+  Sitemap für Besucher (`/sitemap/`, `/en/sitemap/`). Die Download-Links zeigen nur noch
+  auf veröffentlichte Releases, und die Screenshots zeigen die Podman-Statuszeile. Die
+  App selbst ändert sich dadurch nicht.
+- Wissensgraph des Quelltexts (für die Entwicklung, `docs/graphify/`): Bericht, Graph und
+  interaktive Ansicht, erzeugt nur aus dem Code (ohne KI-Modell und ohne externe
+  Dienste). Für dich als Nutzer ändert sich dadurch nichts.
 
 ### Geändert
 
@@ -201,6 +211,24 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
   „Betragzur“, „Hinweis:Für“). Solche PDFs setzen Wortabstände als Zeichenabstand
   innerhalb einer Zeichenkette; diese Abstände werden jetzt ebenfalls als Leerzeichen
   erkannt. Der Text anderer PDFs (z. B. aus Word) bleibt unverändert.
+- Prüf-Container werden nach einem Test sofort beendet, statt rund 10 Sekunden auf das
+  Ende des Containers zu warten. Prüfungen und die Testfall-Erzeugung mit KI sind
+  dadurch schneller, und ein Platz unter den höchstens 3 gleichzeitigen Prüf-Containern
+  wird sofort wieder frei.
+
+### Bekannte Einschränkungen
+
+- KI: Gibt das Aufgabenblatt von einer längeren Ausgabe nur die erste Zeile vor (z. B.
+  eine Temperaturtabelle ohne vollständiges Beispiel), kann kein Beispiel falsche
+  Lösungen aussortieren. Die Ampel ist dann meist Rot, selten Gelb; prüfe solche
+  Testfälle selbst (Einzelheiten in `scripts/ki-bench/README.md`).
+- KI: Machen alle drei Musterlösungen denselben Fehler, kann kein Mehrheitsentscheid
+  das erkennen. Auch Grün ist deshalb kein Beweis.
+- Windows: Das mitgelieferte Podman 6.2.1 braucht Windows 11 und WSL 2.5.1 oder neuer;
+  unter Windows 10 muss Podman 5.x selbst von podman.io installiert werden. Auf dem Mac
+  installierst du Podman weiterhin selbst.
+- Windows-Installer und macOS-DMGs sind noch nicht signiert; SmartScreen und Gatekeeper
+  warnen beim ersten Start.
 
 ## [1.1.2] - 2026-11-26
 
@@ -554,7 +582,8 @@ Erste stabile Version.
   und Notarisierung sind noch nicht eingerichtet); SmartScreen und Gatekeeper warnen beim
   ersten Start.
 
-[Unveröffentlicht]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.2...HEAD
+[Unveröffentlicht]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.0.3...v1.1.0

@@ -274,13 +274,16 @@ flowchart TD
 - **kein Netzwerk** und das Dateisystem kann nicht verändert werden (nur ein kleiner Arbeitsbereich im Arbeitsspeicher),
 - nur 512 MB Arbeitsspeicher, 1 Prozessorkern und höchstens 64 Prozesse,
 - **Zeitlimit pro Test:** Python 5 Sekunden, Java 8 Sekunden (Kompilieren: 30 Sekunden). Eine Endlosschleife wird also abgebrochen.
+- Höchstens **3 Prüf-Container** laufen gleichzeitig; weitere warten kurz (mit Hinweis). Vor der ersten Prüfung testet der Code-Prüfer einmal, ob Podman diese Grenzen wirklich setzen kann – ohne sie startet er keine Programme.
 - Der Code läuft ohne besondere Rechte (kein Administrator).
 
 So kann auch fremder oder fehlerhafter Code deinen Rechner nicht beschädigen.
 
-**Python und Java.** Für jede Programmiersprache gibt es ein eigenes Container-Paket (Image). Bei Java ist der **Klassenname frei wählbar** (z. B. `Time`, wenn das Aufgabenblatt das verlangt): Gestartet wird die Klasse mit `public static void main(String[] args)`, und die Datei wird intern nach der öffentlichen (`public`) Klasse benannt (z. B. `Time.java`). Eine `package`-Zeile ist erlaubt. Fehlt eine `main`-Methode oder haben mehrere Klassen eine, gibt es einen Hinweis.
+**Python und Java.** Für jede Programmiersprache gibt es ein eigenes Container-Paket (Image). Bei Java ist der **Klassenname frei wählbar** (z. B. `Time`, wenn das Aufgabenblatt das verlangt): Gestartet wird die Klasse mit `public static void main(String[] args)`, und die Datei wird intern nach der öffentlichen (`public`) Klasse benannt (z. B. `Time.java`). Eine `package`-Zeile ist erlaubt.
 
-**Testfälle.** Du kannst bis zu **50 Testfälle** pro Prüfung anlegen, von Hand oder mit der KI. Ein Testfall besteht aus Name, Eingabe und erwarteter Ausgabe.
+**Mehrere Dateien.** Eine Abgabe darf aus mehreren Dateien bestehen: bei Java mehrere Klassen, auch in Packages (Ordner wie `bank/Konto.java` mit `import`), bei Python Module und Packages neben einer Startdatei. Über **„Öffnen“** lädst du **Dateien**, einen **Ordner** oder eine **ZIP-Datei** (oder ziehst sie ins Fenster); jede Datei steht im Editor in einem eigenen Tab, mit **„+ Datei“** legst du weitere an. Kommen mehrere Klassen mit `main`-Methode bzw. mehrere Python-Startdateien in Frage, wählst du oben die **Startklasse** bzw. **Startdatei**. Übernommen werden nur `.java`- und `.py`-Dateien, höchstens 50 Dateien und 1 MB Quelltext; eine ZIP-Datei darf höchstens 10 MB groß sein. Der Variationstest ist bei mehreren Dateien noch nicht möglich.
+
+**Testfälle.** Du kannst bis zu **50 Testfälle** pro Prüfung anlegen, von Hand oder mit der KI. Ein Testfall besteht aus Name, Eingabe und erwarteter Ausgabe. Statt einer Eingabe kann ein Testfall ein **Testprogramm** haben: ein kleines Programm, das die Klassen und Methoden deiner Abgabe direkt aufruft (z. B. `new BankAccount("Max")` und `deposit(100)`). So lassen sich auch Abgaben ohne `main`-Methode prüfen.
 
 **Vergleichsmodi.** Wie streng soll die Ausgabe mit der Erwartung verglichen werden? Du wählst über den Testfällen bei **„Vergleich:“**:
 
@@ -303,6 +306,7 @@ Zusätzlich gibt es die Option **„Zeilenumbruch am Ende verbieten“**: Dann g
 | **Zeitüberschreitung** | Das Programm war zu langsam, z. B. eine Endlosschleife – oder es wartet auf eine Eingabe, die der Testfall nicht liefert. |
 | **Laufzeitfehler** | Das Programm ist abgestürzt (z. B. eine Ausnahme/Exception). |
 | **Fehler** | Die Prüfumgebung selbst ist ausgefallen. |
+| **Testprogramm passt nicht zum Code** | Das Testprogramm ruft eine Klasse, Methode oder einen Konstruktor auf, die es in deinem Code nicht (oder mit anderen Parametern) gibt, z. B. „Methode deposit(int) fehlt in BankAccount“. |
 | **Ausgabeformat weicht von Vorlage ab** | Siehe unten bei „Ausgabevorlagen“. |
 | **Nur für die gegebenen Werte richtig** | Siehe unten bei „Variationstest“. |
 
@@ -314,11 +318,13 @@ Lässt sich dein Code gar nicht übersetzen, siehst du statt der Testfälle eine
 1. Sie liest die Aufgabe und schreibt **mehrere eigene Lösungen** (je nach Modell 5 oder 3) und **Testeingaben**. Nennt das Blatt bei Java eine Klasse (z. B. „Klasse `Time`“ oder „Time.java“), verwendet die KI diesen Klassennamen, sonst `Main`.
 2. Die Lösungen werden in der Sandbox (im Container) wirklich **ausgeführt**.
 3. Die **erwartete Ausgabe** ist die, auf die sich die Mehrheit der Lösungen einigt. Die KI *schreibt* die erwarteten Ausgaben also nie selbst.
-4. Du bekommst eine **Konfidenz** (Vertrauensstufe): **Grün** = hohe Sicherheit (die Beispiele des Aufgabenblatts bestanden, die Lösungen sind sich einig), **Gelb** = nur ein Hinweis, bitte die erwarteten Ausgaben prüfen, **Rot** = keine verlässlichen Testfälle möglich (dann gibt es auch keine).
+4. Du bekommst eine **Konfidenz** (Vertrauensstufe): **Grün** = hohe Sicherheit (die Beispiele des Aufgabenblatts bestanden, die Lösungen sind sich bei jedem Testfall einig), **Gelb** = nur ein Hinweis, bitte die erwarteten Ausgaben prüfen, **Rot** = keine verlässlichen Testfälle möglich (dann gibt es auch keine). Liest eine Aufgabe Eingaben und bleibt nur ein einziger Testfall übrig, ist die Konfidenz höchstens Gelb.
+
+Verlangt eine Aufgabe nur eine Klasse oder Methoden und kein Hauptprogramm (z. B. „BankAccount“ mit `deposit` und `withdraw`), schreibt die KI **Testprogramme** statt Eingaben. Grün gibt es dort nur, wenn sich alle Lösungen übersetzen ließen und bei jedem Testprogramm dasselbe ausgeben. Bricht eine Lösung bei allen Beispielen mit einem Fehler ab, der nicht an der Eingabe liegt (z. B. ein vergessener `import`), repariert die KI sie einmal.
 
 Die erzeugten Testfälle werden an deine vorhandenen angehängt und mit **„KI“** markiert. Du kannst sie bearbeiten. Die Musterlösung der KI ist zunächst verborgen; mit **„Musterlösung anzeigen“** blendest du sie ein und mit **„Musterlösung ausblenden“** wieder aus (bei jeder neuen Erzeugung ist sie wieder verborgen). Bei Aufgaben ohne Beispiele, mit mehreren richtigen Lösungen, mit Zufall, GUI oder Dateien ist das Ergebnis höchstens ein Hinweis. Liest eine Aufgabe keine Eingabe, erzeugt die KI keine Testeingaben (das spart Zeit); es gibt dann einen Testfall mit leerer Eingabe. Nennt das Blatt feste Werte (z. B. „Die Uhrzeit ist 15:17:51 … Speichern Sie Stunde, Minute und Sekunde in Variablen“) und verlangt nirgends eine Eingabe, erkennt der Code-Prüfer das auch ohne KI: Lösungen der KI, die trotzdem etwas einlesen, zählen dann als fehlgeschlagen und werden mit dem Hinweis repariert, die vorgegebenen Werte zu verwenden. Unter „Zeit je Schritt“ siehst du, wie lange die einzelnen Schritte gedauert haben.
 
-**Uneinige Lösungen.** Sind sich die Lösungen bei einem Testfall nicht einig, übernimmt der Testfall die Ausgabe der Mehrheit; beim Testfall steht dann, was die **anderen Lösungen ausgegeben** haben (mit Anzahl, lange Ausgaben gekürzt). Prüfe in diesem Fall anhand der Aufgabe, welche Ausgabe stimmt – die Mehrheit kann sich irren. Die KI wartet immer alle Lösungen ab: Sie werden in einem Durchgang gemeinsam geschrieben und kommen zusammen an (deshalb zählt die Anzeige die Lösungen erst beim Prüfen hoch).
+**Uneinige Lösungen.** Sind sich die Lösungen bei einem Testfall nicht einig, übernimmt der Testfall die Ausgabe der Mehrheit; beim Testfall steht dann, was die **anderen Lösungen ausgegeben** haben (mit Anzahl, lange Ausgaben gekürzt). Prüfe in diesem Fall anhand der Aufgabe, welche Ausgabe stimmt – die Mehrheit kann sich irren. Bei **Testprogrammen** entscheidet keine Mehrheit: Sind sich die Lösungen dort nicht einig, wird das Testprogramm verworfen, und die Konfidenz ist höchstens Gelb. Die KI wartet immer alle Lösungen ab: Sie werden in einem Durchgang gemeinsam geschrieben und kommen zusammen an (deshalb zählt die Anzeige die Lösungen erst beim Prüfen hoch).
 
 **Restdauer.** Während die KI arbeitet, zeigt die Anzeige eine Spanne wie „noch ca. 4–6 Min.“. Sie wird aus der gemessenen Geschwindigkeit deines Rechners berechnet, alle paar Sekunden aktualisiert und eher vorsichtig geschätzt. Beim ersten Lauf eines Modells nimmt die App einen langsamen Rechner an; danach merkt sie sich die gemessene Geschwindigkeit (Datei `ai-speed.json` im Konfigurationsordner).
 
@@ -337,7 +343,7 @@ Er ist ein starker Hinweis, aber kein Beweis (die Musterlösung ist ja selbst vo
 
 **Updates.** Die installierte Version sucht beim Start (danach höchstens einmal am Tag) auf GitHub nach einer neuen Version. Findet sie eine, erscheint **„Update verfügbar“** mit den Neuerungen. Mit **„Jetzt aktualisieren“** lädt die App das Update, prüft seine Signatur, installiert es und startet neu. Mit **„Später“** wirst du beim nächsten Mal wieder gefragt. **Achtung:** Beim Neustart gehen nicht gespeicherte Eingaben (Code, Testfälle) verloren. Unter *Zahnrad → Updates* kannst du einstellen, wie oft gesucht wird (täglich, wöchentlich, nie) oder sofort suchen.
 
-**Was wird gespeichert?** Dein Code, die Aufgabe und die Testfälle werden **nicht** gespeichert. Wenn du das Programm schließt, sind sie weg. Kopiere dir deinen Code also vorher, wenn du ihn behalten willst. Gespeichert werden nur Einstellungen (z. B. Farbschema, gewählte Container-Engine, gewähltes KI-Modell, Update-Intervall).
+**Was wird gespeichert?** Dein Code, die Aufgabe und die Testfälle werden **nicht** gespeichert. Wenn du das Programm schließt, sind sie weg. Kopiere dir deinen Code also vorher, wenn du ihn behalten willst. Gespeichert werden nur Einstellungen (z. B. Farbschema, gewähltes KI-Modell, Update-Intervall).
 
 ---
 
@@ -346,8 +352,8 @@ Er ist ein starker Hinweis, aber kein Beweis (die Musterlösung ist ja selbst vo
 So sieht ein typischer Ablauf aus. Das Fenster hat oben den **Code-Editor** mit dem Knopf **„Prüfen“** und darunter drei Reiter: **Aufgabe**, **Testfälle**, **Ergebnis**.
 
 1. **Podman prüfen:** Oben rechts muss stehen, dass Podman läuft (grünes Lämpchen). Wenn nicht, siehe [Erster Start](#4-erster-start).
-2. **Sprache wählen:** Links über dem Editor wählst du **Python** oder **Java**. Im Editor steht schon ein kleines Beispielprogramm, das du überschreiben kannst. Bei Java darf die Klasse beliebig heißen; sie braucht eine `main`-Methode.
-3. **Code eingeben** – oder eine Datei (`.py` bzw. `.java`) in den Editor laden.
+2. **Sprache wählen:** Links über dem Editor wählst du **Python** oder **Java**. Im Editor steht schon ein kleines Beispielprogramm, das du überschreiben kannst. Bei Java darf die Klasse beliebig heißen; sie braucht eine `main`-Methode (außer bei Testfällen mit Testprogramm).
+3. **Code eingeben** – oder über **„Öffnen“** Dateien, einen Ordner oder eine ZIP-Datei laden (oder ins Fenster ziehen). Mehrere Dateien erscheinen in eigenen Tabs.
 4. **Aufgabe eintragen (optional, nötig für die KI):** Im Tab **„Aufgabe“** den Text einfügen oder mit **„Aufgabe hochladen …“** laden. Den Text kontrollieren, ggf. korrigieren und **„Text geprüft und korrigiert“** anhaken.
 5. **Testfälle anlegen:** Im Tab **„Testfälle“** mit **„+ Testfall hinzufügen“** einen Testfall erstellen. Trage die **Eingabe (stdin)** und die **erwartete Ausgabe (stdout)** ein. Beispiel: Eingabe `Welt`, erwartete Ausgabe `Hallo, Welt!`. Oder: mit **„Testfälle mit KI erzeugen“** vorschlagen lassen (dafür siehe KI-Einrichtung oben) und die Ergebnisse kritisch prüfen.
 6. **Vergleich wählen:** Bei **„Vergleich:“** den Modus einstellen (meist reicht „Zeilen (exakt)“).
@@ -356,7 +362,7 @@ So sieht ein typischer Ablauf aus. Das Fenster hat oben den **Code-Editor** mit 
 9. **Code verbessern und erneut prüfen.**
 10. Ist der **Variationstest** an, läuft er nach dem Ergebnis automatisch (wenn die Voraussetzungen erfüllt sind). Du siehst „Prüfe mit veränderten Werten …“ und kannst abbrechen.
 
-**Einstellungen (Zahnrad oben rechts):** Farbschema (hell, dunkel, System), Container-Engine (Podman, ggf. mit „Podman installieren“) mit **„Images aktualisieren“**, KI-Modell verwalten, Updates.
+**Einstellungen (Zahnrad oben rechts):** Farbschema (hell, dunkel, System), Container-Engine (Podman, ggf. mit „Podman installieren“) mit **„Images aktualisieren“** und **„Podman-Umgebung reparieren“**, KI-Modell verwalten, Updates.
 
 ---
 
@@ -411,7 +417,8 @@ Der Code-Prüfer speichert Code, Aufgaben und Testfälle nicht. Kopiere deinen C
 
 ## 8. Bekannte Einschränkungen und Pläne
 
-- Nur **Python** und **Java**. Die Prüf-Umgebungen enthalten Python 3.15 bzw. Java 25 (Eclipse Temurin), siehe `images/python/Dockerfile` und `images/java/Dockerfile`. Java-Code braucht genau eine Klasse mit `public static void main(String[] args)` (Name frei wählbar).
+- Nur **Python** und **Java**. Die Prüf-Umgebungen enthalten Python 3.15 bzw. Java 25 (Eclipse Temurin), siehe `images/python/Dockerfile` und `images/java/Dockerfile`. Eine Abgabe hat höchstens 50 Dateien und 1 MB Quelltext (nur `.java` bzw. `.py`); Testfälle mit Eingabe brauchen eine Startklasse mit `public static void main(String[] args)` bzw. eine Startdatei.
+- Die KI-Testfälle sind ein Vorschlag: Machen alle Musterlösungen denselben Fehler, merkt das kein Mehrheitsentscheid. Gibt das Aufgabenblatt von einer längeren Ausgabe nur die erste Zeile vor (z. B. eine Tabelle), ist die Konfidenz meist Rot.
 - Aufgaben und Testfälle werden nicht gespeichert (siehe Abschnitt 5, „Was wird gespeichert?“).
 - Verglichen wird nur die Standardausgabe (Zeilen, Wörter oder Zahlen mit Toleranz, optional gegen eine Ausgabevorlage).
 - Ausgabevorlagen erkennt nur die KI; von Hand lässt sich keine Vorlage anlegen. Die Vorlagenprüfung gilt für alle Testfälle, auch für Randfälle mit anderer Ausgabe – dann „Vorlage nicht verwenden“.
