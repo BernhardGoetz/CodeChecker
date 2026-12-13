@@ -880,11 +880,6 @@ pub async fn ensure_running(
     start_locked(&mut guard, &spec, cancel, &mut on_status).await
 }
 
-/// Before a running server is used again: it must still answer.
-async fn reuse_check(_instance: &Instance) -> Result<(), String> {
-    Ok(())
-}
-
 /// Starts a new server in place of the current one (held lock).
 async fn start_locked(
     guard: &mut tokio::sync::MutexGuard<'_, Option<Running>>,
@@ -922,7 +917,7 @@ async fn start_locked(
         }
         match result {
             Ok(started) => {
-                let running = supervise(started, spec.clone());
+                let running = supervise(started, spec.clone(), REAL_TIMING);
                 let instance = running.instance.clone();
                 **guard = Some(running);
                 return Ok(instance);
@@ -939,7 +934,7 @@ async fn start_locked(
 }
 
 /// Hands a started server to its monitor task.
-fn supervise(started: Started, spec: ServerSpec) -> Running {
+fn supervise(started: Started, spec: ServerSpec, timing: Timing) -> Running {
     let kill = CancellationToken::new();
     let reason = Arc::new(Mutex::new(ExitReason::Natural));
     let (tx, rx) = tokio::sync::watch::channel(ServerHealth::Running);
@@ -949,11 +944,19 @@ fn supervise(started: Started, spec: ServerSpec) -> Running {
         health: rx,
         busy: Arc::new(AtomicUsize::new(0)),
     };
+    let probes = tokio::spawn(probe_loop(
+        started.endpoint.clone(),
+        started.epoch,
+        instance.busy.clone(),
+        timing,
+        kill.child_token(),
+    ));
     tokio::spawn(monitor(
         started.child,
         started.epoch,
         started.endpoint.api_key.clone(),
         started.log,
+        probes,
         kill.clone(),
         reason.clone(),
         tx,
@@ -975,6 +978,7 @@ async fn monitor(
     epoch: u64,
     api_key: String,
     log: Arc<Mutex<VecDeque<String>>>,
+    mut probes: tokio::task::JoinHandle<Option<(u64, HangKind)>>,
     kill: CancellationToken,
     reason: Arc<Mutex<ExitReason>>,
     health: tokio::sync::watch::Sender<ServerHealth>,
@@ -986,7 +990,28 @@ async fn monitor(
             let _ = child.start_kill();
             child.wait().await
         }
+        Ok(Some((silent_secs, what))) = &mut probes => {
+            crate::applog::event(
+                "hängt",
+                &format!(
+                    "KI-Laufzeit #{epoch} antwortet seit {silent_secs} s nicht ({}); sie wird beendet",
+                    match what {
+                        HangKind::Http => "/health",
+                        HangKind::Inference => "/slots",
+                    }
+                ),
+            );
+            if let Ok(mut r) = reason.lock() {
+                if *r == ExitReason::Natural {
+                    *r = ExitReason::Hung { silent_secs, what };
+                }
+            }
+            let _ = health.send(ServerHealth::Hung { silent_secs, what });
+            let _ = child.start_kill();
+            child.wait().await
+        }
     };
+    kill.cancel();
     let reason = reason.lock().map(|r| *r).unwrap_or(ExitReason::Natural);
     if reason == ExitReason::Natural {
         // Give the log reader a moment to collect the last lines.
@@ -1370,6 +1395,299 @@ pub async fn shutdown() {
     if let Some(r) = SERVER.lock().await.take() {
         stop(r, ExitReason::Stopped).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hang detection
+
+/// Timing of the health probes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timing {
+    /// Pause between two probes.
+    pub interval: Duration,
+    /// Limit of one probe request.
+    pub probe_timeout: Duration,
+    /// `/health` silent this long (and [`Timing::min_fails`] failed probes
+    /// in a row): hung.
+    pub hang_after: Duration,
+    /// Requests running, but `/slots` silent or without progress this
+    /// long: hung.
+    pub stall_after: Duration,
+    pub min_fails: u32,
+}
+
+/// `/health` is answered by its own HTTP threads even under full load
+/// (tools/server/server-http.cpp); `/slots` goes through the task queue
+/// and waits for a running batch, hence the long limit for inference.
+pub const REAL_TIMING: Timing = Timing {
+    interval: Duration::from_secs(30),
+    probe_timeout: Duration::from_secs(5),
+    hang_after: Duration::from_secs(120),
+    stall_after: Duration::from_secs(600),
+    min_fails: 4,
+};
+
+/// Limits of the check before a running server is used again.
+const REUSE_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const REUSE_SLOTS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Result of one probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Healthy,
+    /// A probe failed, but not long enough for a verdict.
+    Suspect,
+    Hung {
+        silent_secs: u64,
+        what: HangKind,
+    },
+}
+
+/// Progress counters of one slot in `/slots` (b11700 `server_slot::to_json`
+/// with `only_metrics`: no prompt or answer text). Any change counts as
+/// progress; the counters restart with every task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotProgress {
+    pub id: i64,
+    pub id_task: i64,
+    pub is_processing: bool,
+    pub n_prompt_tokens_processed: i64,
+    pub n_decoded: i64,
+}
+
+/// Parses the progress counters from a `/slots` answer. Pure.
+pub fn parse_slots(v: &Value) -> Option<Vec<SlotProgress>> {
+    let int = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(-1);
+    v.as_array().map(|slots| {
+        slots
+            .iter()
+            .map(|s| SlotProgress {
+                id: int(s, "id"),
+                id_task: int(s, "id_task"),
+                is_processing: s
+                    .get("is_processing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                n_prompt_tokens_processed: int(s, "n_prompt_tokens_processed"),
+                n_decoded: s
+                    .get("next_token")
+                    .and_then(|n| n.get(0))
+                    .map_or(-1, |n| int(n, "n_decoded")),
+            })
+            .collect()
+    })
+}
+
+/// Decides from probe results whether the server hangs. Pure (time is
+/// passed in), unit-tested.
+#[derive(Debug, Clone)]
+pub struct HealthTracker {
+    timing: Timing,
+    last_probe: Instant,
+    health_ok_at: Instant,
+    fails: u32,
+    busy: bool,
+    slots_ok_at: Instant,
+    progress_at: Instant,
+    last_slots: Option<Vec<SlotProgress>>,
+}
+
+impl HealthTracker {
+    pub fn new(timing: Timing, now: Instant) -> Self {
+        Self {
+            timing,
+            last_probe: now,
+            health_ok_at: now,
+            fails: 0,
+            busy: false,
+            slots_ok_at: now,
+            progress_at: now,
+            last_slots: None,
+        }
+    }
+
+    /// A gap far longer than the probe interval (computer in standby, app
+    /// paused): the time in between says nothing about the server.
+    fn skip_gap(&mut self, now: Instant) {
+        let gap = now.saturating_duration_since(self.last_probe);
+        let expected = self.timing.interval + 2 * self.timing.probe_timeout;
+        if gap > 3 * expected {
+            self.health_ok_at = now;
+            self.slots_ok_at = now;
+            self.progress_at = now;
+            self.fails = 0;
+        }
+        self.last_probe = now;
+    }
+
+    /// Result of a `/health` probe.
+    pub fn health(&mut self, now: Instant, ok: bool) -> Verdict {
+        self.skip_gap(now);
+        if ok {
+            self.health_ok_at = now;
+            self.fails = 0;
+            return Verdict::Healthy;
+        }
+        self.fails += 1;
+        let silent = now.saturating_duration_since(self.health_ok_at);
+        if silent >= self.timing.hang_after && self.fails >= self.timing.min_fails {
+            Verdict::Hung {
+                silent_secs: silent.as_secs(),
+                what: HangKind::Http,
+            }
+        } else {
+            Verdict::Suspect
+        }
+    }
+
+    /// Result of a `/slots` probe (`None`: no answer). Only judged while
+    /// requests run (`busy`); idle time never counts.
+    pub fn slots(
+        &mut self,
+        now: Instant,
+        busy: bool,
+        answer: Option<Vec<SlotProgress>>,
+    ) -> Verdict {
+        if !busy || !self.busy {
+            self.slots_ok_at = now;
+            self.progress_at = now;
+            self.busy = busy;
+            self.last_slots = if busy { answer } else { None };
+            return Verdict::Healthy;
+        }
+        let answered = answer.is_some();
+        if let Some(a) = answer {
+            self.slots_ok_at = now;
+            if self.last_slots.as_ref() != Some(&a) {
+                self.progress_at = now;
+                self.last_slots = Some(a);
+            }
+        }
+        let silent = now.saturating_duration_since(self.slots_ok_at);
+        let stalled = now.saturating_duration_since(self.progress_at);
+        let worst = silent.max(stalled);
+        if worst >= self.timing.stall_after {
+            Verdict::Hung {
+                silent_secs: worst.as_secs(),
+                what: HangKind::Inference,
+            }
+        } else if answered && stalled.is_zero() {
+            Verdict::Healthy
+        } else {
+            Verdict::Suspect
+        }
+    }
+}
+
+async fn probe_health(http: &reqwest::Client, endpoint: &Endpoint) -> Result<(), String> {
+    match http
+        .get(format!("{}/health", endpoint.base_url))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+        Err(e) if e.is_timeout() => Err("keine Antwort".into()),
+        Err(e) => Err(match transport_kind(&e) {
+            TransportKind::Refused => "Verbindung abgelehnt".into(),
+            TransportKind::Lost(m) => m,
+        }),
+    }
+}
+
+/// `/slots` with the key (the server never puts prompts into it: they are
+/// only shown with `LLAMA_SERVER_SLOTS_DEBUG`, which `server_env` removes).
+/// The body is only parsed, never logged.
+async fn probe_slots(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+) -> Result<Vec<SlotProgress>, String> {
+    let r = http
+        .get(format!("{}/slots", endpoint.base_url))
+        .bearer_auth(&endpoint.api_key)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "keine Antwort".to_string()
+            } else {
+                "Verbindungsfehler".to_string()
+            }
+        })?;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status().as_u16()));
+    }
+    let v: Value = r
+        .json()
+        .await
+        .map_err(|_| "unerwartete Antwort".to_string())?;
+    parse_slots(&v).ok_or_else(|| "unerwartete Antwort".to_string())
+}
+
+/// Probes the server every [`Timing::interval`] until `stop`; returns the
+/// hang verdict (the monitor then kills it).
+async fn probe_loop(
+    endpoint: Endpoint,
+    epoch: u64,
+    busy: Arc<AtomicUsize>,
+    timing: Timing,
+    stop: CancellationToken,
+) -> Option<(u64, HangKind)> {
+    let http = probe_http(timing.probe_timeout).ok()?;
+    let mut tracker = HealthTracker::new(timing, Instant::now());
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return None,
+            _ = tokio::time::sleep(timing.interval) => {}
+        }
+        let health = probe_health(&http, &endpoint).await;
+        let verdict = tracker.health(Instant::now(), health.is_ok());
+        if let Err(why) = &health {
+            crate::applog::event(
+                "probe",
+                &format!("KI-Laufzeit #{epoch}: /health fehlgeschlagen ({why})"),
+            );
+        }
+        if let Verdict::Hung { silent_secs, what } = verdict {
+            return Some((silent_secs, what));
+        }
+        let is_busy = busy.load(AtomicOrdering::SeqCst) > 0;
+        let slots = if is_busy {
+            match probe_slots(&http, &endpoint).await {
+                Ok(s) => Some(s),
+                Err(why) => {
+                    crate::applog::event(
+                        "probe",
+                        &format!("KI-Laufzeit #{epoch}: /slots fehlgeschlagen ({why})"),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let verdict = tracker.slots(Instant::now(), is_busy, slots);
+        if let Verdict::Hung { silent_secs, what } = verdict {
+            return Some((silent_secs, what));
+        }
+    }
+}
+
+/// Before a running server is used again: `/health` (2 s) must answer,
+/// and `/slots` (5 s) too unless requests are running – then `/slots` may
+/// wait for a batch of another operation, and the monitor judges it.
+async fn reuse_check(instance: &Instance) -> Result<(), String> {
+    let http = probe_http(REUSE_HEALTH_TIMEOUT).map_err(|e| e.to_string())?;
+    probe_health(&http, &instance.endpoint)
+        .await
+        .map_err(|why| format!("/health: {why}"))?;
+    if instance.busy.load(AtomicOrdering::SeqCst) == 0 {
+        let http = probe_http(REUSE_SLOTS_TIMEOUT).map_err(|e| e.to_string())?;
+        probe_slots(&http, &instance.endpoint)
+            .await
+            .map_err(|why| format!("/slots: {why}"))?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2372,7 +2690,7 @@ mod tests {
 
     /// A stand-in process under the monitor (`sleep`).
     #[cfg(unix)]
-    fn supervised_sleep() -> (Running, u32) {
+    fn supervised_sleep(timing: Timing) -> (Running, u32) {
         let mut cmd = tokio::process::Command::new("sleep");
         cmd.arg("30").kill_on_drop(true);
         let child = cmd.spawn().unwrap();
@@ -2394,13 +2712,13 @@ mod tests {
             parallel: 1,
             template: ChatTemplate::FromModel,
         };
-        (supervise(started, spec), pid)
+        (supervise(started, spec, timing), pid)
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn monitor_reports_a_killed_server_as_crash() {
-        let (running, pid) = supervised_sleep();
+        let (running, pid) = supervised_sleep(REAL_TIMING);
         assert!(running.instance.alive());
         // Killed from outside (like the out-of-memory killer).
         // SAFETY: plain syscall on our own child process.
@@ -2426,7 +2744,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_waits_for_the_end_and_marks_it_intentional() {
-        let (running, _) = supervised_sleep();
+        let (running, _) = supervised_sleep(REAL_TIMING);
         let instance = running.instance.clone();
         let started = Instant::now();
         stop(running, ExitReason::Stopped).await;
@@ -2437,13 +2755,206 @@ mod tests {
         assert_eq!(info.reason, ExitReason::Stopped);
         assert_eq!(classify(Some(&info), None, None), RuntimeFault::Stopped);
         // Stopped for a restart: the requests on it may be repeated.
-        let (running, _) = supervised_sleep();
+        let (running, _) = supervised_sleep(REAL_TIMING);
         let instance = running.instance.clone();
         stop(running, ExitReason::Restarted).await;
         let ServerHealth::Exited(info) = instance.health() else {
             panic!("still running")
         };
         assert!(classify(Some(&info), None, None).retriable());
+    }
+
+    const FAST: Timing = Timing {
+        interval: Duration::from_millis(40),
+        probe_timeout: Duration::from_millis(40),
+        hang_after: Duration::from_millis(250),
+        stall_after: Duration::from_millis(400),
+        min_fails: 3,
+    };
+
+    fn at(base: Instant, secs: u64) -> Instant {
+        base + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn http_hang_needs_120_s_and_4_failed_probes() {
+        let t0 = Instant::now();
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        assert_eq!(h.health(at(t0, 30), true), Verdict::Healthy);
+        // Silent from 30 s on: probes at 60, 90, 120, 149 s.
+        assert_eq!(h.health(at(t0, 60), false), Verdict::Suspect);
+        assert_eq!(h.health(at(t0, 90), false), Verdict::Suspect);
+        assert_eq!(h.health(at(t0, 120), false), Verdict::Suspect);
+        // 119 s silent, 4 failures: not yet.
+        assert_eq!(h.health(at(t0, 149), false), Verdict::Suspect);
+        assert_eq!(
+            h.health(at(t0, 150), false),
+            Verdict::Hung {
+                silent_secs: 120,
+                what: HangKind::Http
+            }
+        );
+        // An answer resets everything.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        for s in [30, 60, 90] {
+            assert_eq!(h.health(at(t0, s), false), Verdict::Suspect);
+        }
+        assert_eq!(h.health(at(t0, 120), true), Verdict::Healthy);
+        for s in [150, 180] {
+            assert_eq!(h.health(at(t0, s), false), Verdict::Suspect);
+        }
+        // 120 s silent, but only 3 failures in a row (one probe missed).
+        assert_eq!(h.health(at(t0, 240), false), Verdict::Suspect);
+        assert!(matches!(h.health(at(t0, 270), false), Verdict::Hung { .. }));
+    }
+
+    #[test]
+    fn standby_gap_is_no_hang() {
+        let t0 = Instant::now();
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        assert_eq!(h.health(at(t0, 30), false), Verdict::Suspect);
+        // The computer slept for an hour: the first probe after it fails.
+        for s in [3630, 3660, 3690] {
+            assert_eq!(h.health(at(t0, s), false), Verdict::Suspect);
+        }
+        assert_eq!(h.health(at(t0, 3700), true), Verdict::Healthy);
+        // Busy across standby: no inference verdict either.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        h.slots(at(t0, 30), true, None);
+        h.health(at(t0, 3630), true);
+        assert_eq!(h.slots(at(t0, 3630), true, None), Verdict::Suspect);
+    }
+
+    fn slot(task: i64, decoded: i64) -> Vec<SlotProgress> {
+        vec![SlotProgress {
+            id: 0,
+            id_task: task,
+            is_processing: true,
+            n_prompt_tokens_processed: 100,
+            n_decoded: decoded,
+        }]
+    }
+
+    #[test]
+    fn inference_hang_only_while_busy() {
+        let t0 = Instant::now();
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        // Idle for an hour: never a verdict.
+        for m in 1..60 {
+            assert_eq!(h.slots(at(t0, m * 60), false, None), Verdict::Healthy);
+        }
+        // Busy from 3600 s on, progress until 3700 s.
+        assert_eq!(
+            h.slots(at(t0, 3600), true, Some(slot(1, 0))),
+            Verdict::Healthy
+        );
+        assert_eq!(
+            h.slots(at(t0, 3700), true, Some(slot(1, 50))),
+            Verdict::Healthy
+        );
+        // Same counters: no progress, but < 10 min.
+        assert_eq!(
+            h.slots(at(t0, 4000), true, Some(slot(1, 50))),
+            Verdict::Suspect
+        );
+        assert_eq!(
+            h.slots(at(t0, 4299), true, Some(slot(1, 50))),
+            Verdict::Suspect
+        );
+        assert_eq!(
+            h.slots(at(t0, 4300), true, Some(slot(1, 50))),
+            Verdict::Hung {
+                silent_secs: 600,
+                what: HangKind::Inference
+            }
+        );
+        // A new task restarts the counters: that is progress.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        h.slots(at(t0, 0), true, Some(slot(1, 900)));
+        assert_eq!(
+            h.slots(at(t0, 590), true, Some(slot(2, 0))),
+            Verdict::Healthy
+        );
+        assert_eq!(
+            h.slots(at(t0, 1180), true, Some(slot(2, 0))),
+            Verdict::Suspect
+        );
+        // /slots silent (a long batch) for 10 min while busy: hung.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        h.slots(at(t0, 0), true, Some(slot(1, 0)));
+        assert_eq!(h.slots(at(t0, 300), true, None), Verdict::Suspect);
+        assert!(matches!(
+            h.slots(at(t0, 600), true, None),
+            Verdict::Hung {
+                what: HangKind::Inference,
+                ..
+            }
+        ));
+        // Idle in between resets the clock.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        h.slots(at(t0, 0), true, Some(slot(1, 0)));
+        h.slots(at(t0, 500), false, None);
+        assert_eq!(
+            h.slots(at(t0, 900), true, Some(slot(1, 0))),
+            Verdict::Healthy
+        );
+        assert_eq!(
+            h.slots(at(t0, 1000), true, Some(slot(1, 0))),
+            Verdict::Suspect
+        );
+    }
+
+    #[test]
+    fn slots_progress_is_parsed_without_texts() {
+        // b11700 `server_slot::to_json(only_metrics = true)`.
+        let v = json!([
+            {"id": 0, "n_ctx": 6144, "speculative": false, "is_processing": true,
+             "id_task": 17, "n_prompt_tokens": 900, "n_prompt_tokens_processed": 512,
+             "n_prompt_tokens_cache": 0, "params": {},
+             "next_token": [{"has_next_token": true, "has_new_line": false,
+                             "n_remain": 100, "n_decoded": 33}]},
+            {"id": 1, "n_ctx": 6144, "speculative": false, "is_processing": false}
+        ]);
+        let p = parse_slots(&v).unwrap();
+        assert_eq!(
+            p[0],
+            SlotProgress {
+                id: 0,
+                id_task: 17,
+                is_processing: true,
+                n_prompt_tokens_processed: 512,
+                n_decoded: 33
+            }
+        );
+        assert_eq!(p[1].id_task, -1);
+        assert!(!p[1].is_processing);
+        assert!(parse_slots(&json!({"error": "x"})).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_kills_a_server_whose_health_does_not_answer() {
+        // Nothing listens on the endpoint: every /health probe fails.
+        let (running, _) = supervised_sleep(FAST);
+        let mut health = running.instance.health.clone();
+        let seen = tokio::time::timeout(Duration::from_secs(10), wait_fault(&mut health))
+            .await
+            .unwrap();
+        let fault = fault_of(seen, &mut health, None).await;
+        assert!(
+            matches!(
+                fault,
+                RuntimeFault::Hung {
+                    what: HangKind::Http,
+                    ..
+                }
+            ),
+            "{fault:?}"
+        );
+        let ServerHealth::Exited(info) = running.instance.health() else {
+            panic!("not killed")
+        };
+        assert!(matches!(info.reason, ExitReason::Hung { .. }));
     }
 
     #[test]
