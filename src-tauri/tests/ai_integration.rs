@@ -181,6 +181,127 @@ async fn llama_server_answers_with_json_schema() {
     llama::shutdown().await;
 }
 
+/// Pid of the running llama-server from the pid file in `dir`.
+fn server_pid(dir: &std::path::Path) -> Option<u32> {
+    let raw = std::fs::read(dir.join(llama::PID_FILE)).ok()?;
+    serde_json::from_slice::<PidRecord>(&raw)
+        .ok()
+        .map(|r| r.pid)
+}
+
+/// Waits until the pid file names a running server other than `not`, then
+/// waits `delay` (the request is under way) and kills it with SIGKILL.
+#[cfg(unix)]
+async fn kill_server_later(dir: PathBuf, not: Option<u32>, delay: std::time::Duration) -> u32 {
+    let pid = loop {
+        if let Some(p) = server_pid(&dir).filter(|p| Some(*p) != not) {
+            break p;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    tokio::time::sleep(delay).await;
+    eprintln!("kill -9 {pid}");
+    std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    pid
+}
+
+/// Monitoring and restart with a real llama-server: killed during a
+/// request, it is restarted and the step repeated once; killed again in
+/// the same step, the step fails with a clear message. Prints the log file.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "benötigt llama-server (CODE_PRUEFER_LLAMA_SERVER) und ein GGUF-Modell (CODE_PRUEFER_TEST_MODEL)"]
+async fn killed_runtime_is_restarted_once_per_step() {
+    use std::sync::{Arc, Mutex};
+    let dir = std::env::temp_dir().join(format!("cp-kill-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    code_pruefer_lib::applog::init(dir.join("logs"));
+    llama::init_state_dir(dir.clone());
+    let cancel = CancellationToken::new();
+    let spec = llama::ServerSpec {
+        model: model(),
+        parallel: 1,
+        template: ChatTemplate::FromModel,
+    };
+    let instance = llama::ensure_running(&spec.model, 1, spec.template, &cancel, |_| {})
+        .await
+        .expect("llama-server starten");
+    let key = instance.endpoint.api_key.clone();
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let n = notices.clone();
+    let client = LlamaClient::supervised(instance, spec, cancel.clone(), move |m| {
+        eprintln!("Hinweis: {m}");
+        n.lock().unwrap().push(m);
+    })
+    .unwrap();
+    let req = ChatRequest {
+        messages: vec![ChatMessage::user(
+            "Write a Python function that checks whether a number is prime, with comments.",
+        )],
+        temperature: 0.2,
+        max_tokens: 200,
+        json_schema: None,
+        seed: Some(1),
+        prefill: None,
+        stop: Vec::new(),
+    };
+
+    // 1. One kill during the request: restart, the step is repeated.
+    let first = server_pid(&dir);
+    let killer = tokio::spawn(kill_server_later(
+        dir.clone(),
+        None,
+        std::time::Duration::from_secs(3),
+    ));
+    let started = Instant::now();
+    let r = client.chat(&req).await;
+    let killed = killer.await.unwrap();
+    assert_eq!(Some(killed), first);
+    eprintln!(
+        "Nach einem Kill: {:?} in {:.1} s",
+        r.as_ref().map(|a| a.completion_tokens),
+        started.elapsed().as_secs_f64()
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(client.restarts(), 1);
+    assert!(notices
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m == llama::RESTART_NOTICE));
+
+    // 2. Killed, restarted, killed again in the same step: final.
+    let second = server_pid(&dir);
+    let k1 = tokio::spawn({
+        let dir = dir.clone();
+        async move {
+            let a = kill_server_later(dir.clone(), None, std::time::Duration::from_secs(3)).await;
+            kill_server_later(dir, Some(a), std::time::Duration::from_secs(3)).await
+        }
+    });
+    let r = client.chat(&req).await;
+    k1.await.unwrap();
+    let e = r.expect_err("zweiter Kill im selben Schritt");
+    eprintln!("Meldung:\n{e}");
+    assert!(matches!(&e, AiError::Runtime(f) if f.retried), "{e:?}");
+    assert!(e.to_string().contains("ohne Erfolg"));
+    assert!(e.ends_run());
+    assert_ne!(server_pid(&dir), second);
+
+    llama::shutdown().await;
+    let log = std::fs::read_to_string(dir.join("logs").join("ki-laufzeit.log")).unwrap();
+    eprintln!("--- ki-laufzeit.log ---\n{log}");
+    // No key, no prompt, no answer in the log.
+    assert!(!log.contains(&key), "Schlüssel im Log");
+    assert!(!log.contains("prime"), "Prompt im Log");
+    assert!(!log.contains("def "), "Antwort im Log");
+    assert!(log.contains("[neustart]") && log.contains("Signal 9"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn local() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().build().unwrap()
 }
