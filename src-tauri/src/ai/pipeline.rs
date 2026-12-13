@@ -2614,7 +2614,9 @@ where
     /// Records an error: the model failed for this solution, or (sandbox,
     /// cancel) everything stops.
     fn record_error(&self, a: &mut Attempt<E::Session>, e: AiError, from_llm: bool) {
-        if from_llm && !matches!(e, AiError::Cancelled) {
+        // A runtime failure (already repeated once after a restart) ends
+        // the whole run, like a sandbox error.
+        if from_llm && !e.ends_run() {
             a.llm_error = Some(e);
         } else {
             if !matches!(e, AiError::Cancelled) {
@@ -2722,10 +2724,7 @@ where
             match r {
                 Ok(o) => out.push(o),
                 Err(e) => {
-                    if error
-                        .as_ref()
-                        .is_none_or(|old| matches!(old, AiError::Cancelled))
-                    {
+                    if error.as_ref().is_none_or(|old| e.outranks(old)) {
                         error = Some(e);
                     }
                 }
@@ -3036,9 +3035,10 @@ where
                 self.shared().stats.phase_ms.inputs += ms(more_phase.elapsed());
                 let answer = match r {
                     Ok(r) => r.content,
-                    Err(AiError::Cancelled) => {
+                    // Cancel or a failed runtime: the run ends.
+                    Err(e) if e.ends_run() => {
                         close_all(sessions).await;
-                        return Err(AiError::Cancelled);
+                        return Err(e);
                     }
                     // The model failed for the follow-up: keep what there is.
                     Err(_) => break,
@@ -4070,10 +4070,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
             match r {
                 Ok(o) => generated_outputs.push(o),
                 Err(e) => {
-                    if error
-                        .as_ref()
-                        .is_none_or(|old| matches!(old, AiError::Cancelled))
-                    {
+                    if error.as_ref().is_none_or(|old| e.outranks(old)) {
                         error = Some(e);
                     }
                     generated_outputs.push(Vec::new());
@@ -4146,7 +4143,8 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                     );
                     let r = match run.chat(run.solution_request(messages)).await {
                         Ok(r) => r,
-                        Err(AiError::Cancelled) => return Err(AiError::Cancelled),
+                        // Cancel or a failed runtime: the run ends.
+                        Err(e) if e.ends_run() => return Err(e),
                         // The model failed for this repair: the old solution stays.
                         Err(_) => return Ok(None),
                     };
@@ -4189,10 +4187,7 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                     // ignores the input and counts as such).
                     Ok(None) => {}
                     Err(e) => {
-                        if fatal
-                            .as_ref()
-                            .is_none_or(|old| matches!(old, AiError::Cancelled))
-                        {
+                        if fatal.as_ref().is_none_or(|old| e.outranks(old)) {
                             fatal = Some(e);
                         }
                     }
@@ -4356,15 +4351,20 @@ pub async fn run(
     exec.prepare(lang.id).await?;
 
     on_progress(AiProgress::new(Phase::Model, "KI-Modell wird geladen …"));
-    let endpoint = super::llama::ensure_running(
-        &model.path,
-        model.server_slots(),
-        model.chat_template(),
-        cancel,
-        |m| on_progress(AiProgress::new(Phase::Model, m)),
-    )
-    .await?;
-    let llm = super::llama::LlamaClient::new(endpoint.endpoint, cancel.clone())?;
+    let spec = super::llama::ServerSpec {
+        model: model.path.clone(),
+        parallel: model.server_slots().max(1),
+        template: model.chat_template(),
+    };
+    let instance =
+        super::llama::ensure_running(&spec.model, spec.parallel, spec.template, cancel, |m| {
+            on_progress(AiProgress::new(Phase::Model, m))
+        })
+        .await?;
+    let notice = on_progress.clone();
+    let llm = super::llama::LlamaClient::supervised(instance, spec, cancel.clone(), move |m| {
+        notice(AiProgress::new(Phase::Model, m))
+    })?;
     // Start value of the remaining time: the speeds of the last run of this
     // model, else conservative defaults.
     let settings = Settings {
@@ -4374,9 +4374,25 @@ pub async fn run(
     };
     let r = generate(&llm, &exec, &req, settings, cancel, |p| on_progress(p)).await;
     if let Some(speeds) = r.as_ref().ok().and_then(|r| r.stats.measured_speeds) {
-        if let Err(e) = super::models::save_speeds(&model.id, speeds) {
+        // After a restart the measured times include the restart: not a
+        // sound start value for the next run.
+        if llm.restarts() > 0 {
+            crate::applog::event(
+                "lauf",
+                "Geschwindigkeiten nach Neustart der KI-Laufzeit nicht gespeichert",
+            );
+        } else if let Err(e) = super::models::save_speeds(&model.id, speeds) {
             eprintln!("{e}");
         }
+    }
+    if let Err(e @ (AiError::Runtime(_) | AiError::Start(_))) = &r {
+        crate::applog::event(
+            "lauf",
+            &format!(
+                "Testfall-Erzeugung beendet: {}",
+                e.to_string().replace('\n', " | ")
+            ),
+        );
     }
     r
 }
@@ -7864,6 +7880,73 @@ mod tests {
         ));
         let r = generate_with(&llm, req(None), 3).unwrap();
         assert_eq!(r.stats.solutions_repaired, 1);
+    }
+
+    fn runtime_failure() -> AiError {
+        AiError::Runtime(crate::ai::RuntimeFailure {
+            fault: crate::ai::RuntimeFault::Unreachable,
+            retried: true,
+        })
+    }
+
+    #[test]
+    fn runtime_failure_in_a_repair_ends_the_run() {
+        // Like a failed repair in `model_errors_in_solution_requests`, but
+        // the runtime is gone (already restarted once): not "one solution
+        // failed", the whole run stops with the runtime's message.
+        let structure = structure_json(&[("21", "42")], "lines");
+        let llm = MockLlm::new({
+            let counter = Mutex::new(0usize);
+            move |r: &ChatRequest, _| {
+                if is_structure(r) {
+                    return Ok(structure.clone());
+                }
+                if is_inputs(r) {
+                    return Ok(r#"{"inputs": ["1"]}"#.into());
+                }
+                if is_repair(r) {
+                    return Err(runtime_failure());
+                }
+                let mut c = counter.lock().unwrap();
+                *c += 1;
+                Ok(if *c == 1 {
+                    program("double")
+                } else {
+                    "no code".into()
+                })
+            }
+        });
+        let exec = MockExec::new();
+        let e = block_on(generate(
+            &llm,
+            &exec,
+            &req(None),
+            settings(3),
+            &CancellationToken::new(),
+            |_| {},
+        ))
+        .unwrap_err();
+        assert!(matches!(e, AiError::Runtime(_)), "{e:?}");
+        assert!(e.to_string().contains("ohne Erfolg"), "{e}");
+        let c = exec.get();
+        assert_eq!(c.opened, c.closed);
+        // In the inputs step, too.
+        let s = structure_json(&[("21", "42")], "lines");
+        let e = generate_with(
+            &MockLlm::new(move |r: &ChatRequest, _| {
+                if is_structure(r) {
+                    Ok(s.clone())
+                } else if is_inputs(r) {
+                    Err(runtime_failure())
+                } else {
+                    Ok(program("double"))
+                }
+            }),
+            req(None),
+            3,
+        )
+        .unwrap_err();
+        assert!(matches!(e, AiError::Runtime(_)), "{e:?}");
     }
 
     #[test]

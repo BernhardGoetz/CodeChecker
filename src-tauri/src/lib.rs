@@ -503,7 +503,7 @@ async fn suggest_ocr_fixes(
     text: String,
 ) -> Result<ai::ocr_fix::OcrFixResult, ai::AiError> {
     let op = ai::Operation::start();
-    ai::ocr_fix::run(text, &op.token, |p| {
+    ai::ocr_fix::run(text, &op.token, move |p| {
         let _ = app.emit(OCR_FIX_EVENT, p);
     })
     .await

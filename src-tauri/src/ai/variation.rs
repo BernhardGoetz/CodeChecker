@@ -1253,6 +1253,15 @@ async fn check_inner<L: Llm + Sync, E: Executor>(
         .await;
         match answer {
             Err(AiError::Cancelled) => return Err(AiError::Cancelled),
+            // The finding stands without an explanation (it never decides
+            // anything); a failed runtime is only logged.
+            Err(e @ AiError::Runtime(_)) => crate::applog::event(
+                "variation",
+                &format!(
+                    "Erklärung nicht möglich: {}",
+                    e.to_string().replace('\n', " | ")
+                ),
+            ),
             Ok(Some(a)) => {
                 if let Some((explanation, quote)) = validate_explanation(req.student(), &a) {
                     result.explanation = Some(explanation);
@@ -1300,15 +1309,21 @@ pub async fn run(
         })
         .await?;
         on_progress(AiProgress::new(Phase::Model, "KI-Modell wird geladen …"));
-        let endpoint = super::llama::ensure_running(
-            &model.path,
-            model.server_slots(),
-            model.chat_template(),
-            cancel,
-            |m| on_progress(AiProgress::new(Phase::Model, m)),
-        )
-        .await?;
-        let llm = super::llama::LlamaClient::new(endpoint.endpoint, cancel.clone())?;
+        let spec = super::llama::ServerSpec {
+            model: model.path.clone(),
+            parallel: model.server_slots().max(1),
+            template: model.chat_template(),
+        };
+        let instance =
+            super::llama::ensure_running(&spec.model, spec.parallel, spec.template, cancel, |m| {
+                on_progress(AiProgress::new(Phase::Model, m))
+            })
+            .await?;
+        let notice = on_progress.clone();
+        let llm =
+            super::llama::LlamaClient::supervised(instance, spec, cancel.clone(), move |m| {
+                notice(AiProgress::new(Phase::Model, m))
+            })?;
         check(Some(&llm), &exec, &req, cancel, |p| on_progress(p)).await
     }
     .await;
@@ -1876,6 +1891,22 @@ mod tests {
             |_| {},
         ));
         assert!(matches!(r, Err(AiError::Cancelled)));
+        // A failed runtime: skipped, with its message.
+        let model = llm(|_: &ChatRequest| {
+            Err(AiError::Runtime(crate::ai::RuntimeFailure {
+                fault: crate::ai::RuntimeFault::Unreachable,
+                retried: true,
+            }))
+        });
+        let (r, (opened, closed)) = run_check(Some(&model), &request(MODULO));
+        assert_eq!(r.state, VariationState::Skipped);
+        let note = r.note.unwrap();
+        assert!(
+            note.starts_with("Variationstest nicht möglich: Die KI-Laufzeit ist nicht erreichbar"),
+            "{note}"
+        );
+        assert!(note.contains("ohne Erfolg"), "{note}");
+        assert_eq!(opened, closed);
     }
 
     #[test]
