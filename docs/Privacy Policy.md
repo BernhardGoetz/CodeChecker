@@ -45,6 +45,14 @@ Started only on request:
 
 Local only and outside the application:
 
+- **Log file of the AI runtime:** the app writes `ki-laufzeit.log` (at most 5 MiB plus
+  one older file) to its local log folder (Windows:
+  `%LOCALAPPDATA%\de.bernhardgoetz.codepruefer\logs`, macOS:
+  `~/Library/Logs/de.bernhardgoetz.codepruefer`). It records starts, restarts, errors
+  and the status messages of the bundled AI runtime, never task texts, code, prompts or
+  answers; the runtime's access key and the user's home folder are masked. The file is
+  never sent anywhere; the user can open its folder in the app ("Log-Ordner öffnen") and
+  decide to share it.
 - The app talks to the local container engine (socket or named pipe) and to the bundled
   AI runtime on `127.0.0.1` (started with `--offline`). User code is executed in
   containers **without network access**.

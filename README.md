@@ -395,6 +395,9 @@ Im Tab „Testfälle“ prüfen, ob die erkannte Vorlage stimmt. Gilt sie nicht 
 **„Variationstest übersprungen“**
 Der Hinweis nennt den Grund (z. B. keine Musterlösung vorhanden, kein KI-Modell). Das ist kein Fehler. Du kannst den Test mit dem Schalter neben „Prüfen“ abschalten.
 
+**Die KI bricht ab („Die KI-Laufzeit ist abgestürzt …“ / „… antwortet seit … nicht mehr“)**
+Der Code-Prüfer überwacht die KI-Laufzeit. Stürzt sie ab oder hängt sie, startet er sie einmal neu und wiederholt den letzten Schritt – die Fortschrittsanzeige sagt das. Scheitert auch die Wiederholung, endet der Lauf mit einer Meldung; dann einfach erneut starten. Häufigste Ursache ist zu wenig Arbeitsspeicher: andere Programme schließen oder das kleinere Modell wählen. Einzelheiten stehen in der Logdatei `ki-laufzeit.log`: im Dialog *KI-Modell* oder unter *Zahnrad → KI-Modell* auf **„Log-Ordner öffnen“** klicken (Windows: `%LOCALAPPDATA%\de.bernhardgoetz.codepruefer\logs`, macOS: `~/Library/Logs/de.bernhardgoetz.codepruefer`). Die Datei enthält keine Aufgabentexte, keinen Code und keine Antworten der KI; du kannst sie einer Fehlermeldung beilegen.
+
 **Die KI startet unter Windows nicht**
 Es fehlt die **Microsoft Visual C++ Laufzeit**. Die App zeigt dazu einen Link zum Microsoft-Download an (`https://aka.ms/vs/17/release/vc_redist.x64.exe`).
 
@@ -437,6 +440,7 @@ Der Code-Prüfer speichert Code, Aufgaben und Testfälle nicht. Kopiere deinen C
 
 - Dein **Code, deine Aufgaben und Testfälle verlassen deinen Rechner nie.**
 - Es gibt **keine Benutzerkonten, keine Telemetrie** (Nutzungsdaten-Sammlung) und **keine Absturzberichte**.
+- Die **Logdatei der KI-Laufzeit** (`ki-laufzeit.log`, höchstens rund 10 MB) liegt nur auf deinem Rechner und wird nie verschickt. Sie enthält keine Aufgabentexte, keinen Code und keine Antworten der KI.
 - Das Programm nutzt das Internet nur für: den einmaligen Download des KI-Modells (`huggingface.co`), das Nachladen der Prüf-Umgebungen aus dem Internet (`ghcr.io`, nur falls nötig), die Suche nach Updates (`github.com`, abschaltbar), das einmalige Einrichten der Podman-Maschine (Podman lädt dabei ein Image herunter). Die Installation von Podman unter Windows braucht kein Internet: Der Installer ist im Paket enthalten.
 - Podman selbst ist ein Programm eines anderen Projekts und kann nach seinen eigenen Einstellungen Verbindungen aufbauen.
 - Die verbindliche (englische) Fassung steht im Abschnitt „Privacy policy“ der [Code signing policy](docs/CODE_SIGNING_POLICY.md).
