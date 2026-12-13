@@ -255,7 +255,7 @@ async fn ki_bench() {
             .await
             .expect("llama-server starten");
             let run_cancel = CancellationToken::new();
-            let client = LlamaClient::new(endpoint, run_cancel.clone()).unwrap();
+            let client = LlamaClient::new(endpoint.endpoint, run_cancel.clone()).unwrap();
             let llm = BenchLlm {
                 inner: client,
                 seed,

@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
-use super::{AiError, HangKind, RuntimeFault};
+use super::{AiError, HangKind, RuntimeFailure, RuntimeFault};
 use crate::runner::languages::{override_from, DEV_OVERRIDES};
 
 /// Pinned llama.cpp release (same as `version` in
@@ -66,8 +66,6 @@ pub fn server_slots(solutions: usize) -> usize {
 /// Loading a 7B model from a slow disk can take a while.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
 const HEALTH_INTERVAL: Duration = Duration::from_millis(300);
-/// Upper bound for one completion (CPU, 7B, ~1500 tokens).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Lines of server log kept for error messages.
 const STDERR_LINES: usize = 40;
 /// Windows `STATUS_DLL_NOT_FOUND` (0xC0000135) as exit code.
@@ -953,9 +951,11 @@ fn supervise(started: Started, spec: ServerSpec, timing: Timing) -> Running {
     ));
     tokio::spawn(monitor(
         started.child,
-        started.epoch,
-        started.endpoint.api_key.clone(),
-        started.log,
+        Identity {
+            epoch: started.epoch,
+            api_key: started.endpoint.api_key.clone(),
+            log: started.log,
+        },
         probes,
         kill.clone(),
         reason.clone(),
@@ -973,16 +973,26 @@ fn supervise(started: Started, spec: ServerSpec, timing: Timing) -> Running {
 
 /// Owns the server process: waits for it to end (by itself, or killed by
 /// the app), then publishes how it ended. Never takes the `SERVER` lock.
-async fn monitor(
-    mut child: tokio::process::Child,
+/// Which instance a monitor watches.
+struct Identity {
     epoch: u64,
     api_key: String,
     log: Arc<Mutex<VecDeque<String>>>,
+}
+
+async fn monitor(
+    mut child: tokio::process::Child,
+    id: Identity,
     mut probes: tokio::task::JoinHandle<Option<(u64, HangKind)>>,
     kill: CancellationToken,
     reason: Arc<Mutex<ExitReason>>,
     health: tokio::sync::watch::Sender<ServerHealth>,
 ) {
+    let Identity {
+        epoch,
+        api_key,
+        log,
+    } = id;
     let pid = child.id();
     let status = tokio::select! {
         s = child.wait() => s,
@@ -1928,29 +1938,148 @@ pub fn parse_completions(raw: &str, n: usize) -> Result<Vec<ChatResponse>, AiErr
         .collect()
 }
 
+/// Shown while the runtime is restarted after a fault.
+pub const RESTART_NOTICE: &str =
+    "Die KI-Laufzeit wurde neu gestartet; der letzte Schritt wird einmal wiederholt …";
+
+/// Runs one step (`attempt`) on the current instance. After a runtime
+/// fault the step is repeated once on a restarted instance; a second
+/// runtime fault in the same step is final (`retried: true`). Steps that
+/// see the same fault share one restart: under `gate`, a step whose
+/// instance is already outdated (newer epoch in `current`) only takes the
+/// new one. A cancel wins at any point.
+pub async fn with_recovery<I, T, A, AF, R, RF>(
+    current: &Mutex<I>,
+    gate: &tokio::sync::Mutex<()>,
+    epoch_of: impl Fn(&I) -> u64,
+    cancel: &CancellationToken,
+    attempt: A,
+    recover: R,
+) -> Result<T, AiError>
+where
+    I: Clone,
+    A: Fn(I) -> AF,
+    AF: Future<Output = Result<T, AiError>>,
+    R: FnOnce(u64, RuntimeFault) -> RF,
+    RF: Future<Output = Result<I, AiError>>,
+{
+    let snapshot = || current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let first = snapshot();
+    let seen = epoch_of(&first);
+    let fault = match attempt(first).await {
+        Err(AiError::Runtime(f)) if f.fault.retriable() && !cancel.is_cancelled() => f.fault,
+        Err(AiError::Runtime(_)) if cancel.is_cancelled() => return Err(AiError::Cancelled),
+        other => return other,
+    };
+    let next = {
+        let _gate = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AiError::Cancelled),
+            g = gate.lock() => g,
+        };
+        let now = snapshot();
+        if epoch_of(&now) > seen {
+            now
+        } else {
+            let fresh = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                r = recover(seen, fault) => r?,
+            };
+            *current.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+            fresh
+        }
+    };
+    match attempt(next).await {
+        Err(AiError::Runtime(_)) if cancel.is_cancelled() => Err(AiError::Cancelled),
+        Err(AiError::Runtime(f)) => Err(AiError::Runtime(RuntimeFailure {
+            retried: f.fault.retriable(),
+            fault: f.fault,
+        })),
+        other => other,
+    }
+}
+
+type RecoverFn = Arc<
+    dyn Fn(u64, RuntimeFault) -> futures_util::future::BoxFuture<'static, Result<Instance, AiError>>
+        + Send
+        + Sync,
+>;
+
 /// HTTP client for the running llama-server.
 pub struct LlamaClient {
     http: reqwest::Client,
-    endpoint: Endpoint,
+    /// The instance requests go to (replaced after a restart).
+    current: Mutex<Instance>,
+    /// Steps that saw a fault wait here for the (shared) restart.
+    gate: tokio::sync::Mutex<()>,
+    /// Restarts the runtime (supervised clients only).
+    recover: Option<RecoverFn>,
     cancel: CancellationToken,
     /// `/apply-template` results by exact message list. The template output
     /// depends on every message, so only identical requests (the N
     /// solution requests of one run, JSON retries) share an entry; a cache
     /// "per prompt type" with placeholders would be wrong for templates
     /// that escape or transform the content. The lock is held during the
-    /// request, so concurrent identical requests cost one call.
+    /// request, so concurrent identical requests cost one call. Still
+    /// valid after a restart (same model and template).
     templates: tokio::sync::Mutex<HashMap<String, String>>,
     template_calls: AtomicUsize,
+    restarts: Arc<AtomicUsize>,
 }
 
 impl LlamaClient {
+    /// A client without restarts (tests): runtime faults are final.
     pub fn new(endpoint: Endpoint, cancel: CancellationToken) -> Result<Self, AiError> {
+        Self::build(Instance::detached(endpoint), None, cancel)
+    }
+
+    /// A client for a monitored server: after a crash, hang or lost
+    /// connection the runtime is restarted (`spec`) and the step repeated
+    /// once; `notice` gets the German status line for that.
+    pub fn supervised(
+        instance: Instance,
+        spec: ServerSpec,
+        cancel: CancellationToken,
+        notice: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<Self, AiError> {
+        let notice = Arc::new(notice);
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let counter = restarts.clone();
+        let token = cancel.clone();
+        let recover: RecoverFn = Arc::new(move |seen, fault| {
+            let spec = spec.clone();
+            let token = token.clone();
+            let notice = notice.clone();
+            let counter = counter.clone();
+            Box::pin(async move {
+                notice(RESTART_NOTICE.to_string());
+                let r = recover(&spec, seen, &fault, &token, |_| {}).await;
+                if r.is_ok() {
+                    counter.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                r
+            })
+        });
+        let mut client = Self::build(instance, Some(recover), cancel)?;
+        client.restarts = restarts;
+        Ok(client)
+    }
+
+    fn build(
+        instance: Instance,
+        recover: Option<RecoverFn>,
+        cancel: CancellationToken,
+    ) -> Result<Self, AiError> {
         Ok(Self {
-            http: probe_http(REQUEST_TIMEOUT)?,
-            endpoint,
+            http: local_http()?,
+            current: Mutex::new(instance),
+            gate: tokio::sync::Mutex::new(()),
+            recover,
             cancel,
             templates: tokio::sync::Mutex::new(HashMap::new()),
             template_calls: AtomicUsize::new(0),
+            restarts: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1959,32 +2088,95 @@ impl LlamaClient {
         self.template_calls.load(AtomicOrdering::Relaxed)
     }
 
-    async fn template(&self, req: &ChatRequest) -> Result<String, AiError> {
+    /// How often the runtime was restarted for this client (measured
+    /// speeds of such a run are not stored).
+    pub fn restarts(&self) -> usize {
+        self.restarts.load(AtomicOrdering::SeqCst)
+    }
+
+    /// One step with the restart rule of [`with_recovery`].
+    async fn step<T, A, AF>(&self, attempt: A) -> Result<T, AiError>
+    where
+        A: Fn(Instance) -> AF,
+        AF: Future<Output = Result<T, AiError>>,
+    {
+        let run = with_recovery(
+            &self.current,
+            &self.gate,
+            |i: &Instance| i.epoch,
+            &self.cancel,
+            &attempt,
+            |seen, fault| {
+                let recover = self.recover.clone();
+                async move {
+                    match recover {
+                        Some(r) => r(seen, fault).await,
+                        // No restart possible: the fault is final.
+                        None => Err(AiError::Runtime(RuntimeFailure {
+                            fault,
+                            retried: false,
+                        })),
+                    }
+                }
+            },
+        );
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(AiError::Cancelled),
+            r = run => r,
+        }
+    }
+
+    async fn template(&self, inst: &Instance, req: &ChatRequest) -> Result<String, AiError> {
         let key = serde_json::to_string(&req.messages).map_err(|e| AiError::Http(e.to_string()))?;
         let mut cache = self.templates.lock().await;
         if let Some(p) = cache.get(&key) {
             return Ok(p.clone());
         }
         self.template_calls.fetch_add(1, AtomicOrdering::Relaxed);
-        let prompt = parse_template(&self.post("/apply-template", &template_body(req)).await?)?;
+        let prompt = parse_template(
+            &self
+                .post(inst, "/apply-template", &template_body(req))
+                .await?,
+        )?;
         cache.insert(key, prompt.clone());
         Ok(prompt)
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Result<String, AiError> {
-        let resp = self
-            .http
-            .post(format!("{}{path}", self.endpoint.base_url))
-            .bearer_auth(&self.endpoint.api_key)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| AiError::Http(e.to_string()))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AiError::Http(e.to_string()))?;
+    /// One request; while it runs, the monitor's verdict (exit, hang) ends
+    /// it with a runtime fault, as does a failed transport.
+    async fn post(&self, inst: &Instance, path: &str, body: &Value) -> Result<String, AiError> {
+        let _busy = BusyGuard::new(&inst.busy);
+        let mut health = inst.health.clone();
+        let send = async {
+            let resp = self
+                .http
+                .post(format!("{}{path}", inst.endpoint.base_url))
+                .bearer_auth(&inst.endpoint.api_key)
+                .json(body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            Ok::<_, reqwest::Error>((status, text))
+        };
+        let (status, text) = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(AiError::Cancelled),
+            seen = wait_fault(&mut health) => {
+                let fault = fault_of(seen, &mut health, None).await;
+                return Err(self.runtime_error(inst, path, fault));
+            }
+            r = send => match r {
+                Ok(ok) => ok,
+                Err(e) if e.is_builder() => return Err(AiError::Http(e.to_string())),
+                Err(e) => {
+                    let seen = inst.health();
+                    let fault = fault_of(seen, &mut health, Some(transport_kind(&e))).await;
+                    return Err(self.runtime_error(inst, path, fault));
+                }
+            },
+        };
         if !status.is_success() {
             let snippet: String = text.chars().take(300).collect();
             if context_exceeded(&text) {
@@ -1997,22 +2189,52 @@ impl LlamaClient {
         }
         Ok(text)
     }
+
+    fn runtime_error(&self, inst: &Instance, path: &str, fault: RuntimeFault) -> AiError {
+        if !self.cancel.is_cancelled() {
+            crate::applog::event(
+                "anfrage",
+                &format!(
+                    "KI-Laufzeit #{}: {path} fehlgeschlagen – {}",
+                    inst.epoch,
+                    fault.kind()
+                ),
+            );
+        }
+        AiError::Runtime(RuntimeFailure {
+            fault,
+            retried: false,
+        })
+    }
+
+    async fn chat_once(&self, inst: Instance, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let prompt = full_prompt(&self.template(&inst, req).await?, req);
+        let raw = self
+            .post(&inst, "/completion", &completion_body(&prompt, req))
+            .await?;
+        Ok(assemble_answer(req, parse_completion(&raw)?))
+    }
+
+    async fn chat_n_once(
+        &self,
+        inst: Instance,
+        req: &ChatRequest,
+        n: usize,
+    ) -> Result<Vec<ChatResponse>, AiError> {
+        let prompt = full_prompt(&self.template(&inst, req).await?, req);
+        let raw = self
+            .post(&inst, "/completion", &completion_body_n(&prompt, req, n))
+            .await?;
+        Ok(parse_completions(&raw, n)?
+            .into_iter()
+            .map(|r| assemble_answer(req, r))
+            .collect())
+    }
 }
 
 impl Llm for LlamaClient {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let send = async {
-            let prompt = full_prompt(&self.template(req).await?, req);
-            let raw = self
-                .post("/completion", &completion_body(&prompt, req))
-                .await?;
-            Ok(assemble_answer(req, parse_completion(&raw)?))
-        };
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => Err(AiError::Cancelled),
-            r = send => r,
-        }
+        self.step(|inst| self.chat_once(inst, req)).await
     }
 
     async fn chat_n(&self, req: &ChatRequest, n: usize) -> Result<Vec<ChatResponse>, AiError> {
@@ -2021,21 +2243,7 @@ impl Llm for LlamaClient {
         }
         // Dropping the request on cancel closes the connection; the server
         // then stops all child slots.
-        let send = async {
-            let prompt = full_prompt(&self.template(req).await?, req);
-            let raw = self
-                .post("/completion", &completion_body_n(&prompt, req, n))
-                .await?;
-            Ok(parse_completions(&raw, n)?
-                .into_iter()
-                .map(|r| assemble_answer(req, r))
-                .collect())
-        };
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => Err(AiError::Cancelled),
-            r = send => r,
-        }
+        self.step(|inst| self.chat_n_once(inst, req, n)).await
     }
 }
 
@@ -2955,6 +3163,271 @@ mod tests {
             panic!("not killed")
         };
         assert!(matches!(info.reason, ExitReason::Hung { .. }));
+    }
+
+    fn crash() -> AiError {
+        AiError::Runtime(RuntimeFailure {
+            fault: RuntimeFault::ConnectionLost("weg".into()),
+            retried: false,
+        })
+    }
+
+    /// `with_recovery` on plain epochs: `faults` says how many attempts on
+    /// which epoch fail; counts attempts and restarts.
+    struct Scripted {
+        current: Mutex<u64>,
+        gate: tokio::sync::Mutex<()>,
+        attempts: AtomicUsize,
+        recovers: AtomicUsize,
+        cancel: CancellationToken,
+    }
+
+    impl Scripted {
+        fn new() -> Self {
+            Self {
+                current: Mutex::new(1),
+                gate: tokio::sync::Mutex::new(()),
+                attempts: AtomicUsize::new(0),
+                recovers: AtomicUsize::new(0),
+                cancel: CancellationToken::new(),
+            }
+        }
+
+        /// One step; attempts on an epoch in `bad` fail.
+        async fn step(&self, bad: &[u64]) -> Result<u64, AiError> {
+            with_recovery(
+                &self.current,
+                &self.gate,
+                |e: &u64| *e,
+                &self.cancel,
+                |epoch| async move {
+                    self.attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if bad.contains(&epoch) {
+                        Err(crash())
+                    } else {
+                        Ok(epoch)
+                    }
+                },
+                |seen, _fault| async move {
+                    self.recovers.fetch_add(1, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(seen + 1)
+                },
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn one_fault_one_restart_two_attempts() {
+        let s = Scripted::new();
+        assert_eq!(s.step(&[1]).await.unwrap(), 2);
+        assert_eq!(s.attempts.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn second_fault_in_the_same_step_is_final() {
+        let s = Scripted::new();
+        let e = s.step(&[1, 2]).await.unwrap_err();
+        match &e {
+            AiError::Runtime(f) => assert!(f.retried),
+            other => panic!("{other:?}"),
+        }
+        assert!(e.ends_run());
+        assert!(e.to_string().contains("ohne Erfolg"), "{e}");
+        // Exactly one repetition, no loop.
+        assert_eq!(s.attempts.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_steps_share_one_restart() {
+        let s = Scripted::new();
+        let rs = futures_util::future::join_all((0..3).map(|_| s.step(&[1]))).await;
+        assert!(rs.iter().all(|r| r.as_ref().unwrap() == &2), "{rs:?}");
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(s.attempts.load(AtomicOrdering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn restart_budget_is_per_step() {
+        let s = Scripted::new();
+        assert_eq!(s.step(&[1]).await.unwrap(), 2);
+        // A later step: the new instance breaks, too – again one restart.
+        assert_eq!(s.step(&[1, 2]).await.unwrap(), 3);
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn stopped_runtime_is_not_restarted_and_cancel_wins() {
+        let s = Scripted::new();
+        let r: Result<(), AiError> = with_recovery(
+            &s.current,
+            &s.gate,
+            |e: &u64| *e,
+            &s.cancel,
+            |_| async {
+                Err(AiError::Runtime(RuntimeFailure {
+                    fault: RuntimeFault::Stopped,
+                    retried: false,
+                }))
+            },
+            |_, _| async { panic!("no restart") },
+        )
+        .await;
+        assert!(matches!(r, Err(AiError::Runtime(f)) if !f.retried));
+        // Cancelled while the restart runs.
+        let s = Scripted::new();
+        let c = s.cancel.clone();
+        let r: Result<u64, AiError> = with_recovery(
+            &s.current,
+            &s.gate,
+            |e: &u64| *e,
+            &s.cancel,
+            |_| async { Err(crash()) },
+            |_, _| async move {
+                c.cancel();
+                std::future::pending::<Result<u64, AiError>>().await
+            },
+        )
+        .await;
+        assert!(matches!(r, Err(AiError::Cancelled)));
+        // A fault after a cancel is reported as cancel.
+        let s = Scripted::new();
+        s.cancel.cancel();
+        let r: Result<u64, AiError> = with_recovery(
+            &s.current,
+            &s.gate,
+            |e: &u64| *e,
+            &s.cancel,
+            |_| async { Err(crash()) },
+            |_, _| async { panic!("no restart") },
+        )
+        .await;
+        assert!(matches!(r, Err(AiError::Cancelled)));
+    }
+
+    /// A llama-server stand-in that resets every connection.
+    async fn resetting_server() -> std::net::SocketAddr {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                #[allow(deprecated)] // blocking is fine here: linger 0
+                let _ = sock.set_linger(Some(Duration::ZERO));
+                drop(sock);
+            }
+        });
+        addr
+    }
+
+    fn endpoint(addr: std::net::SocketAddr) -> Endpoint {
+        Endpoint {
+            base_url: format!("http://{addr}"),
+            api_key: "k".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn client_restarts_once_and_repeats_the_step() {
+        let broken = resetting_server().await;
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        let good = fake_server(counts.clone()).await;
+        let recovers = Arc::new(AtomicUsize::new(0));
+        let n = recovers.clone();
+        let recover: RecoverFn = Arc::new(move |seen, fault| {
+            n.fetch_add(1, AtomicOrdering::SeqCst);
+            assert!(
+                matches!(fault, RuntimeFault::ConnectionLost(_)),
+                "{fault:?}"
+            );
+            Box::pin(async move {
+                let mut i = Instance::detached(endpoint(good));
+                i.epoch = seen + 1;
+                Ok(i)
+            })
+        });
+        let client = LlamaClient::build(
+            Instance::detached(endpoint(broken)),
+            Some(recover),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let rs = client.chat_n(&plain_request(), 3).await.unwrap();
+        assert_eq!(rs.len(), 3);
+        assert_eq!(recovers.load(AtomicOrdering::SeqCst), 1);
+        // The next step goes to the new instance directly.
+        client.chat(&plain_request()).await.unwrap();
+        assert_eq!(recovers.load(AtomicOrdering::SeqCst), 1);
+        let c = counts.lock().unwrap().clone();
+        assert_eq!(c.get("/completion"), Some(&2), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn client_without_restart_reports_the_fault() {
+        let broken = resetting_server().await;
+        let client = LlamaClient::new(endpoint(broken), CancellationToken::new()).unwrap();
+        let e = client.chat(&plain_request()).await.unwrap_err();
+        assert!(
+            matches!(&e, AiError::Runtime(f) if matches!(f.fault, RuntimeFault::ConnectionLost(_))),
+            "{e:?}"
+        );
+        // Nothing listens: unreachable.
+        let port = free_port().unwrap();
+        let client = LlamaClient::new(
+            Endpoint {
+                base_url: format!("http://127.0.0.1:{port}"),
+                api_key: "k".into(),
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let e = client.chat(&plain_request()).await.unwrap_err();
+        assert!(
+            matches!(&e, AiError::Runtime(f) if f.fault == RuntimeFault::Unreachable),
+            "{e:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_ends_when_the_monitored_server_dies() {
+        // The server accepts but never answers; its process is killed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut keep = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                keep.push(sock);
+            }
+        });
+        let (running, pid) = supervised_sleep(REAL_TIMING);
+        let mut instance = running.instance.clone();
+        instance.endpoint = endpoint(addr);
+        let client = LlamaClient::build(instance.clone(), None, CancellationToken::new()).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // SAFETY: plain syscall on our own child process.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        });
+        let e = tokio::time::timeout(Duration::from_secs(5), client.chat(&plain_request()))
+            .await
+            .expect("the monitor ends the request")
+            .unwrap_err();
+        assert!(
+            matches!(&e, AiError::Runtime(f) if matches!(f.fault, RuntimeFault::Crashed { signal: Some(9), .. })),
+            "{e:?}"
+        );
+        // The busy counter is back at 0.
+        assert_eq!(instance.busy.load(AtomicOrdering::SeqCst), 0);
+        drop(running);
     }
 
     #[test]

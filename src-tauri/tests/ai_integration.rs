@@ -62,21 +62,24 @@ async fn llama_server_answers_with_json_schema() {
     let again = llama::ensure_running(&model(), 4, ChatTemplate::FromModel, &cancel, |_| {})
         .await
         .unwrap();
-    assert_eq!(again.base_url, endpoint.base_url);
+    assert_eq!(again.endpoint.base_url, endpoint.endpoint.base_url);
 
     // Without the API key the server refuses.
     let resp = reqwest::Client::builder()
         .no_proxy()
         .build()
         .unwrap()
-        .post(format!("{}/v1/chat/completions", endpoint.base_url))
+        .post(format!(
+            "{}/v1/chat/completions",
+            endpoint.endpoint.base_url
+        ))
         .json(&serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 401);
 
-    let client = LlamaClient::new(endpoint, cancel.clone()).unwrap();
+    let client = LlamaClient::new(endpoint.endpoint, cancel.clone()).unwrap();
     let schema = serde_json::json!({
         "type": "object",
         "properties": { "inputs": { "type": "array", "maxItems": 3, "items": { "type": "string" } } },
@@ -115,7 +118,7 @@ async fn llama_server_answers_with_json_schema() {
     let endpoint = llama::ensure_running(&model(), 4, ChatTemplate::FromModel, &cancel2, |_| {})
         .await
         .unwrap();
-    let client = LlamaClient::new(endpoint, cancel2.clone()).unwrap();
+    let client = LlamaClient::new(endpoint.endpoint, cancel2.clone()).unwrap();
     let c = cancel2.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -150,7 +153,7 @@ async fn llama_server_answers_with_json_schema() {
     let endpoint = llama::ensure_running(&model(), 4, ChatTemplate::FromModel, &cancel3, |_| {})
         .await
         .unwrap();
-    let client = LlamaClient::new(endpoint, cancel3).unwrap();
+    let client = LlamaClient::new(endpoint.endpoint, cancel3).unwrap();
     let req = ChatRequest {
         messages: vec![ChatMessage::user("Print 42 in Python.")],
         temperature: 0.7,
@@ -213,7 +216,8 @@ async fn llama_server_hardening() {
 
     let from_model = llama::ensure_running(&model(), 1, ChatTemplate::FromModel, &cancel, |_| {})
         .await
-        .expect("llama-server starten");
+        .expect("llama-server starten")
+        .endpoint;
     let file_template = props(&from_model).await["chat_template"]
         .as_str()
         .unwrap()
@@ -270,7 +274,8 @@ async fn llama_server_hardening() {
     // Unverified model: built-in ChatML, not the file's template.
     let builtin = llama::ensure_running(&model(), 1, ChatTemplate::BuiltinChatml, &cancel, |_| {})
         .await
-        .expect("llama-server mit eingebautem Template");
+        .expect("llama-server mit eingebautem Template")
+        .endpoint;
     assert_ne!(builtin.base_url, from_model.base_url, "neu gestartet");
     let template = props(&builtin).await["chat_template"]
         .as_str()
@@ -389,7 +394,7 @@ async fn pipeline_on_sample_tasks() {
     )
     .await
     .expect("llama-server starten");
-    let llm = LlamaClient::new(endpoint, cancel.clone()).unwrap();
+    let llm = LlamaClient::new(endpoint.endpoint, cancel.clone()).unwrap();
     let exec = SandboxExecutor::connect(cancel.clone(), |m| eprintln!("{m}"))
         .await
         .expect("Engine");
