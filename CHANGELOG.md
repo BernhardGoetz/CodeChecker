@@ -46,6 +46,19 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 - Das Modell zu löschen oder zu importieren, während die KI arbeitet, beendet die
   KI-Laufzeit mit „Die KI-Laufzeit wurde beendet.“, ohne Neustart; die App wartet dabei
   bis zu 5 Sekunden, bis die Laufzeit die Modelldatei freigegeben hat.
+- Bricht nur die Verbindung zur KI-Laufzeit ab, während sie weiterläuft und antwortet,
+  wird sie nicht neu gestartet; der Schritt wird einmal wiederholt. Verbindungen zur
+  KI-Laufzeit werden nicht mehr offen gehalten und wiederverwendet.
+- Beim Laden des Modells (Start und Neustart) wartet die App, solange die KI-Laufzeit
+  „Modell wird geladen“ meldet, bis zu 10 Minuten; ohne jede Antwort bricht sie wie
+  bisher nach 2 Minuten ab. Während eines Neustarts zeigt sie die Ladezeit an.
+- Scheitert ein Neustart, versuchen gleichzeitig wartende Schritte ihn nicht erneut.
+- Die Meldungen von llama-server werden auch nach Zeichen weitergelesen, die kein
+  gültiges UTF-8 sind (bisher endete das Mitschreiben dort).
+- Lässt sich die Logdatei nicht rotieren (weder verschieben noch leeren), schreibt die
+  App bis zum nächsten Start nicht weiter hinein, statt sie wachsen zu lassen. Unter
+  Windows wird der Benutzerordner unabhängig von der Groß-/Kleinschreibung
+  unkenntlich gemacht.
 
 ### Hinweis zum Update
 

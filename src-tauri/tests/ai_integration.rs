@@ -280,7 +280,10 @@ async fn killed_runtime_is_restarted_once_per_step() {
         let dir = dir.clone();
         async move {
             let a = kill_server_later(dir.clone(), None, std::time::Duration::from_secs(3)).await;
-            kill_server_later(dir, Some(a), std::time::Duration::from_secs(3)).await
+            // After the restart has loaded the model (a few seconds), during
+            // the repeated request; a kill while it still loads would end
+            // the step as a failed start instead.
+            kill_server_later(dir, Some(a), std::time::Duration::from_secs(12)).await
         }
     });
     let r = client.chat(&req).await;
@@ -300,6 +303,93 @@ async fn killed_runtime_is_restarted_once_per_step() {
     assert!(!log.contains("prime"), "Prompt im Log");
     assert!(!log.contains("def "), "Antwort im Log");
     assert!(log.contains("[neustart]") && log.contains("Signal 9"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A broken connection to a healthy runtime (W1): the request fails with
+/// "connection lost" while the process runs and `/health` answers. The
+/// step is repeated on the same server; nothing is restarted. Run it on
+/// its own (`cargo test … lost_connection`): the log file is the first
+/// test's of the process.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "benötigt llama-server (CODE_PRUEFER_LLAMA_SERVER) und ein GGUF-Modell (CODE_PRUEFER_TEST_MODEL)"]
+async fn lost_connection_to_a_healthy_runtime_does_not_restart_it() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    let dir = std::env::temp_dir().join(format!("cp-lost-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The log stays where the first test of this process put it.
+    code_pruefer_lib::applog::init(dir.join("logs"));
+    let log_file =
+        code_pruefer_lib::applog::log_file(&code_pruefer_lib::applog::log_dir().unwrap());
+    const MARK: &str = "Test: Verbindungsabbruch";
+    code_pruefer_lib::applog::event("test", MARK);
+    llama::init_state_dir(dir.clone());
+    let cancel = CancellationToken::new();
+    let spec = llama::ServerSpec {
+        model: model(),
+        parallel: 1,
+        template: ChatTemplate::FromModel,
+    };
+    let instance = llama::ensure_running(&spec.model, 1, spec.template, &cancel, |_| {})
+        .await
+        .expect("llama-server starten");
+    let pid = server_pid(&dir);
+    // The first request goes to a stub that resets the connection, like
+    // a connection the server closed just before it was reused.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            #[allow(deprecated)]
+            let _ = sock.set_linger(Some(std::time::Duration::ZERO));
+            drop(sock);
+        }
+    });
+    let mut broken = instance.clone();
+    broken.endpoint.base_url = format!("http://{addr}");
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let n = notices.clone();
+    let client = LlamaClient::supervised(broken, spec, cancel.clone(), move |m| {
+        eprintln!("Hinweis: {m}");
+        n.lock().unwrap().push(m);
+    })
+    .unwrap();
+    let req = ChatRequest {
+        messages: vec![ChatMessage::user("Say hello.")],
+        temperature: 0.2,
+        max_tokens: 20,
+        json_schema: None,
+        seed: Some(1),
+        prefill: None,
+        stop: Vec::new(),
+    };
+    let started = Instant::now();
+    let r = client.chat(&req).await;
+    eprintln!(
+        "Nach Verbindungsabbruch: {:?} in {:.1} s",
+        r.as_ref().map(|a| a.completion_tokens),
+        started.elapsed().as_secs_f64()
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(client.restarts(), 0);
+    assert_eq!(server_pid(&dir), pid, "kein Neustart");
+    assert!(!notices
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m == llama::RESTART_NOTICE));
+    // The next step goes to the real server directly.
+    assert!(client.chat(&req).await.is_ok());
+    llama::shutdown().await;
+    let all = std::fs::read_to_string(&log_file).unwrap();
+    let log = &all[all.rfind(MARK).unwrap()..];
+    eprintln!("--- ki-laufzeit.log ---\n{log}");
+    assert!(log.contains("kein Neustart"));
+    assert!(!log.contains("– Neustart"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

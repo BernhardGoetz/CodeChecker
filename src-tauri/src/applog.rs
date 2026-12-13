@@ -99,11 +99,8 @@ pub fn redact_with(line: &str, secrets: &[String], home: Option<&str>) -> String
         s = s.replace(secret.as_str(), "***");
     }
     if let Some(h) = home.filter(|h| h.len() > 1) {
-        s = s.replace(h, "~");
-        // Windows paths also appear with forward slashes.
-        if h.contains('\\') {
-            s = s.replace(&h.replace('\\', "/"), "~");
-        }
+        // Windows paths are case-insensitive (`C:\Users\Anna`, `c:\users\anna`).
+        s = replace_home(&s, h, cfg!(windows));
     }
     let cleaned: String = s
         .chars()
@@ -118,6 +115,41 @@ pub fn redact_with(line: &str, secrets: &[String], home: Option<&str>) -> String
     } else {
         trimmed.to_string()
     }
+}
+
+/// Replaces `home` (and, for a Windows path, its spelling with forward
+/// slashes) with `~`; `ignore_case`: ASCII letters in any case. Pure.
+fn replace_home(s: &str, home: &str, ignore_case: bool) -> String {
+    let mut out = replace_ci(s, home, ignore_case);
+    if home.contains('\\') {
+        out = replace_ci(&out, &home.replace('\\', "/"), ignore_case);
+    }
+    out
+}
+
+fn replace_ci(s: &str, pat: &str, ignore_case: bool) -> String {
+    if !ignore_case {
+        return s.replace(pat, "~");
+    }
+    let (b, p) = (s.as_bytes(), pat.as_bytes());
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        // Non-ASCII bytes must be equal, so a match starting on a character
+        // boundary also ends on one.
+        if s.is_char_boundary(i)
+            && b.len() - i >= p.len()
+            && b[i..i + p.len()].eq_ignore_ascii_case(p)
+        {
+            out.push('~');
+            i += p.len();
+        } else {
+            let c = s[i..].chars().next().unwrap_or_default();
+            out.push(c);
+            i += c.len_utf8().max(1);
+        }
+    }
+    out
 }
 
 fn timestamp() -> String {
@@ -149,6 +181,13 @@ pub struct RotatingFile {
     max_bytes: u64,
     file: Option<File>,
     size: u64,
+    /// Rotation failed (file neither moved nor emptied): nothing more is
+    /// written until the app is started again, so the file cannot grow
+    /// without limit.
+    stuck: bool,
+    /// Tests: emptying the file fails (like a file locked on Windows).
+    #[cfg(test)]
+    no_truncate: bool,
 }
 
 impl RotatingFile {
@@ -158,6 +197,9 @@ impl RotatingFile {
             max_bytes,
             file: None,
             size: 0,
+            stuck: false,
+            #[cfg(test)]
+            no_truncate: false,
         }
     }
 
@@ -184,27 +226,41 @@ impl RotatingFile {
     }
 
     /// Moves the file to `<name>.1`; if that fails (Windows: file opened
-    /// by another program), the file is emptied instead.
+    /// by another program), the file is emptied instead; if that fails,
+    /// too, writing stops ([`RotatingFile::stuck`]).
     fn rotate(&mut self) {
         self.file = None;
         let old = self.old_path();
         let _ = std::fs::remove_file(&old);
-        if std::fs::rename(&self.path, &old).is_err() {
-            if let Ok(f) = OpenOptions::new().write(true).open(&self.path) {
-                let _ = f.set_len(0);
-            }
+        if std::fs::rename(&self.path, &old).is_err() && !self.truncate() {
+            self.stuck = true;
         }
         self.size = 0;
+    }
+
+    fn truncate(&self) -> bool {
+        #[cfg(test)]
+        if self.no_truncate {
+            return false;
+        }
+        OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .and_then(|f| f.set_len(0))
+            .is_ok()
     }
 
     /// Writes one line; errors are ignored (logging must never fail the
     /// app).
     pub fn write_line(&mut self, line: &str) {
-        if self.open().is_none() {
+        if self.stuck || self.open().is_none() {
             return;
         }
         if self.size > 0 && self.size + line.len() as u64 > self.max_bytes {
             self.rotate();
+            if self.stuck {
+                return;
+            }
         }
         if let Some(f) = self.open() {
             if f.write_all(line.as_bytes()).is_ok() {
@@ -281,6 +337,40 @@ mod tests {
         g.write_line("neu\n");
         assert!(std::fs::read_to_string(&path).unwrap().ends_with("neu\n"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_rotation_stops_writing_instead_of_growing() {
+        let dir = temp_dir("stuck");
+        let path = log_file(&dir);
+        // `<name>.1` is a non-empty folder: the file cannot be moved there.
+        std::fs::create_dir_all(dir.join(format!("{FILE_NAME}.1")).join("x")).unwrap();
+        let mut f = RotatingFile::new(path.clone(), 100);
+        // Emptying fails, too (Windows: opened by another program).
+        f.no_truncate = true;
+        for i in 0..50 {
+            f.write_line(&format!("zeile {i:02} {}\n", "x".repeat(20)));
+        }
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(len <= 100, "{len}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn home_is_matched_case_insensitively_only_when_asked() {
+        let s = r"C:\USERS\anna\x und c:/users/Anna/y und /home/Anna";
+        assert_eq!(
+            replace_home(s, r"C:\Users\Anna", true),
+            r"~\x und ~/y und /home/Anna"
+        );
+        assert_eq!(replace_home(s, r"C:\Users\Anna", false), s);
+        // Non-ASCII letters must match exactly; nothing is cut apart.
+        assert_eq!(replace_home("/Home/Jörg/a", "/home/jörg", true), "~/a");
+        assert_eq!(
+            replace_home("/Home/JÖrg/a", "/home/jörg", true),
+            "/Home/JÖrg/a"
+        );
+        assert_eq!(replace_home("äb", "b", true), "ä~");
     }
 
     #[test]

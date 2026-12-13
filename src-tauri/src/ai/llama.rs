@@ -63,9 +63,23 @@ pub const CACHE_RAM_MIB: u32 = 1024;
 pub fn server_slots(solutions: usize) -> usize {
     solutions.clamp(1, MAX_PARALLEL_REQUESTS)
 }
-/// Loading a 7B model from a slow disk can take a while.
+/// llama-server opens its HTTP port before it loads the model and answers
+/// `/health` with 503 ("Loading model") meanwhile (b11700
+/// tools/server/server.cpp, server-http.cpp). No answer at all for this
+/// long while the process lives: it is broken, the start is given up.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper limit while it answers "loading": a 7B model (about 4.7 GB) read
+/// cold from a slow disk, or after a crash for lack of memory while the
+/// system still swaps, can take several minutes (20 MB/s: about 4 min).
+const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const HEALTH_INTERVAL: Duration = Duration::from_millis(300);
+
+/// Whether to give up waiting for the model to load: after
+/// [`LOAD_TIMEOUT`], or after [`HEALTH_TIMEOUT`] without any "loading"
+/// answer (`silent`: since the last one, or since the start). Pure.
+fn load_gives_up(waited: Duration, silent: Duration) -> bool {
+    waited >= LOAD_TIMEOUT || silent >= HEALTH_TIMEOUT
+}
 /// Lines of server log kept for error messages.
 const STDERR_LINES: usize = 40;
 /// Windows `STATUS_DLL_NOT_FOUND` (0xC0000135) as exit code.
@@ -827,10 +841,19 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Client for requests to the model: only the connection is limited in
 /// time; a long answer is not an error (hangs are found by the monitor).
+///
+/// No idle connections are kept: llama-server (cpp-httplib) closes an idle
+/// keep-alive connection after about 5 s and after 100 requests, reqwest
+/// keeps it for 90 s; a request on a connection the server just closed
+/// breaks ("connection closed before message completed") and would count
+/// as a runtime fault. A new connection to 127.0.0.1 costs well under a
+/// millisecond, an answer seconds; a shorter idle timeout would still race
+/// with the server's request limit.
 fn local_http() -> Result<reqwest::Client, AiError> {
     reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| AiError::Http(e.to_string()))
 }
@@ -1098,6 +1121,24 @@ fn args_for_log(args: &[String]) -> String {
     out.join(" ")
 }
 
+/// Reads lines until the end of the stream; bytes that are not UTF-8
+/// (model metadata, a foreign code page) are replaced, never a reason to
+/// stop reading (the pipe must stay drained).
+async fn drain_lines(stream: impl tokio::io::AsyncRead + Unpin, mut on_line: impl FnMut(String)) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                on_line(line.trim_end_matches(['\n', '\r']).to_string());
+            }
+        }
+    }
+}
+
 /// Spawns llama-server, waits for `/health` and checks that the answering
 /// server is ours (alias via authenticated `/v1/models`).
 async fn start_server(
@@ -1172,18 +1213,15 @@ async fn start_server(
     if let Some(stderr) = child.stderr.take() {
         let log = log.clone();
         // Must keep draining stderr, or the server blocks on a full pipe.
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                crate::applog::server_line(epoch, &line);
-                if let Ok(mut l) = log.lock() {
-                    if l.len() >= STDERR_LINES {
-                        l.pop_front();
-                    }
-                    l.push_back(line);
+        tokio::spawn(drain_lines(stderr, move |line| {
+            crate::applog::server_line(epoch, &line);
+            if let Ok(mut l) = log.lock() {
+                if l.len() >= STDERR_LINES {
+                    l.pop_front();
                 }
+                l.push_back(line);
             }
-        });
+        }));
     }
     let log_tail = || {
         log.lock()
@@ -1203,6 +1241,8 @@ async fn start_server(
     };
     let http = probe_http(Duration::from_secs(2))?;
     let started = Instant::now();
+    // Last "loading" answer (503) of `/health`.
+    let mut answered = started;
     loop {
         if cancel.is_cancelled() {
             let _ = child.kill().await;
@@ -1228,6 +1268,9 @@ async fn start_server(
             .send()
             .await
         {
+            if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                answered = Instant::now();
+            }
             if resp.status().is_success() {
                 if let Err(e) = verify_identity(&http, &endpoint, &config.alias, &mut child).await {
                     let _ = child.kill().await;
@@ -1252,9 +1295,13 @@ async fn start_server(
             }
         }
         let waited = started.elapsed();
-        if waited >= HEALTH_TIMEOUT {
+        if load_gives_up(waited, answered.elapsed()) {
             let _ = child.kill().await;
-            abandon(&format!("nach {} s nicht geladen", waited.as_secs()));
+            abandon(&format!(
+                "nach {} s nicht geladen (letzte Antwort vor {} s)",
+                waited.as_secs(),
+                answered.elapsed().as_secs()
+            ));
             return Err(AiError::Start(format!(
                 "Das Modell wurde nach {} s noch nicht geladen.\n{}",
                 waited.as_secs(),
@@ -1300,24 +1347,71 @@ async fn verify_identity(
     Ok(())
 }
 
-/// After a runtime fault seen on instance `seen_epoch`: returns a running
+/// After a runtime fault seen on instance `seen`: returns a running
 /// server for `spec`. If another request already restarted it (newer
-/// epoch, alive), that one is used; else the old one is ended (if still
-/// there) and a new one started. Serialised by the `SERVER` lock, so
-/// requests that saw the same fault share one restart.
+/// epoch, alive), that one is used. If the app stopped `seen` on purpose
+/// (model deleted or imported, app exit), nothing is started
+/// ([`RuntimeFault::Stopped`]). If `seen` still runs and `/health` answers
+/// (a broken connection, not a broken server), it is kept. Else the old
+/// one is ended (if still there) and a new one started; `on_status` gets
+/// [`RESTART_NOTICE`] and the loading progress. Serialised by the `SERVER`
+/// lock, so requests that saw the same fault share one restart.
 pub async fn recover(
     spec: &ServerSpec,
-    seen_epoch: u64,
+    seen: &Instance,
     fault: &RuntimeFault,
     cancel: &CancellationToken,
     mut on_status: impl FnMut(String),
 ) -> Result<Instance, AiError> {
+    let seen_epoch = seen.epoch;
     let mut guard = SERVER.lock().await;
     if let Some(r) = guard.as_ref() {
         if r.instance.epoch > seen_epoch && r.instance.alive() && r.spec == *spec {
             return Ok(r.instance.clone());
         }
     }
+    let in_slot = guard
+        .as_ref()
+        .is_some_and(|r| r.instance.epoch == seen_epoch);
+    if !in_slot && seen.alive() {
+        // Taken out by `shutdown` or another start: it is being ended.
+        let mut health = seen.health.clone();
+        let _ = wait_exit(&mut health, STOP_WAIT).await;
+    }
+    if let ServerHealth::Exited(e) = seen.health() {
+        if e.reason == ExitReason::Stopped {
+            crate::applog::event(
+                "neustart",
+                &format!("KI-Laufzeit #{seen_epoch} wurde von der App beendet – kein Neustart"),
+            );
+            return Err(AiError::Runtime(RuntimeFailure {
+                fault: RuntimeFault::Stopped,
+                retried: false,
+            }));
+        }
+    }
+    if let Some(r) = guard.as_ref() {
+        if in_slot && r.spec == *spec && r.instance.alive() {
+            let http = probe_http(REUSE_HEALTH_TIMEOUT)?;
+            match probe_health(&http, &r.instance.endpoint).await {
+                Ok(()) => {
+                    crate::applog::event(
+                        "neustart",
+                        &format!(
+                            "KI-Laufzeit #{seen_epoch}: {} – sie läuft und antwortet, kein Neustart",
+                            fault.kind()
+                        ),
+                    );
+                    return Ok(r.instance.clone());
+                }
+                Err(why) => crate::applog::event(
+                    "neustart",
+                    &format!("KI-Laufzeit #{seen_epoch}: /health fehlgeschlagen ({why})"),
+                ),
+            }
+        }
+    }
+    on_status(RESTART_NOTICE.to_string());
     crate::applog::event(
         "neustart",
         &format!(
@@ -1328,7 +1422,8 @@ pub async fn recover(
     if let Some(old) = guard.take() {
         stop(old, ExitReason::Restarted).await;
     }
-    let r = start_locked(&mut guard, spec, cancel, &mut on_status).await;
+    let mut progress = |m: String| on_status(format!("Neustart der KI-Laufzeit: {m}"));
+    let r = start_locked(&mut guard, spec, cancel, &mut progress).await;
     match &r {
         Ok(i) => crate::applog::event(
             "neustart",
@@ -1357,7 +1452,7 @@ pub async fn warm_up(cancel: &CancellationToken) -> Result<bool, AiError> {
         if let Some(r) = guard.as_ref() {
             if r.instance.alive()
                 && r.spec.model == model.path
-                && r.spec.parallel == model.server_slots()
+                && r.spec.parallel == model.server_slots().max(1)
                 && r.spec.template == model.chat_template()
             {
                 return Ok(false);
@@ -1683,20 +1778,23 @@ async fn probe_loop(
     }
 }
 
-/// Before a running server is used again: `/health` (2 s) must answer,
-/// and `/slots` (5 s) too unless requests are running – then `/slots` may
-/// wait for a batch of another operation, and the monitor judges it.
+/// Before a running server is used again: `/health` (2 s) and `/slots`
+/// (5 s) must answer. While requests run, neither is judged with a short
+/// limit (a busy server may answer slowly; `/slots` waits for a batch of
+/// another operation): the process must be alive (checked by the caller),
+/// the monitor judges hangs.
 async fn reuse_check(instance: &Instance) -> Result<(), String> {
+    if instance.busy.load(AtomicOrdering::SeqCst) > 0 {
+        return Ok(());
+    }
     let http = probe_http(REUSE_HEALTH_TIMEOUT).map_err(|e| e.to_string())?;
     probe_health(&http, &instance.endpoint)
         .await
         .map_err(|why| format!("/health: {why}"))?;
-    if instance.busy.load(AtomicOrdering::SeqCst) == 0 {
-        let http = probe_http(REUSE_SLOTS_TIMEOUT).map_err(|e| e.to_string())?;
-        probe_slots(&http, &instance.endpoint)
-            .await
-            .map_err(|why| format!("/slots: {why}"))?;
-    }
+    let http = probe_http(REUSE_SLOTS_TIMEOUT).map_err(|e| e.to_string())?;
+    probe_slots(&http, &instance.endpoint)
+        .await
+        .map_err(|why| format!("/slots: {why}"))?;
     Ok(())
 }
 
@@ -1942,15 +2040,22 @@ pub fn parse_completions(raw: &str, n: usize) -> Result<Vec<ChatResponse>, AiErr
 pub const RESTART_NOTICE: &str =
     "Die KI-Laufzeit wurde neu gestartet; der letzte Schritt wird einmal wiederholt …";
 
+/// Steps that saw a fault wait here for the (shared) restart; holds the
+/// last failed restart (epoch of the instance it replaced, its error), so
+/// the waiting steps take that result instead of trying again.
+pub type RecoveryGate = tokio::sync::Mutex<Option<(u64, AiError)>>;
+
 /// Runs one step (`attempt`) on the current instance. After a runtime
-/// fault the step is repeated once on a restarted instance; a second
-/// runtime fault in the same step is final (`retried: true`). Steps that
-/// see the same fault share one restart: under `gate`, a step whose
-/// instance is already outdated (newer epoch in `current`) only takes the
-/// new one. A cancel wins at any point.
+/// fault the step is repeated once on the instance `recover` returns (a
+/// restarted one, or the same one if it still works); a second runtime
+/// fault in the same step is final (`retried: true`). Steps that see the
+/// same fault share one restart: under `gate`, a step whose instance is
+/// already outdated (newer epoch in `current`) only takes the new one, and
+/// a failed restart for its instance is its result, too. A cancel wins at
+/// any point.
 pub async fn with_recovery<I, T, A, AF, R, RF>(
     current: &Mutex<I>,
-    gate: &tokio::sync::Mutex<()>,
+    gate: &RecoveryGate,
     epoch_of: impl Fn(&I) -> u64,
     cancel: &CancellationToken,
     attempt: A,
@@ -1960,19 +2065,19 @@ where
     I: Clone,
     A: Fn(I) -> AF,
     AF: Future<Output = Result<T, AiError>>,
-    R: FnOnce(u64, RuntimeFault) -> RF,
+    R: FnOnce(I, RuntimeFault) -> RF,
     RF: Future<Output = Result<I, AiError>>,
 {
     let snapshot = || current.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let first = snapshot();
     let seen = epoch_of(&first);
-    let fault = match attempt(first).await {
+    let fault = match attempt(first.clone()).await {
         Err(AiError::Runtime(f)) if f.fault.retriable() && !cancel.is_cancelled() => f.fault,
         Err(AiError::Runtime(_)) if cancel.is_cancelled() => return Err(AiError::Cancelled),
         other => return other,
     };
     let next = {
-        let _gate = tokio::select! {
+        let mut failed = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(AiError::Cancelled),
             g = gate.lock() => g,
@@ -1980,11 +2085,20 @@ where
         let now = snapshot();
         if epoch_of(&now) > seen {
             now
+        } else if let Some((_, e)) = failed.as_ref().filter(|(epoch, _)| *epoch == seen) {
+            return Err(e.clone());
         } else {
             let fresh = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(AiError::Cancelled),
-                r = recover(seen, fault) => r?,
+                r = recover(first, fault) => match r {
+                    Ok(i) => i,
+                    Err(AiError::Cancelled) => return Err(AiError::Cancelled),
+                    Err(e) => {
+                        *failed = Some((seen, e.clone()));
+                        return Err(e);
+                    }
+                },
             };
             *current.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
             fresh
@@ -2001,7 +2115,10 @@ where
 }
 
 type RecoverFn = Arc<
-    dyn Fn(u64, RuntimeFault) -> futures_util::future::BoxFuture<'static, Result<Instance, AiError>>
+    dyn Fn(
+            Instance,
+            RuntimeFault,
+        ) -> futures_util::future::BoxFuture<'static, Result<Instance, AiError>>
         + Send
         + Sync,
 >;
@@ -2012,7 +2129,7 @@ pub struct LlamaClient {
     /// The instance requests go to (replaced after a restart).
     current: Mutex<Instance>,
     /// Steps that saw a fault wait here for the (shared) restart.
-    gate: tokio::sync::Mutex<()>,
+    gate: RecoveryGate,
     /// Restarts the runtime (supervised clients only).
     recover: Option<RecoverFn>,
     cancel: CancellationToken,
@@ -2053,9 +2170,10 @@ impl LlamaClient {
             let notice = notice.clone();
             let counter = counter.clone();
             Box::pin(async move {
-                notice(RESTART_NOTICE.to_string());
-                let r = recover(&spec, seen, &fault, &token, |_| {}).await;
-                if r.is_ok() {
+                let seen_epoch = seen.epoch;
+                let r = recover(&spec, &seen, &fault, &token, |m| notice(m)).await;
+                // The same instance back: it still worked, no restart.
+                if r.as_ref().is_ok_and(|i| i.epoch != seen_epoch) {
                     counter.fetch_add(1, AtomicOrdering::SeqCst);
                 }
                 r
@@ -2074,7 +2192,7 @@ impl LlamaClient {
         Ok(Self {
             http: local_http()?,
             current: Mutex::new(instance),
-            gate: tokio::sync::Mutex::new(()),
+            gate: tokio::sync::Mutex::new(None),
             recover,
             cancel,
             templates: tokio::sync::Mutex::new(HashMap::new()),
@@ -3177,7 +3295,7 @@ mod tests {
     /// which epoch fail; counts attempts and restarts.
     struct Scripted {
         current: Mutex<u64>,
-        gate: tokio::sync::Mutex<()>,
+        gate: RecoveryGate,
         attempts: AtomicUsize,
         recovers: AtomicUsize,
         cancel: CancellationToken,
@@ -3187,7 +3305,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 current: Mutex::new(1),
-                gate: tokio::sync::Mutex::new(()),
+                gate: tokio::sync::Mutex::new(None),
                 attempts: AtomicUsize::new(0),
                 recovers: AtomicUsize::new(0),
                 cancel: CancellationToken::new(),
@@ -3349,7 +3467,7 @@ mod tests {
             );
             Box::pin(async move {
                 let mut i = Instance::detached(endpoint(good));
-                i.epoch = seen + 1;
+                i.epoch = seen.epoch + 1;
                 Ok(i)
             })
         });
@@ -3522,5 +3640,155 @@ mod tests {
         // A cold cache reports 0, not "unknown".
         let r = parse_completion(r#"{"content":"x","timings":{"cache_n":0}}"#).unwrap();
         assert_eq!(r.cached_tokens, Some(0));
+    }
+
+    /// A server that keeps connections open (HTTP/1.1 keep-alive) and
+    /// counts accepted connections.
+    async fn keep_alive_server(accepts: Arc<AtomicUsize>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                accepts.fetch_add(1, AtomicOrdering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buf.drain(..end + 4);
+                            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn requests_to_the_runtime_never_reuse_idle_connections() {
+        // llama-server (cpp-httplib) closes idle keep-alive connections
+        // after about 5 s; a reused one then breaks mid-request.
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let addr = keep_alive_server(accepts.clone()).await;
+        let http = local_http().unwrap();
+        for _ in 0..2 {
+            let r = http.get(format!("http://{addr}/x")).send().await.unwrap();
+            assert_eq!(r.text().await.unwrap(), "ok");
+        }
+        assert_eq!(accepts.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn reuse_check_while_busy_relies_on_the_process_state() {
+        // Nothing listens: /health fails. While requests run, a short
+        // /health timeout says nothing (the monitor judges the server).
+        let port = free_port().unwrap();
+        let instance = Instance::detached(Endpoint {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: "k".into(),
+        });
+        assert!(reuse_check(&instance).await.is_err());
+        let _busy = BusyGuard::new(&instance.busy);
+        assert_eq!(reuse_check(&instance).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_steps_share_a_failed_restart() {
+        let s = Scripted::new();
+        let rs = futures_util::future::join_all((0..3).map(|_| {
+            with_recovery(
+                &s.current,
+                &s.gate,
+                |e: &u64| *e,
+                &s.cancel,
+                |_| async {
+                    s.attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err::<u64, _>(crash())
+                },
+                |_, _| async {
+                    s.recovers.fetch_add(1, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(AiError::Start("Modell fehlt".into()))
+                },
+            )
+        }))
+        .await;
+        assert!(
+            rs.iter()
+                .all(|r| matches!(r, Err(AiError::Start(m)) if m == "Modell fehlt")),
+            "{rs:?}"
+        );
+        // One restart attempt for all; the waiting steps take its result.
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(s.attempts.load(AtomicOrdering::SeqCst), 3);
+    }
+
+    #[test]
+    fn loading_is_awaited_while_the_server_answers() {
+        let s = Duration::from_secs;
+        assert!(!load_gives_up(s(30), s(30)));
+        // Never any answer: broken.
+        assert!(load_gives_up(s(120), s(120)));
+        // Answers "loading" all the time: wait, up to the upper limit.
+        assert!(!load_gives_up(s(300), s(1)));
+        assert!(!load_gives_up(s(599), s(0)));
+        assert!(load_gives_up(s(600), s(0)));
+        // Answered once, then silent too long.
+        assert!(load_gives_up(s(400), s(120)));
+    }
+
+    #[tokio::test]
+    async fn server_log_lines_survive_invalid_utf8() {
+        let bytes: &[u8] = b"a\n\xff\xfe b\r\nc";
+        let mut lines = Vec::new();
+        drain_lines(bytes, |l| lines.push(l)).await;
+        assert_eq!(lines, vec!["a", "\u{FFFD}\u{FFFD} b", "c"]);
+    }
+
+    /// `recover` on the global server slot (the only unit test using it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_keeps_a_healthy_runtime_and_never_restarts_a_stopped_one() {
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        let good = fake_server(counts.clone()).await;
+        let (mut running, _) = supervised_sleep(REAL_TIMING);
+        running.instance.endpoint = endpoint(good);
+        let spec = running.spec.clone();
+        let seen = running.instance.clone();
+        *SERVER.lock().await = Some(running);
+        let cancel = CancellationToken::new();
+        let fault = RuntimeFault::ConnectionLost("IncompleteMessage".into());
+        // A broken connection to a running, answering server: kept.
+        let mut notes = Vec::new();
+        let i = recover(&spec, &seen, &fault, &cancel, |m| notes.push(m))
+            .await
+            .unwrap();
+        assert_eq!(i.epoch, seen.epoch);
+        assert!(i.alive() && seen.alive());
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(counts.lock().unwrap().get("/health"), Some(&1));
+        // Stopped by the app (model deleted) while the step waited: no
+        // restart, whatever the fault said.
+        shutdown().await;
+        let e = recover(&spec, &seen, &fault, &cancel, |m| notes.push(m))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, AiError::Runtime(f) if f.fault == RuntimeFault::Stopped),
+            "{e:?}"
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(SERVER.lock().await.is_none());
     }
 }

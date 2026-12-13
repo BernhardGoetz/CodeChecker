@@ -4132,47 +4132,56 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
                     (&run, &sessions, &convs, &results, &all_inputs);
                 let (examples, example_mode, templates) = (&examples, &example_mode, &templates);
                 async move {
-                    let (messages, answer) = &convs[i];
-                    let samples = ignored_samples(results[i].as_deref(), all_inputs);
-                    let messages = prompts::input_ignored_repair_messages_in(
-                        messages.clone(),
-                        answer,
-                        lang.id,
-                        &samples,
-                        run.format(),
-                    );
-                    let r = match run.chat(run.solution_request(messages)).await {
-                        Ok(r) => r,
-                        // Cancel or a failed runtime: the run ends.
-                        Err(e) if e.ends_run() => return Err(e),
-                        // The model failed for this repair: the old solution stays.
-                        Err(_) => return Ok(None),
-                    };
-                    run.shared().stats.solutions_repaired += 1;
-                    if run.cut_off(&r, false) {
-                        return Ok(None);
+                    let r = async {
+                        let (messages, answer) = &convs[i];
+                        let samples = ignored_samples(results[i].as_deref(), all_inputs);
+                        let messages = prompts::input_ignored_repair_messages_in(
+                            messages.clone(),
+                            answer,
+                            lang.id,
+                            &samples,
+                            run.format(),
+                        );
+                        let r = match run.chat(run.solution_request(messages)).await {
+                            Ok(r) => r,
+                            // Cancel or a failed runtime: the run ends.
+                            Err(e) if e.ends_run() => return Err(e),
+                            // The model failed for this repair: the old solution stays.
+                            Err(_) => return Ok(None),
+                        };
+                        run.shared().stats.solutions_repaired += 1;
+                        if run.cut_off(&r, false) {
+                            return Ok(None);
+                        }
+                        let Ok(program) = run.prepare(&r.content, false) else {
+                            return Ok(None);
+                        };
+                        run.check()?;
+                        if !run
+                            .compile_prepared(&sessions[i], &program, false)
+                            .await?
+                            .ok
+                        {
+                            return Ok(None);
+                        }
+                        let code = (program.code, program.files);
+                        run.check()?;
+                        let outs = sessions[i].run(all_inputs).await?;
+                        let passes = outs.len() == all_inputs.len()
+                            && examples.iter().zip(&outs).all(|(ex, o)| {
+                                valid(o)
+                                    && fits_templates(templates, o)
+                                    && example_mode.matches(&ex.output, &o.stdout)
+                            });
+                        Ok(passes.then_some((code, outs)))
                     }
-                    let Ok(program) = run.prepare(&r.content, false) else {
-                        return Ok(None);
-                    };
-                    run.check()?;
-                    if !run
-                        .compile_prepared(&sessions[i], &program, false)
-                        .await?
-                        .ok
-                    {
-                        return Ok(None);
+                    .await;
+                    // A failed runtime or sandbox ends the run: stop the
+                    // other repairs quickly (like `record_error`).
+                    if matches!(&r, Err(e) if !matches!(e, AiError::Cancelled)) {
+                        run.cancel.cancel();
                     }
-                    let code = (program.code, program.files);
-                    run.check()?;
-                    let outs = sessions[i].run(all_inputs).await?;
-                    let passes = outs.len() == all_inputs.len()
-                        && examples.iter().zip(&outs).all(|(ex, o)| {
-                            valid(o)
-                                && fits_templates(templates, o)
-                                && example_mode.matches(&ex.output, &o.stdout)
-                        });
-                    Ok(passes.then_some((code, outs)))
+                    r
                 }
             });
             let repaired = futures_util::future::join_all(repairs).await;
@@ -7947,6 +7956,42 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(e, AiError::Runtime(_)), "{e:?}");
+    }
+
+    #[test]
+    fn runtime_failure_in_an_input_repair_stops_the_other_repairs() {
+        // All three solutions ignore the input; the first repair request
+        // finds the runtime gone: the run ends, and the other repairs do
+        // not ask the model any more.
+        let structure = structure_json(&[("21", "42")], "lines");
+        let llm = MockLlm::new({
+            let solutions = scripted(
+                structure,
+                vec!["constant"],
+                r#"{"inputs": ["1", "2", "3"]}"#,
+            );
+            move |r: &ChatRequest, n| {
+                if is_repair(r) {
+                    Err(runtime_failure())
+                } else {
+                    solutions(r, n)
+                }
+            }
+        });
+        let exec = MockExec::new();
+        let e = block_on(generate(
+            &llm,
+            &exec,
+            &req(None),
+            settings(3),
+            &CancellationToken::new(),
+            |_| {},
+        ))
+        .unwrap_err();
+        assert!(matches!(e, AiError::Runtime(_)), "{e:?}");
+        assert_eq!(input_ignored_repairs(&llm.calls()), 1);
+        let c = exec.get();
+        assert_eq!(c.opened, c.closed);
     }
 
     #[test]

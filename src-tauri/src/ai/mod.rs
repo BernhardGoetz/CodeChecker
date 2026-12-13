@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum AiError {
     #[error(
         "KI-Laufzeit nicht gefunden ({0}). Bitte den Code-Prüfer neu installieren; in \
