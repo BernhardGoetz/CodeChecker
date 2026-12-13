@@ -2972,6 +2972,7 @@ mod tests {
         assert!(classify(Some(&info), None, None).retriable());
     }
 
+    #[cfg(unix)]
     const FAST: Timing = Timing {
         interval: Duration::from_millis(40),
         probe_timeout: Duration::from_millis(40),

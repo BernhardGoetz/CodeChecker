@@ -182,6 +182,7 @@ async fn llama_server_answers_with_json_schema() {
 }
 
 /// Pid of the running llama-server from the pid file in `dir`.
+#[cfg(unix)]
 fn server_pid(dir: &std::path::Path) -> Option<u32> {
     let raw = std::fs::read(dir.join(llama::PID_FILE)).ok()?;
     serde_json::from_slice::<PidRecord>(&raw)
