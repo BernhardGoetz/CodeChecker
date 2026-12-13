@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
-use super::AiError;
+use super::{AiError, HangKind, RuntimeFault};
 use crate::runner::languages::{override_from, DEV_OVERRIDES};
 
 /// Pinned llama.cpp release (same as `version` in
@@ -456,6 +456,187 @@ pub fn explain_exit(code: Option<i32>, log_tail: &str) -> String {
         .to_string()
 }
 
+// ---------------------------------------------------------------------------
+// Classification of runtime failures
+
+/// Why the server process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitReason {
+    /// By itself (crash, killed by the system or another program).
+    Natural,
+    /// Killed by the app because it hung.
+    Hung { silent_secs: u64, what: HangKind },
+    /// Stopped by the app on purpose (model change, delete, app exit): no
+    /// restart.
+    Stopped,
+    /// Killed by the app to start it again (reuse check failed, another
+    /// request saw it break): the requests on it may be repeated.
+    Restarted,
+}
+
+/// How the server process ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExitInfo {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub reason: ExitReason,
+    /// Last log lines (see [`tail_lines`]).
+    pub log_tail: Vec<String>,
+}
+
+impl ExitInfo {
+    pub fn from_status(status: &std::process::ExitStatus, reason: ExitReason) -> Self {
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal = None;
+        Self {
+            code: status.code(),
+            signal,
+            reason,
+            log_tail: Vec::new(),
+        }
+    }
+}
+
+/// Kind of a failed HTTP transport (no answer at all).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportKind {
+    /// Connection refused: nothing listens on the port.
+    Refused,
+    /// The connection broke (reset, closed before the answer).
+    Lost(String),
+}
+
+/// Kind of a reqwest transport error: refused connections (`is_connect`,
+/// or `ConnectionRefused` in the source chain) or a lost connection
+/// (everything else, with the io error kind if there is one).
+pub fn transport_kind(e: &reqwest::Error) -> TransportKind {
+    let mut io_kind = None;
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        if let Some(io) = s.downcast_ref::<std::io::Error>() {
+            io_kind = Some(io.kind());
+        }
+        source = s.source();
+    }
+    if e.is_connect() || io_kind == Some(std::io::ErrorKind::ConnectionRefused) {
+        return TransportKind::Refused;
+    }
+    let what = match io_kind {
+        Some(k) => format!("{k:?}"),
+        None if e.is_timeout() => "Zeitüberschreitung".into(),
+        None if e.is_body() || e.is_decode() => "Antwort unvollständig".into(),
+        None => "Verbindung getrennt".into(),
+    };
+    TransportKind::Lost(what)
+}
+
+/// Windows NTSTATUS exit codes of crashes.
+const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005_u32 as i32;
+const STATUS_STACK_BUFFER_OVERRUN: i32 = 0xC000_0409_u32 as i32;
+const STATUS_STACK_OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
+const STATUS_ILLEGAL_INSTRUCTION: i32 = 0xC000_001D_u32 as i32;
+
+/// German explanation for a crash of the running server (exit code on
+/// Windows, signal on macOS/Linux; else hints from the log). Pure.
+pub fn explain_crash(code: Option<i32>, signal: Option<i32>, log_tail: &str) -> String {
+    let text = match (code, signal) {
+        (Some(STATUS_ACCESS_VIOLATION), _) => {
+            "Speicherzugriffsfehler in der KI-Laufzeit (häufig zu wenig Arbeitsspeicher oder \
+             ein Fehler der Laufzeit)."
+        }
+        (Some(STATUS_STACK_BUFFER_OVERRUN), _) => {
+            "Die KI-Laufzeit hat sich wegen eines internen Fehlers selbst beendet."
+        }
+        (Some(STATUS_STACK_OVERFLOW), _) => "Stapelüberlauf in der KI-Laufzeit.",
+        (Some(STATUS_ILLEGAL_INSTRUCTION), _) | (None, Some(4)) => {
+            "Der Prozessor unterstützt einen benötigten Befehl nicht (z. B. AVX2)."
+        }
+        (Some(STATUS_DLL_NOT_FOUND), _) => {
+            "Eine benötigte Systembibliothek fehlt (Microsoft Visual C++ Redistributable)."
+        }
+        (None, Some(9)) => {
+            "Sie wurde vom Betriebssystem beendet, vermutlich wegen Speichermangel. Bitte \
+             andere Programme schließen oder ein kleineres Modell wählen."
+        }
+        (None, Some(11)) => {
+            "Speicherzugriffsfehler in der KI-Laufzeit (häufig zu wenig Arbeitsspeicher oder \
+             ein Fehler der Laufzeit)."
+        }
+        (None, Some(6)) => "Die KI-Laufzeit hat sich wegen eines internen Fehlers selbst beendet.",
+        _ => "",
+    };
+    if !text.is_empty() {
+        return text.into();
+    }
+    let lower = log_tail.to_ascii_lowercase();
+    if lower.contains("out of memory") || lower.contains("failed to allocate") {
+        "Zu wenig Arbeitsspeicher.".into()
+    } else {
+        String::new()
+    }
+}
+
+/// Last at most 5 lines of a log, each at most 200 characters, redacted
+/// (for messages).
+pub fn tail_lines(log: &[String]) -> Vec<String> {
+    let mut last: Vec<&String> = log
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(5)
+        .collect();
+    last.reverse();
+    last.into_iter()
+        .map(|l| {
+            let r = crate::applog::redact(l);
+            if r.chars().count() > 200 {
+                let mut cut: String = r.chars().take(199).collect();
+                cut.push('…');
+                cut
+            } else {
+                r
+            }
+        })
+        .collect()
+}
+
+/// What failed, by priority: how the process ended > a hang verdict >
+/// the kind of transport error. Pure.
+pub fn classify(
+    exit: Option<&ExitInfo>,
+    hung: Option<(u64, HangKind)>,
+    transport: Option<TransportKind>,
+) -> RuntimeFault {
+    if let Some(e) = exit {
+        return match e.reason {
+            ExitReason::Hung { silent_secs, what } => RuntimeFault::Hung { silent_secs, what },
+            ExitReason::Stopped => RuntimeFault::Stopped,
+            ExitReason::Restarted => {
+                RuntimeFault::ConnectionLost("KI-Laufzeit wird neu gestartet".into())
+            }
+            ExitReason::Natural => RuntimeFault::Crashed {
+                code: e.code,
+                signal: e.signal,
+                explanation: explain_crash(e.code, e.signal, &e.log_tail.join("\n")),
+                log_tail: e.log_tail.clone(),
+            },
+        };
+    }
+    if let Some((silent_secs, what)) = hung {
+        return RuntimeFault::Hung { silent_secs, what };
+    }
+    match transport {
+        Some(TransportKind::Refused) => RuntimeFault::Unreachable,
+        Some(TransportKind::Lost(m)) => RuntimeFault::ConnectionLost(m),
+        None => RuntimeFault::ConnectionLost(String::new()),
+    }
+}
+
 /// Address and key of the running server.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
@@ -484,11 +665,25 @@ struct Started {
 
 static SERVER: tokio::sync::Mutex<Option<Running>> = tokio::sync::Mutex::const_new(None);
 
-fn local_http(timeout: Duration) -> Result<reqwest::Client, AiError> {
+/// Client for probes and the start (whole request limited to `timeout`).
+fn probe_http(timeout: Duration) -> Result<reqwest::Client, AiError> {
     reqwest::Client::builder()
         // Never route 127.0.0.1 through a configured proxy.
         .no_proxy()
         .timeout(timeout)
+        .build()
+        .map_err(|e| AiError::Http(e.to_string()))
+}
+
+/// Connecting to llama-server on 127.0.0.1 takes milliseconds.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Client for requests to the model: only the connection is limited in
+/// time; a long answer is not an error (hangs are found by the monitor).
+fn local_http() -> Result<reqwest::Client, AiError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|e| AiError::Http(e.to_string()))
 }
@@ -638,7 +833,7 @@ async fn start_server(
         base_url: format!("http://127.0.0.1:{}", config.port),
         api_key: config.api_key.clone(),
     };
-    let http = local_http(Duration::from_secs(2))?;
+    let http = probe_http(Duration::from_secs(2))?;
     let started = Instant::now();
     loop {
         if cancel.is_cancelled() {
@@ -1022,7 +1217,7 @@ pub struct LlamaClient {
 impl LlamaClient {
     pub fn new(endpoint: Endpoint, cancel: CancellationToken) -> Result<Self, AiError> {
         Ok(Self {
-            http: local_http(REQUEST_TIMEOUT)?,
+            http: probe_http(REQUEST_TIMEOUT)?,
             endpoint,
             cancel,
             templates: tokio::sync::Mutex::new(HashMap::new()),
@@ -1574,6 +1769,179 @@ mod tests {
         assert!(m.contains("Exit-Code 1"), "{m}");
         let m = explain_exit(None, "");
         assert!(m.contains("unbekannt"), "{m}");
+    }
+
+    fn exit(code: Option<i32>, signal: Option<i32>, reason: ExitReason) -> ExitInfo {
+        ExitInfo {
+            code,
+            signal,
+            reason,
+            log_tail: vec!["letzte Zeile".into()],
+        }
+    }
+
+    #[test]
+    fn exit_status_beats_hang_verdict_beats_transport_error() {
+        let crashed = exit(None, Some(9), ExitReason::Natural);
+        let f = classify(
+            Some(&crashed),
+            Some((130, HangKind::Http)),
+            Some(TransportKind::Refused),
+        );
+        match &f {
+            RuntimeFault::Crashed {
+                signal,
+                explanation,
+                log_tail,
+                ..
+            } => {
+                assert_eq!(*signal, Some(9));
+                assert!(explanation.contains("Speichermangel"), "{explanation}");
+                assert_eq!(log_tail, &["letzte Zeile"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(f
+            .to_string()
+            .starts_with("Die KI-Laufzeit ist abgestürzt (Signal 9)."));
+        let hung = ExitReason::Hung {
+            silent_secs: 600,
+            what: HangKind::Inference,
+        };
+        assert_eq!(
+            classify(Some(&exit(None, Some(9), hung)), None, None),
+            RuntimeFault::Hung {
+                silent_secs: 600,
+                what: HangKind::Inference
+            }
+        );
+        assert_eq!(
+            classify(
+                None,
+                Some((121, HangKind::Http)),
+                Some(TransportKind::Refused)
+            ),
+            RuntimeFault::Hung {
+                silent_secs: 121,
+                what: HangKind::Http
+            }
+        );
+        assert_eq!(
+            classify(None, None, Some(TransportKind::Refused)),
+            RuntimeFault::Unreachable
+        );
+        assert!(matches!(
+            classify(None, None, Some(TransportKind::Lost("x".into()))),
+            RuntimeFault::ConnectionLost(_)
+        ));
+        // Stopped on purpose: no restart; killed for a restart: repeatable.
+        let stopped = classify(Some(&exit(Some(1), None, ExitReason::Stopped)), None, None);
+        assert_eq!(stopped, RuntimeFault::Stopped);
+        assert!(!stopped.retriable());
+        let restarted = classify(
+            Some(&exit(Some(1), None, ExitReason::Restarted)),
+            None,
+            None,
+        );
+        assert!(restarted.retriable());
+    }
+
+    #[test]
+    fn crash_explanations() {
+        let w = |c: u32| explain_crash(Some(c as i32), None, "");
+        assert!(w(0xC000_0005).contains("Speicherzugriffsfehler"));
+        assert!(w(0xC000_0409).contains("internen Fehlers"));
+        assert!(w(0xC000_00FD).contains("Stapelüberlauf"));
+        assert!(w(0xC000_001D).contains("AVX2"));
+        assert!(w(0xC000_0135).contains("Visual C++"));
+        assert!(explain_crash(None, Some(9), "").contains("Speichermangel"));
+        assert!(explain_crash(None, Some(11), "").contains("Speicherzugriffsfehler"));
+        assert!(explain_crash(None, Some(4), "").contains("AVX2"));
+        assert!(
+            explain_crash(Some(1), None, "ggml: failed to allocate buffer")
+                .contains("Arbeitsspeicher")
+        );
+        assert_eq!(explain_crash(Some(1), None, "irgendwas"), "");
+        // Windows codes are shown in hex.
+        let f = classify(
+            Some(&exit(
+                Some(0xC000_0005_u32 as i32),
+                None,
+                ExitReason::Natural,
+            )),
+            None,
+            None,
+        );
+        assert!(f.to_string().contains("Exit-Code 0xC0000005"), "{f}");
+    }
+
+    #[test]
+    fn log_tail_is_short_and_redacted() {
+        let log: Vec<String> = (0..10)
+            .map(|i| format!("zeile {i}"))
+            .chain(["x".repeat(500), String::new()])
+            .collect();
+        let t = tail_lines(&log);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t[0], "zeile 6");
+        assert_eq!(t[4].chars().count(), 200);
+    }
+
+    fn plain_request() -> ChatRequest {
+        ChatRequest {
+            messages: vec![ChatMessage::user("u")],
+            temperature: 0.7,
+            max_tokens: 5,
+            json_schema: None,
+            seed: None,
+            prefill: None,
+            stop: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_connection_is_unreachable() {
+        // A port that was free a moment ago: nothing listens.
+        let port = free_port().unwrap();
+        let http = local_http().unwrap();
+        let e = http
+            .post(format!("http://127.0.0.1:{port}/completion"))
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(transport_kind(&e), TransportKind::Refused);
+        assert_eq!(
+            classify(None, None, Some(transport_kind(&e))),
+            RuntimeFault::Unreachable
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_connection_is_lost() {
+        use tokio::io::AsyncReadExt;
+        // Reads the request, then resets the connection (linger 0).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                #[allow(deprecated)] // blocking is fine here: linger 0
+                let _ = sock.set_linger(Some(Duration::ZERO));
+                drop(sock);
+            }
+        });
+        let http = local_http().unwrap();
+        let e = http
+            .post(format!("http://{addr}/completion"))
+            .json(&completion_body("p", &plain_request()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(transport_kind(&e), TransportKind::Lost(_)),
+            "{e:?}"
+        );
     }
 
     #[test]
