@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod app_update;
+pub mod applog;
 pub mod docker_detect;
 pub mod docs;
 pub mod engine;
@@ -606,6 +607,14 @@ pub fn run() {
     }
     builder
         .setup(move |app| {
+            // Log file of the AI runtime (applog.rs).
+            if let Ok(dir) = app.path().app_log_dir() {
+                applog::init(dir);
+                applog::event(
+                    "app",
+                    &format!("Code-Prüfer {} gestartet", env!("CARGO_PKG_VERSION")),
+                );
+            }
             if let Ok(dir) = app.path().app_config_dir() {
                 app_update::init(dir.clone(), updater);
                 engine::init(dir.clone());
