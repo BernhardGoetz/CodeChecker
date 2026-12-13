@@ -13,7 +13,7 @@ Dieses Programm ist für Schülerinnen, Schüler und Studierende gedacht (und f�
 
 ## About (English summary)
 
-Code-Prüfer is a free desktop application for Windows and macOS that checks programming exercises (Python and Java) locally against test cases: each program runs in an isolated Podman container without network access, and no code ever leaves the computer. Optional AI features use a local model (llama.cpp) to suggest test cases. The project is open source under the [MIT License](LICENSE); see the [Code signing policy](#code-signing-policy) ([`docs/CODE_SIGNING_POLICY.md`](docs/CODE_SIGNING_POLICY.md)) for what is signed, the team roles and the privacy policy.
+Code-Prüfer is a free desktop application for Windows and macOS that checks programming exercises (Python and Java) locally against test cases: each program runs in an isolated Podman container without network access, and no code ever leaves the computer. Optional AI features use a local model (llama.cpp) to suggest test cases. The project is open source under the [MIT License](LICENSE); see the [Code signing policy](#code-signing-policy) ([`docs/CODE_SIGNING_POLICY.md`](docs/CODE_SIGNING_POLICY.md)) for what is signed and the team roles, and the [Privacy policy](docs/Privacy%20Policy.md) ([`docs/Privacy Policy.md`](docs/Privacy%20Policy.md)) for the network connections and data handling.
 
 ---
 
@@ -443,7 +443,7 @@ Der Code-Prüfer speichert Code, Aufgaben und Testfälle nicht. Kopiere deinen C
 - Die **Logdatei der KI-Laufzeit** (`ki-laufzeit.log`, höchstens rund 10 MB) liegt nur auf deinem Rechner und wird nie verschickt. Sie enthält keine Aufgabentexte, keinen Code und keine Antworten der KI.
 - Das Programm nutzt das Internet nur für: den einmaligen Download des KI-Modells (`huggingface.co`), das Nachladen der Prüf-Umgebungen aus dem Internet (`ghcr.io`, nur falls nötig), die Suche nach Updates (`github.com`, abschaltbar), das einmalige Einrichten der Podman-Maschine (Podman lädt dabei ein Image herunter). Die Installation von Podman unter Windows braucht kein Internet: Der Installer ist im Paket enthalten.
 - Podman selbst ist ein Programm eines anderen Projekts und kann nach seinen eigenen Einstellungen Verbindungen aufbauen.
-- Die verbindliche (englische) Fassung steht im Abschnitt „Privacy policy“ der [Code signing policy](docs/CODE_SIGNING_POLICY.md).
+- Die verbindliche (englische) Fassung steht in der [Privacy policy](docs/Privacy%20Policy.md).
 
 ---
 
@@ -479,4 +479,4 @@ Gleichzeitig in docs/CODE_SIGNING_POLICY.md den Status von "beantragt" auf "gene
 | Reviewer | [Bernhard Götz](https://github.com/BernhardGoetz) |
 | Approver (gibt jeden Signaturauftrag frei) | [Bernhard Götz](https://github.com/BernhardGoetz) |
 
-**Datenschutz (Privacy policy):** Die App arbeitet lokal, hat keine Konten, keine Telemetrie und sendet weder Code noch Aufgaben oder Testfälle an Dritte. Netzwerkverbindungen gibt es nur für den optionalen Modell-Download (`huggingface.co`), das Laden der Prüf-Umgebungen (`ghcr.io`, über Podman), die abschaltbare Update-Suche (`github.com`) und das einmalige Einrichten der Podman-Maschine. Einzelheiten stehen in [Abschnitt 9](#9-datenschutz-in-kürze) und in der [Policy](docs/CODE_SIGNING_POLICY.md).
+**Datenschutz (Privacy policy):** Die App arbeitet lokal, hat keine Konten, keine Telemetrie und sendet weder Code noch Aufgaben oder Testfälle an Dritte. Netzwerkverbindungen gibt es nur für den optionalen Modell-Download (`huggingface.co`), das Laden der Prüf-Umgebungen (`ghcr.io`, über Podman), die abschaltbare Update-Suche (`github.com`) und das einmalige Einrichten der Podman-Maschine. Einzelheiten stehen in [Abschnitt 9](#9-datenschutz-in-kürze) und in der [Privacy policy](docs/Privacy%20Policy.md).
