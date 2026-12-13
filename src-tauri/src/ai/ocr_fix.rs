@@ -473,7 +473,7 @@ pub async fn run(
         |m| on_progress(AiProgress::new(Phase::Model, m)),
     )
     .await?;
-    let llm = super::llama::LlamaClient::new(endpoint, cancel.clone())?;
+    let llm = super::llama::LlamaClient::new(endpoint.endpoint, cancel.clone())?;
     on_progress(AiProgress::new(
         Phase::Correction,
         "KI sucht Erkennungsfehler …",

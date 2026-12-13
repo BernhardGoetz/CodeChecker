@@ -1308,7 +1308,7 @@ pub async fn run(
             |m| on_progress(AiProgress::new(Phase::Model, m)),
         )
         .await?;
-        let llm = super::llama::LlamaClient::new(endpoint, cancel.clone())?;
+        let llm = super::llama::LlamaClient::new(endpoint.endpoint, cancel.clone())?;
         check(Some(&llm), &exec, &req, cancel, |p| on_progress(p)).await
     }
     .await;

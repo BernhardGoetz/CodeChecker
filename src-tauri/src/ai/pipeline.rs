@@ -4364,7 +4364,7 @@ pub async fn run(
         |m| on_progress(AiProgress::new(Phase::Model, m)),
     )
     .await?;
-    let llm = super::llama::LlamaClient::new(endpoint, cancel.clone())?;
+    let llm = super::llama::LlamaClient::new(endpoint.endpoint, cancel.clone())?;
     // Start value of the remaining time: the speeds of the last run of this
     // model, else conservative defaults.
     let settings = Settings {

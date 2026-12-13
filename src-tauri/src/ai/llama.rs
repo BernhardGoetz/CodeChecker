@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -245,6 +245,16 @@ pub fn server_args(c: &ServerConfig) -> Vec<String> {
         "--no-webui".into(),
         // Never download anything (e.g. via -hf); models come from us.
         "--offline".into(),
+        // Log for the app's log file (applog.rs): info level at most –
+        // llama-server writes request and answer bodies only at debug
+        // level (5; tools/server/server-http.cpp `log_server_request`) –
+        // without colour codes, with time and level prefix.
+        "--log-verbosity".into(),
+        "3".into(),
+        "--log-colors".into(),
+        "off".into(),
+        "--log-timestamps".into(),
+        "--log-prefix".into(),
     ];
     if c.template == ChatTemplate::BuiltinChatml {
         args.extend(["--chat-template".into(), "chatml".into()]);
@@ -382,9 +392,16 @@ fn write_pid_file(pid: u32, binary: &Path) {
     }
 }
 
-fn remove_pid_file() {
+/// Removes the pid file if it still belongs to `pid` (a newer server may
+/// already have written its own).
+fn remove_pid_file_for(pid: u32) {
     if let Some(path) = pid_file() {
-        let _ = std::fs::remove_file(path);
+        let record: Option<PidRecord> = std::fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
+        if record.is_none_or(|r| r.pid == pid) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -644,12 +661,140 @@ pub struct Endpoint {
     pub api_key: String,
 }
 
+/// State of a server instance, published by its monitor task.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerHealth {
+    Running,
+    /// Found hanging; it is being killed.
+    Hung {
+        silent_secs: u64,
+        what: HangKind,
+    },
+    /// The process has ended.
+    Exited(ExitInfo),
+}
+
+/// What the server was started with; a running server is reused only for
+/// the same values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerSpec {
+    pub model: PathBuf,
+    pub parallel: usize,
+    pub template: ChatTemplate,
+}
+
+/// One started server: how to reach it, its number (epoch, counts up with
+/// every start) and its state. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct Instance {
+    pub endpoint: Endpoint,
+    pub epoch: u64,
+    health: tokio::sync::watch::Receiver<ServerHealth>,
+    /// Requests in flight (inference checks only run while > 0).
+    busy: Arc<AtomicUsize>,
+}
+
+impl Instance {
+    /// An endpoint without a monitor (tests, `LlamaClient::new`): its
+    /// state never changes.
+    pub fn detached(endpoint: Endpoint) -> Self {
+        let (_, health) = tokio::sync::watch::channel(ServerHealth::Running);
+        Self {
+            endpoint,
+            epoch: 0,
+            health,
+            busy: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn alive(&self) -> bool {
+        matches!(*self.health.borrow(), ServerHealth::Running)
+    }
+
+    pub fn health(&self) -> ServerHealth {
+        self.health.borrow().clone()
+    }
+}
+
+/// Counts a request as in flight while it lives.
+struct BusyGuard(Arc<AtomicUsize>);
+
+impl BusyGuard {
+    fn new(busy: &Arc<AtomicUsize>) -> Self {
+        busy.fetch_add(1, AtomicOrdering::SeqCst);
+        Self(busy.clone())
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+}
+
+/// Waits until the instance is no longer running (hang or exit). Never
+/// returns for an instance without a monitor.
+async fn wait_fault(health: &mut tokio::sync::watch::Receiver<ServerHealth>) -> ServerHealth {
+    loop {
+        let now = health.borrow_and_update().clone();
+        if now != ServerHealth::Running {
+            return now;
+        }
+        if health.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Waits up to `wait` for the process to have ended.
+async fn wait_exit(
+    health: &mut tokio::sync::watch::Receiver<ServerHealth>,
+    wait: Duration,
+) -> Option<ExitInfo> {
+    let exited = |h: &ServerHealth| match h {
+        ServerHealth::Exited(e) => Some(e.clone()),
+        _ => None,
+    };
+    let r = tokio::time::timeout(
+        wait,
+        health.wait_for(|h| matches!(h, ServerHealth::Exited(_))),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok().and_then(|h| exited(&h)));
+    r.or_else(|| exited(&health.borrow()))
+}
+
+/// After a transport error: how long to wait for the exit status (a
+/// crashing process closes its sockets a moment before it is reaped).
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// Classifies a fault seen while waiting for an answer.
+async fn fault_of(
+    seen: ServerHealth,
+    health: &mut tokio::sync::watch::Receiver<ServerHealth>,
+    transport: Option<TransportKind>,
+) -> RuntimeFault {
+    match seen {
+        ServerHealth::Exited(e) => classify(Some(&e), None, transport),
+        ServerHealth::Hung { silent_secs, what } => {
+            let exit = wait_exit(health, EXIT_WAIT).await;
+            classify(exit.as_ref(), Some((silent_secs, what)), transport)
+        }
+        ServerHealth::Running => {
+            let exit = wait_exit(health, EXIT_WAIT).await;
+            classify(exit.as_ref(), None, transport)
+        }
+    }
+}
+
 struct Running {
-    child: tokio::process::Child,
-    model: PathBuf,
-    parallel: usize,
-    template: ChatTemplate,
-    endpoint: Endpoint,
+    spec: ServerSpec,
+    instance: Instance,
+    /// Ends the process (monitor task).
+    kill: CancellationToken,
+    /// Why the app kills it (read by the monitor).
+    reason: Arc<Mutex<ExitReason>>,
     /// Kills the server with the app (Windows).
     #[cfg(windows)]
     _job: Option<crate::proc_guard::KillJob>,
@@ -659,11 +804,15 @@ struct Running {
 struct Started {
     child: tokio::process::Child,
     endpoint: Endpoint,
+    epoch: u64,
+    log: Arc<Mutex<VecDeque<String>>>,
     #[cfg(windows)]
     job: Option<crate::proc_guard::KillJob>,
 }
 
 static SERVER: tokio::sync::Mutex<Option<Running>> = tokio::sync::Mutex::const_new(None);
+/// Number of the next server instance.
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Client for probes and the start (whole request limited to `timeout`).
 fn probe_http(timeout: Duration) -> Result<reqwest::Client, AiError> {
@@ -696,48 +845,87 @@ pub async fn ensure_running(
     template: ChatTemplate,
     cancel: &CancellationToken,
     mut on_status: impl FnMut(String),
-) -> Result<Endpoint, AiError> {
-    let parallel = parallel.max(1);
+) -> Result<Instance, AiError> {
+    let spec = ServerSpec {
+        model: model.to_path_buf(),
+        parallel: parallel.max(1),
+        template,
+    };
     let mut guard = SERVER.lock().await;
-    if let Some(r) = guard.as_mut() {
-        let alive = matches!(r.child.try_wait(), Ok(None));
-        if alive && r.model == model && r.parallel == parallel && r.template == template {
-            return Ok(r.endpoint.clone());
+    if let Some(r) = guard.as_ref() {
+        if r.spec == spec && r.instance.alive() {
+            match reuse_check(&r.instance).await {
+                Ok(()) => {
+                    crate::applog::event(
+                        "wiederverwendung",
+                        &format!("KI-Laufzeit #{} wird weiter genutzt", r.instance.epoch),
+                    );
+                    return Ok(r.instance.clone());
+                }
+                Err(why) => {
+                    crate::applog::event(
+                        "wiederverwendung",
+                        &format!(
+                            "KI-Laufzeit #{} antwortet nicht ({why}); sie wird neu gestartet",
+                            r.instance.epoch
+                        ),
+                    );
+                    if let Some(old) = guard.take() {
+                        stop(old, ExitReason::Restarted).await;
+                    }
+                }
+            }
         }
     }
-    if let Some(old) = guard.take() {
-        stop(old).await;
-    }
+    start_locked(&mut guard, &spec, cancel, &mut on_status).await
+}
 
+/// Before a running server is used again: it must still answer.
+async fn reuse_check(_instance: &Instance) -> Result<(), String> {
+    Ok(())
+}
+
+/// Starts a new server in place of the current one (held lock).
+async fn start_locked(
+    guard: &mut tokio::sync::MutexGuard<'_, Option<Running>>,
+    spec: &ServerSpec,
+    cancel: &CancellationToken,
+    on_status: &mut impl FnMut(String),
+) -> Result<Instance, AiError> {
+    if let Some(old) = guard.take() {
+        let reason = if old.spec == *spec && !old.instance.alive() {
+            ExitReason::Restarted
+        } else {
+            ExitReason::Stopped
+        };
+        stop(old, reason).await;
+    }
     let binary = server_path()?;
     on_status("KI-Modell wird geladen …".into());
-    let model_bytes = std::fs::metadata(model).map(|m| m.len()).unwrap_or(0);
+    let model_bytes = std::fs::metadata(&spec.model).map(|m| m.len()).unwrap_or(0);
     let mut kv_quant = kv_quant_needed(available_memory(), model_bytes);
     loop {
         let config = ServerConfig {
-            model: model.to_path_buf(),
+            model: spec.model.clone(),
             port: free_port()?,
             api_key: random_api_key()?,
             alias: random_alias()?,
-            template,
+            template: spec.template,
             threads: thread_count(),
             threads_batch: batch_thread_count(),
-            parallel,
+            parallel: spec.parallel,
             kv_quant,
         };
-        match start_server(&binary, &config, cancel, &mut on_status).await {
+        let result = start_server(&binary, &config, cancel, on_status).await;
+        if result.is_err() {
+            crate::applog::remove_secret(&config.api_key);
+        }
+        match result {
             Ok(started) => {
-                let endpoint = started.endpoint.clone();
-                *guard = Some(Running {
-                    child: started.child,
-                    model: model.to_path_buf(),
-                    parallel,
-                    template,
-                    endpoint: endpoint.clone(),
-                    #[cfg(windows)]
-                    _job: started.job,
-                });
-                return Ok(endpoint);
+                let running = supervise(started, spec.clone());
+                let instance = running.instance.clone();
+                **guard = Some(running);
+                return Ok(instance);
             }
             Err(StartFailure::KvQuant) if kv_quant => kv_quant = false,
             Err(StartFailure::KvQuant) => {
@@ -748,6 +936,99 @@ pub async fn ensure_running(
             Err(StartFailure::Error(e)) => return Err(e),
         }
     }
+}
+
+/// Hands a started server to its monitor task.
+fn supervise(started: Started, spec: ServerSpec) -> Running {
+    let kill = CancellationToken::new();
+    let reason = Arc::new(Mutex::new(ExitReason::Natural));
+    let (tx, rx) = tokio::sync::watch::channel(ServerHealth::Running);
+    let instance = Instance {
+        endpoint: started.endpoint.clone(),
+        epoch: started.epoch,
+        health: rx,
+        busy: Arc::new(AtomicUsize::new(0)),
+    };
+    tokio::spawn(monitor(
+        started.child,
+        started.epoch,
+        started.endpoint.api_key.clone(),
+        started.log,
+        kill.clone(),
+        reason.clone(),
+        tx,
+    ));
+    Running {
+        spec,
+        instance,
+        kill,
+        reason,
+        #[cfg(windows)]
+        _job: started.job,
+    }
+}
+
+/// Owns the server process: waits for it to end (by itself, or killed by
+/// the app), then publishes how it ended. Never takes the `SERVER` lock.
+async fn monitor(
+    mut child: tokio::process::Child,
+    epoch: u64,
+    api_key: String,
+    log: Arc<Mutex<VecDeque<String>>>,
+    kill: CancellationToken,
+    reason: Arc<Mutex<ExitReason>>,
+    health: tokio::sync::watch::Sender<ServerHealth>,
+) {
+    let pid = child.id();
+    let status = tokio::select! {
+        s = child.wait() => s,
+        _ = kill.cancelled() => {
+            let _ = child.start_kill();
+            child.wait().await
+        }
+    };
+    let reason = reason.lock().map(|r| *r).unwrap_or(ExitReason::Natural);
+    if reason == ExitReason::Natural {
+        // Give the log reader a moment to collect the last lines.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let mut info = match &status {
+        Ok(s) => ExitInfo::from_status(s, reason),
+        Err(_) => ExitInfo {
+            code: None,
+            signal: None,
+            reason,
+            log_tail: Vec::new(),
+        },
+    };
+    let lines: Vec<String> = log
+        .lock()
+        .map(|l| l.iter().cloned().collect())
+        .unwrap_or_default();
+    info.log_tail = tail_lines(&lines);
+    if let Some(pid) = pid {
+        remove_pid_file_for(pid);
+    }
+    let text = match reason {
+        ExitReason::Natural => format!(
+            "KI-Laufzeit #{epoch} beendet: {}",
+            classify(Some(&info), None, None)
+        ),
+        ExitReason::Hung { silent_secs, what } => format!(
+            "KI-Laufzeit #{epoch} nach {silent_secs} s ohne Antwort ({}) beendet",
+            match what {
+                HangKind::Http => "/health",
+                HangKind::Inference => "/slots",
+            }
+        ),
+        ExitReason::Stopped => format!("KI-Laufzeit #{epoch} von der App beendet"),
+        ExitReason::Restarted => {
+            format!("KI-Laufzeit #{epoch} für einen Neustart beendet")
+        }
+    };
+    crate::applog::event("ende", &text.replace('\n', " | "));
+    crate::applog::remove_secret(&api_key);
+    let _ = health.send(ServerHealth::Exited(info));
 }
 
 enum StartFailure {
@@ -762,6 +1043,26 @@ impl From<AiError> for StartFailure {
     }
 }
 
+/// Command line for the log file: the model as file name only, never the
+/// key (which is not an argument anyway).
+fn args_for_log(args: &[String]) -> String {
+    let mut out = Vec::with_capacity(args.len());
+    let mut model_next = false;
+    for a in args {
+        if model_next {
+            let name = Path::new(a)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            out.push(name);
+        } else {
+            out.push(a.clone());
+        }
+        model_next = a == "-m";
+    }
+    out.join(" ")
+}
+
 /// Spawns llama-server, waits for `/health` and checks that the answering
 /// server is ours (alias via authenticated `/v1/models`).
 async fn start_server(
@@ -770,8 +1071,11 @@ async fn start_server(
     cancel: &CancellationToken,
     on_status: &mut impl FnMut(String),
 ) -> Result<Started, StartFailure> {
+    let epoch = NEXT_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
+    crate::applog::add_secret(&config.api_key);
+    let args = server_args(config);
     let mut cmd = tokio::process::Command::new(binary);
-    cmd.args(server_args(config))
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -792,9 +1096,13 @@ async fn start_server(
                                      // then ends the server itself.
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AiError::Start(format!("{}: {e}", binary.display())))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        crate::applog::event(
+            "start",
+            &format!("KI-Laufzeit #{epoch} ließ sich nicht starten: {e}"),
+        );
+        AiError::Start(format!("{}: {e}", binary.display()))
+    })?;
     // Windows: the job kills the server when the app ends in any way. If
     // it cannot be created, the server still runs (and is ended on exit).
     #[cfg(windows)]
@@ -803,9 +1111,27 @@ async fn start_server(
         job.assign(handle).ok()?;
         Some(job)
     });
-    if let Some(pid) = child.id() {
+    #[cfg(windows)]
+    let job_note = if job.is_some() {
+        ", Job-Objekt: ja"
+    } else {
+        ", Job-Objekt: nein"
+    };
+    #[cfg(not(windows))]
+    let job_note = "";
+    let pid = child.id();
+    if let Some(pid) = pid {
         write_pid_file(pid, binary);
     }
+    crate::applog::event(
+        "start",
+        &format!(
+            "KI-Laufzeit #{epoch} (llama.cpp {LLAMA_CPP_VERSION}) gestartet, pid {}{job_note}, \
+             Argumente: {}",
+            pid.map_or("?".to_string(), |p| p.to_string()),
+            args_for_log(&args)
+        ),
+    );
 
     let log = Arc::new(Mutex::new(VecDeque::<String>::new()));
     if let Some(stderr) = child.stderr.take() {
@@ -814,6 +1140,7 @@ async fn start_server(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                crate::applog::server_line(epoch, &line);
                 if let Ok(mut l) = log.lock() {
                     if l.len() >= STDERR_LINES {
                         l.pop_front();
@@ -828,6 +1155,12 @@ async fn start_server(
             .map(|l| l.iter().cloned().collect::<Vec<_>>().join("\n"))
             .unwrap_or_default()
     };
+    let abandon = |why: &str| {
+        crate::applog::event("start", &format!("KI-Laufzeit #{epoch}: {why}"));
+        if let Some(pid) = pid {
+            remove_pid_file_for(pid);
+        }
+    };
 
     let endpoint = Endpoint {
         base_url: format!("http://127.0.0.1:{}", config.port),
@@ -838,18 +1171,22 @@ async fn start_server(
     loop {
         if cancel.is_cancelled() {
             let _ = child.kill().await;
-            remove_pid_file();
+            abandon("Start abgebrochen");
             return Err(AiError::Cancelled.into());
         }
         if let Ok(Some(status)) = child.try_wait() {
-            remove_pid_file();
             // Give the log reader a moment to collect the last lines.
             tokio::time::sleep(Duration::from_millis(100)).await;
             let tail = log_tail();
+            let explanation = explain_exit(status.code(), &tail);
+            abandon(&format!(
+                "beim Laden beendet: {}",
+                explanation.replace('\n', " | ")
+            ));
             if config.kv_quant && kv_quant_unsupported(&tail) {
                 return Err(StartFailure::KvQuant);
             }
-            return Err(AiError::Start(explain_exit(status.code(), &tail)).into());
+            return Err(AiError::Start(explanation).into());
         }
         if let Ok(resp) = http
             .get(format!("{}/health", endpoint.base_url))
@@ -859,12 +1196,21 @@ async fn start_server(
             if resp.status().is_success() {
                 if let Err(e) = verify_identity(&http, &endpoint, &config.alias, &mut child).await {
                     let _ = child.kill().await;
-                    remove_pid_file();
+                    abandon("fremdes Programm auf dem Port");
                     return Err(e.into());
                 }
+                crate::applog::event(
+                    "start",
+                    &format!(
+                        "KI-Laufzeit #{epoch} bereit nach {:.1} s",
+                        started.elapsed().as_secs_f64()
+                    ),
+                );
                 return Ok(Started {
                     child,
                     endpoint,
+                    epoch,
+                    log,
                     #[cfg(windows)]
                     job,
                 });
@@ -873,7 +1219,7 @@ async fn start_server(
         let waited = started.elapsed();
         if waited >= HEALTH_TIMEOUT {
             let _ = child.kill().await;
-            remove_pid_file();
+            abandon(&format!("nach {} s nicht geladen", waited.as_secs()));
             return Err(AiError::Start(format!(
                 "Das Modell wurde nach {} s noch nicht geladen.\n{}",
                 waited.as_secs(),
@@ -919,6 +1265,51 @@ async fn verify_identity(
     Ok(())
 }
 
+/// After a runtime fault seen on instance `seen_epoch`: returns a running
+/// server for `spec`. If another request already restarted it (newer
+/// epoch, alive), that one is used; else the old one is ended (if still
+/// there) and a new one started. Serialised by the `SERVER` lock, so
+/// requests that saw the same fault share one restart.
+pub async fn recover(
+    spec: &ServerSpec,
+    seen_epoch: u64,
+    fault: &RuntimeFault,
+    cancel: &CancellationToken,
+    mut on_status: impl FnMut(String),
+) -> Result<Instance, AiError> {
+    let mut guard = SERVER.lock().await;
+    if let Some(r) = guard.as_ref() {
+        if r.instance.epoch > seen_epoch && r.instance.alive() && r.spec == *spec {
+            return Ok(r.instance.clone());
+        }
+    }
+    crate::applog::event(
+        "neustart",
+        &format!(
+            "KI-Laufzeit #{seen_epoch}: {} – Neustart",
+            fault.to_string().replace('\n', " | ")
+        ),
+    );
+    if let Some(old) = guard.take() {
+        stop(old, ExitReason::Restarted).await;
+    }
+    let r = start_locked(&mut guard, spec, cancel, &mut on_status).await;
+    match &r {
+        Ok(i) => crate::applog::event(
+            "neustart",
+            &format!("KI-Laufzeit #{} ersetzt #{seen_epoch}", i.epoch),
+        ),
+        Err(e) => crate::applog::event(
+            "neustart",
+            &format!(
+                "Neustart fehlgeschlagen: {}",
+                e.to_string().replace('\n', " | ")
+            ),
+        ),
+    }
+    r
+}
+
 /// Starts llama-server for the selected model in the background, so the
 /// first request does not wait for the model to load (task confirmed,
 /// model selected). Returns `false` if nothing is to be done (no model,
@@ -927,12 +1318,12 @@ pub async fn warm_up(cancel: &CancellationToken) -> Result<bool, AiError> {
     let model = super::models::selected_model()?;
     server_path()?;
     {
-        let mut guard = SERVER.lock().await;
-        if let Some(r) = guard.as_mut() {
-            if matches!(r.child.try_wait(), Ok(None))
-                && r.model == model.path
-                && r.parallel == model.server_slots()
-                && r.template == model.chat_template()
+        let guard = SERVER.lock().await;
+        if let Some(r) = guard.as_ref() {
+            if r.instance.alive()
+                && r.spec.model == model.path
+                && r.spec.parallel == model.server_slots()
+                && r.spec.template == model.chat_template()
             {
                 return Ok(false);
             }
@@ -949,15 +1340,35 @@ pub async fn warm_up(cancel: &CancellationToken) -> Result<bool, AiError> {
     Ok(true)
 }
 
-async fn stop(mut r: Running) {
-    let _ = r.child.kill().await;
-    remove_pid_file();
+/// How long [`stop`] waits for the process to end (Windows releases the
+/// model file only then: delete, import).
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// Ends a server and waits (up to [`STOP_WAIT`]) until it is gone.
+async fn stop(r: Running, reason: ExitReason) {
+    if r.instance.alive() {
+        if let Ok(mut rs) = r.reason.lock() {
+            *rs = reason;
+        }
+    }
+    r.kill.cancel();
+    let mut health = r.instance.health.clone();
+    if wait_exit(&mut health, STOP_WAIT).await.is_none() {
+        crate::applog::event(
+            "ende",
+            &format!(
+                "KI-Laufzeit #{} nach {} s noch nicht beendet",
+                r.instance.epoch,
+                STOP_WAIT.as_secs()
+            ),
+        );
+    }
 }
 
 /// Stops the server, if any (cancel, model change, app exit).
 pub async fn shutdown() {
     if let Some(r) = SERVER.lock().await.take() {
-        stop(r).await;
+        stop(r, ExitReason::Stopped).await;
     }
 }
 
@@ -1395,9 +1806,24 @@ mod tests {
         assert_eq!(pair("--threads-batch"), "6");
         assert_eq!(pair("--parallel"), "3");
         assert_eq!(pair("--flash-attn"), "on");
-        for flag in ["--no-webui", "--offline", "--jinja", "--kv-unified"] {
+        for flag in [
+            "--no-webui",
+            "--offline",
+            "--jinja",
+            "--kv-unified",
+            "--log-timestamps",
+            "--log-prefix",
+        ] {
             assert!(args.iter().any(|a| a == flag), "{flag}");
         }
+        // Never debug level (request bodies) or verbose logging.
+        assert_eq!(pair("--log-verbosity"), "3");
+        assert_eq!(pair("--log-colors"), "off");
+        assert!(!args.iter().any(|a| a == "-v" || a == "--verbose"));
+        // The log names the model file, not its path.
+        let logged = args_for_log(&args);
+        assert!(logged.contains("-m model.gguf "), "{logged}");
+        assert!(!logged.contains("/m/"), "{logged}");
         // Default: f16 KV cache (no flag); q8_0 only when memory is short.
         assert!(!args.iter().any(|a| a.starts_with("--cache-type")));
         let quant = server_args(&ServerConfig {
@@ -1942,6 +2368,82 @@ mod tests {
             matches!(transport_kind(&e), TransportKind::Lost(_)),
             "{e:?}"
         );
+    }
+
+    /// A stand-in process under the monitor (`sleep`).
+    #[cfg(unix)]
+    fn supervised_sleep() -> (Running, u32) {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30").kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+        let log = Arc::new(Mutex::new(VecDeque::from(vec![
+            "srv  load_model: geladen".to_string()
+        ])));
+        let started = Started {
+            child,
+            endpoint: Endpoint {
+                base_url: format!("http://127.0.0.1:{}", free_port().unwrap()),
+                api_key: "k".into(),
+            },
+            epoch: NEXT_EPOCH.fetch_add(1, AtomicOrdering::SeqCst),
+            log,
+        };
+        let spec = ServerSpec {
+            model: "/m/x.gguf".into(),
+            parallel: 1,
+            template: ChatTemplate::FromModel,
+        };
+        (supervise(started, spec), pid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_reports_a_killed_server_as_crash() {
+        let (running, pid) = supervised_sleep();
+        assert!(running.instance.alive());
+        // Killed from outside (like the out-of-memory killer).
+        // SAFETY: plain syscall on our own child process.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        let mut health = running.instance.health.clone();
+        let seen = tokio::time::timeout(Duration::from_secs(5), wait_fault(&mut health))
+            .await
+            .unwrap();
+        let ServerHealth::Exited(info) = seen else {
+            panic!("{seen:?}")
+        };
+        assert_eq!(info.reason, ExitReason::Natural);
+        assert_eq!(info.signal, Some(9));
+        assert_eq!(info.log_tail, ["srv  load_model: geladen"]);
+        let fault = classify(Some(&info), None, None);
+        assert!(fault.retriable());
+        assert!(fault.to_string().contains("Signal 9"), "{fault}");
+        assert!(!running.instance.alive());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_waits_for_the_end_and_marks_it_intentional() {
+        let (running, _) = supervised_sleep();
+        let instance = running.instance.clone();
+        let started = Instant::now();
+        stop(running, ExitReason::Stopped).await;
+        assert!(started.elapsed() < STOP_WAIT);
+        let ServerHealth::Exited(info) = instance.health() else {
+            panic!("still running")
+        };
+        assert_eq!(info.reason, ExitReason::Stopped);
+        assert_eq!(classify(Some(&info), None, None), RuntimeFault::Stopped);
+        // Stopped for a restart: the requests on it may be repeated.
+        let (running, _) = supervised_sleep();
+        let instance = running.instance.clone();
+        stop(running, ExitReason::Restarted).await;
+        let ServerHealth::Exited(info) = instance.health() else {
+            panic!("still running")
+        };
+        assert!(classify(Some(&info), None, None).retriable());
     }
 
     #[test]
