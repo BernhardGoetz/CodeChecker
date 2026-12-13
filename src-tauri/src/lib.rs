@@ -536,8 +536,28 @@ fn cancel_variations() -> usize {
 /// and model downloads and stops llama-server (frees its memory immediately).
 #[tauri::command]
 async fn cancel_ai() {
-    ai::cancel_all();
+    let n = ai::cancel_all();
+    applog::event(
+        "abbrechen",
+        &format!("KI abgebrochen ({n} laufende Vorgänge)"),
+    );
     ai::llama::shutdown().await;
+}
+
+/// „Log-Ordner öffnen“: opens the folder with the AI runtime's log file
+/// (applog.rs) in the file manager, from the backend (the webview's opener
+/// permission stays limited to the two web pages). Returns the folder.
+#[tauri::command]
+fn open_log_dir(app: AppHandle) -> Result<String, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = applog::log_dir().ok_or_else(|| "Der Log-Ordner ist nicht bekannt.".to_string())?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Der Log-Ordner konnte nicht angelegt werden: {e}"))?;
+    let path = dir.display().to_string();
+    app.opener()
+        .open_path(path.clone(), None::<&str>)
+        .map_err(|e| format!("Der Log-Ordner konnte nicht geöffnet werden: {e}"))?;
+    Ok(path)
 }
 
 #[tauri::command]
@@ -582,6 +602,7 @@ async fn install_update(
 /// Stops the AI (llama-server) and removes own containers: on exit and
 /// before an update (the installer replaces llama-server.exe).
 async fn shutdown_background() {
+    applog::event("app", "Code-Prüfer wird beendet");
     ai::cancel_all();
     let cleanup = async {
         ai::llama::shutdown().await;
@@ -670,6 +691,7 @@ pub fn run() {
             check_variations,
             cancel_variations,
             cancel_ai,
+            open_log_dir,
             update_info,
             set_update_interval,
             check_for_update,
