@@ -5,7 +5,7 @@
 # nur der Lesbarkeit; voll qualifiziert, weil Podman keine Kurznamen
 # auflöst (ohne unqualified-search-registries). Aktualisierung: Dependabot (docker) bzw.
 # `skopeo inspect --raw docker://docker.io/library/eclipse-temurin:<tag> | sha256sum`.
-FROM docker.io/library/eclipse-temurin:25.0.5_8-jdk-noble@sha256:3c35c595580ae3342eb34e5832e8e516ded8e767efa4a5fe61b8644d44847b8e
+FROM docker.io/library/eclipse-temurin:26.0.2.1_1-jdk-noble@sha256:9c0e8eddecccc0d5679b317b0c90fa7103ad25cae33df1c00280675eb681c7f8
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
