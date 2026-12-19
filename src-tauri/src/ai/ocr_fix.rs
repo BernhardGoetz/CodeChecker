@@ -448,7 +448,7 @@ static FIXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 pub async fn run(
     text: String,
     cancel: &CancellationToken,
-    mut on_progress: impl FnMut(AiProgress),
+    on_progress: impl Fn(AiProgress) + Send + Sync + 'static,
 ) -> Result<OcrFixResult, AiError> {
     use std::sync::atomic::Ordering;
     validate(&text)?;
@@ -465,15 +465,21 @@ pub async fn run(
 
     let model = super::models::selected_model()?;
     on_progress(AiProgress::new(Phase::Model, "KI-Modell wird geladen …"));
-    let endpoint = super::llama::ensure_running(
-        &model.path,
-        model.server_slots(),
-        model.chat_template(),
-        cancel,
-        |m| on_progress(AiProgress::new(Phase::Model, m)),
-    )
-    .await?;
-    let llm = super::llama::LlamaClient::new(endpoint, cancel.clone())?;
+    let spec = super::llama::ServerSpec {
+        model: model.path.clone(),
+        parallel: model.server_slots().max(1),
+        template: model.chat_template(),
+    };
+    let on_progress = std::sync::Arc::new(on_progress);
+    let instance =
+        super::llama::ensure_running(&spec.model, spec.parallel, spec.template, cancel, |m| {
+            on_progress(AiProgress::new(Phase::Model, m))
+        })
+        .await?;
+    let notice = on_progress.clone();
+    let llm = super::llama::LlamaClient::supervised(instance, spec, cancel.clone(), move |m| {
+        notice(AiProgress::new(Phase::Model, m))
+    })?;
     on_progress(AiProgress::new(
         Phase::Correction,
         "KI sucht Erkennungsfehler …",

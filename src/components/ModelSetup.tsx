@@ -16,6 +16,7 @@ import {
   type ModelsProgress,
   type RetiredModel,
 } from "../api";
+import { LogFolderButton } from "./LogFolderButton";
 import { Modal } from "./Modal";
 
 interface Props {
@@ -343,6 +344,7 @@ export function ModelSetup({ status, onStatus, onClose, returnFocus }: Props) {
           </span>
         </div>
       </details>
+      <LogFolderButton />
       {pendingImport && idle && (
         <div className="banner warn small">
           {pendingImport.unverified ? (

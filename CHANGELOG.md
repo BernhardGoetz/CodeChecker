@@ -7,6 +7,66 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 
 ## [Unveröffentlicht]
 
+## [1.2.1] - 2026-12-13
+
+### Hinzugefügt
+
+- **Überwachung der KI-Laufzeit:** Der Code-Prüfer überwacht llama-server während der
+  Testfall-Erzeugung, der OCR-Korrektur und des Variationstests. Ein Absturz wird sofort
+  erkannt. Antwortet die Laufzeit zwei Minuten lang nicht (`/health`, Prüfung alle 30 s)
+  oder kommt eine laufende Anfrage zehn Minuten lang nicht voran (`/slots`), wird sie
+  beendet. Vor dem Wiederverwenden einer laufenden KI-Laufzeit prüft die App, ob sie
+  noch antwortet, und startet sie sonst neu.
+- **Selbstheilung:** Nach einem Absturz, Hänger oder Verbindungsabbruch startet die App
+  die KI-Laufzeit neu und wiederholt den betroffenen Schritt einmal („Die KI-Laufzeit
+  wurde neu gestartet; der letzte Schritt wird einmal wiederholt …“). Gleichzeitige
+  Anfragen teilen sich einen Neustart. Scheitert auch die Wiederholung, endet der Lauf
+  mit einer klaren Meldung (Exit-Code bzw. Signal mit Erklärung, z. B. Speichermangel)
+  statt mit „eine Lösung fehlgeschlagen“. Messwerte eines Laufs mit Neustart werden
+  nicht als Startwert der Restzeit-Schätzung gespeichert.
+- **Logdatei der KI-Laufzeit** `ki-laufzeit.log` im Log-Ordner der App (Windows:
+  `%LOCALAPPDATA%\de.bernhardgoetz.codepruefer\logs`, macOS:
+  `~/Library/Logs/de.bernhardgoetz.codepruefer`): Start, Wiederverwendung,
+  fehlgeschlagene Prüfungen, Hänger, Ende mit Erklärung, Neustarts, Fehlerart, Abbrechen
+  sowie die Meldungen von llama-server (Stufe „info“). Sie enthält keine Aufgabentexte,
+  keinen Code, keine Prompts und keine Antworten; der API-Schlüssel und der
+  Benutzerordner werden unkenntlich gemacht. Höchstens 5 MiB plus eine ältere Datei.
+  Sie bleibt auf dem Rechner.
+- Knopf **„Log-Ordner öffnen“** im Dialog „KI-Modell“ und in den Einstellungen unter
+  „KI-Modell“.
+
+### Geändert
+
+- Eine KI-Anfrage hat keine feste Zeitgrenze von 15 Minuten mehr; nur der
+  Verbindungsaufbau ist begrenzt. Lange Antworten auf langsamen Rechnern brechen
+  dadurch nicht mehr ab; Hänger erkennt jetzt die Überwachung.
+- Ein endgültiger Fehler der KI-Laufzeit beendet die Testfall-Erzeugung als Ganzes
+  (auch in Reparatur- und Nachfrage-Schritten, die Modellfehler bisher übergingen). Der
+  Variationstest wird in diesem Fall wie bisher „übersprungen“ und nennt die Meldung.
+- Das Modell zu löschen oder zu importieren, während die KI arbeitet, beendet die
+  KI-Laufzeit mit „Die KI-Laufzeit wurde beendet.“, ohne Neustart; die App wartet dabei
+  bis zu 5 Sekunden, bis die Laufzeit die Modelldatei freigegeben hat.
+- Bricht nur die Verbindung zur KI-Laufzeit ab, während sie weiterläuft und antwortet,
+  wird sie nicht neu gestartet; der Schritt wird einmal wiederholt. Verbindungen zur
+  KI-Laufzeit werden nicht mehr offen gehalten und wiederverwendet.
+- Beim Laden des Modells (Start und Neustart) wartet die App, solange die KI-Laufzeit
+  „Modell wird geladen“ meldet, bis zu 10 Minuten; ohne jede Antwort bricht sie wie
+  bisher nach 2 Minuten ab. Während eines Neustarts zeigt sie die Ladezeit an.
+- Scheitert ein Neustart, versuchen gleichzeitig wartende Schritte ihn nicht erneut.
+- Die Meldungen von llama-server werden auch nach Zeichen weitergelesen, die kein
+  gültiges UTF-8 sind (bisher endete das Mitschreiben dort).
+- Lässt sich die Logdatei nicht rotieren (weder verschieben noch leeren), schreibt die
+  App bis zum nächsten Start nicht weiter hinein, statt sie wachsen zu lassen. Unter
+  Windows wird der Benutzerordner unabhängig von der Groß-/Kleinschreibung
+  unkenntlich gemacht.
+
+### Hinweis zum Update
+
+- Die Prüf-Umgebungen tragen die Versionsnummer der App. Nach dem Update lädt der
+  Code-Prüfer sie beim ersten Start einmalig automatisch aus dem Installer (ohne
+  Download, kann einige Minuten dauern); Handeln ist nicht nötig. Die Images von 1.2.0
+  bleiben als vorherige Version erhalten, ältere werden wie bisher automatisch gelöscht.
+
 ## [1.2.0] - 2026-12-08
 
 ### Hinzugefügt
@@ -582,7 +642,8 @@ Erste stabile Version.
   und Notarisierung sind noch nicht eingerichtet); SmartScreen und Gatekeeper warnen beim
   ersten Start.
 
-[Unveröffentlicht]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.2.0...HEAD
+[Unveröffentlicht]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.0...v1.1.1

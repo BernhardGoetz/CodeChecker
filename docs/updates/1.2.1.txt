@@ -1,0 +1,8 @@
+Code-Prüfer 1.2.1 – die KI-Laufzeit wird überwacht und bei Problemen neu gestartet.
+
+- Stürzt die KI-Laufzeit ab oder antwortet sie nicht mehr, startet der Code-Prüfer sie neu und wiederholt den letzten Schritt einmal. Klappt auch das nicht, bekommst du eine klare Meldung statt eines unverständlichen Fehlers.
+- Eine KI-Anfrage bricht nicht mehr nach 15 Minuten ab. Auf langsamen Rechnern laufen lange Antworten jetzt zu Ende.
+- Neue Logdatei der KI-Laufzeit für die Fehlersuche: Im Dialog „KI-Modell“ oder in den Einstellungen öffnet „Log-Ordner öffnen“ den Ordner. Die Datei enthält keine Aufgabentexte, keinen Code und keine Antworten der KI und bleibt auf deinem Rechner.
+- Die Prüf-Umgebungen werden nach dem Update einmalig automatisch aus dem Installer geladen; ein Download ist nicht nötig.
+
+Alle Änderungen stehen auf der Release-Seite auf GitHub.

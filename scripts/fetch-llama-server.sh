@@ -50,6 +50,44 @@ sha256_of() {
   fi
 }
 
+# Entpackt ein Zip nach $2. Die Git-Bash auf den Windows-Runnern bringt kein
+# unzip mehr mit; dann 7-Zip, bsdtar (auch Windows' tar.exe) oder
+# PowerShell. GNU tar kann kein Zip.
+unzip_to() {
+  local archive="$1" dir="$2" a="$1" d="$2" t
+  if command -v cygpath >/dev/null; then
+    a="$(cygpath -w "$archive")"
+    d="$(cygpath -w "$dir")"
+  fi
+  if command -v unzip >/dev/null; then
+    unzip -q "$archive" -d "$dir"
+    return
+  fi
+  for t in 7z 7za 7zz "/c/Program Files/7-Zip/7z.exe"; do
+    if command -v "$t" >/dev/null; then
+      "$t" x -y -o"$d" "$a" >/dev/null
+      return
+    fi
+  done
+  if tar --version 2>/dev/null | grep -qi bsdtar; then
+    tar -xf "$archive" -C "$dir"
+    return
+  fi
+  if [ -x /c/Windows/System32/tar.exe ]; then
+    /c/Windows/System32/tar.exe -xf "$a" -C "$d"
+    return
+  fi
+  for t in pwsh powershell; do
+    if command -v "$t" >/dev/null; then
+      "$t" -NoProfile -NonInteractive -Command \
+        "\$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '$a' -DestinationPath '$d' -Force"
+      return
+    fi
+  done
+  echo "Kein Werkzeug zum Entpacken von Zip-Archiven gefunden (unzip, 7z, bsdtar oder PowerShell)." >&2
+  exit 1
+}
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -63,7 +101,7 @@ fi
 
 mkdir -p "$work/x"
 case "$asset" in
-  *.zip) unzip -q "$work/$asset" -d "$work/x" ;;
+  *.zip) unzip_to "$work/$asset" "$work/x" ;;
   *) tar -xzf "$work/$asset" -C "$work/x" ;;
 esac
 # Die tar-Archive enthalten einen Ordner llama-<version>/, das zip nicht.
