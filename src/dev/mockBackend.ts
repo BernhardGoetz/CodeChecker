@@ -370,6 +370,8 @@ export function installMock(): void {
         }
         case "cancel_ai":
           return null;
+        case "open_log_dir":
+          return "C:\\Users\\demo\\AppData\\Local\\de.bernhardgoetz.codepruefer\\logs";
         case "cancel_variations":
           return 1;
         case "update_info":

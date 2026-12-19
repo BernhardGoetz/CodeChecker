@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
-use super::AiError;
+use super::{AiError, HangKind, RuntimeFailure, RuntimeFault};
 use crate::runner::languages::{override_from, DEV_OVERRIDES};
 
 /// Pinned llama.cpp release (same as `version` in
@@ -63,11 +63,23 @@ pub const CACHE_RAM_MIB: u32 = 1024;
 pub fn server_slots(solutions: usize) -> usize {
     solutions.clamp(1, MAX_PARALLEL_REQUESTS)
 }
-/// Loading a 7B model from a slow disk can take a while.
+/// llama-server opens its HTTP port before it loads the model and answers
+/// `/health` with 503 ("Loading model") meanwhile (b11700
+/// tools/server/server.cpp, server-http.cpp). No answer at all for this
+/// long while the process lives: it is broken, the start is given up.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper limit while it answers "loading": a 7B model (about 4.7 GB) read
+/// cold from a slow disk, or after a crash for lack of memory while the
+/// system still swaps, can take several minutes (20 MB/s: about 4 min).
+const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const HEALTH_INTERVAL: Duration = Duration::from_millis(300);
-/// Upper bound for one completion (CPU, 7B, ~1500 tokens).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Whether to give up waiting for the model to load: after
+/// [`LOAD_TIMEOUT`], or after [`HEALTH_TIMEOUT`] without any "loading"
+/// answer (`silent`: since the last one, or since the start). Pure.
+fn load_gives_up(waited: Duration, silent: Duration) -> bool {
+    waited >= LOAD_TIMEOUT || silent >= HEALTH_TIMEOUT
+}
 /// Lines of server log kept for error messages.
 const STDERR_LINES: usize = 40;
 /// Windows `STATUS_DLL_NOT_FOUND` (0xC0000135) as exit code.
@@ -245,6 +257,16 @@ pub fn server_args(c: &ServerConfig) -> Vec<String> {
         "--no-webui".into(),
         // Never download anything (e.g. via -hf); models come from us.
         "--offline".into(),
+        // Log for the app's log file (applog.rs): info level at most –
+        // llama-server writes request and answer bodies only at debug
+        // level (5; tools/server/server-http.cpp `log_server_request`) –
+        // without colour codes, with time and level prefix.
+        "--log-verbosity".into(),
+        "3".into(),
+        "--log-colors".into(),
+        "off".into(),
+        "--log-timestamps".into(),
+        "--log-prefix".into(),
     ];
     if c.template == ChatTemplate::BuiltinChatml {
         args.extend(["--chat-template".into(), "chatml".into()]);
@@ -382,9 +404,16 @@ fn write_pid_file(pid: u32, binary: &Path) {
     }
 }
 
-fn remove_pid_file() {
+/// Removes the pid file if it still belongs to `pid` (a newer server may
+/// already have written its own).
+fn remove_pid_file_for(pid: u32) {
     if let Some(path) = pid_file() {
-        let _ = std::fs::remove_file(path);
+        let record: Option<PidRecord> = std::fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
+        if record.is_none_or(|r| r.pid == pid) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -456,6 +485,187 @@ pub fn explain_exit(code: Option<i32>, log_tail: &str) -> String {
         .to_string()
 }
 
+// ---------------------------------------------------------------------------
+// Classification of runtime failures
+
+/// Why the server process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitReason {
+    /// By itself (crash, killed by the system or another program).
+    Natural,
+    /// Killed by the app because it hung.
+    Hung { silent_secs: u64, what: HangKind },
+    /// Stopped by the app on purpose (model change, delete, app exit): no
+    /// restart.
+    Stopped,
+    /// Killed by the app to start it again (reuse check failed, another
+    /// request saw it break): the requests on it may be repeated.
+    Restarted,
+}
+
+/// How the server process ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExitInfo {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub reason: ExitReason,
+    /// Last log lines (see [`tail_lines`]).
+    pub log_tail: Vec<String>,
+}
+
+impl ExitInfo {
+    pub fn from_status(status: &std::process::ExitStatus, reason: ExitReason) -> Self {
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal = None;
+        Self {
+            code: status.code(),
+            signal,
+            reason,
+            log_tail: Vec::new(),
+        }
+    }
+}
+
+/// Kind of a failed HTTP transport (no answer at all).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportKind {
+    /// Connection refused: nothing listens on the port.
+    Refused,
+    /// The connection broke (reset, closed before the answer).
+    Lost(String),
+}
+
+/// Kind of a reqwest transport error: refused connections (`is_connect`,
+/// or `ConnectionRefused` in the source chain) or a lost connection
+/// (everything else, with the io error kind if there is one).
+pub fn transport_kind(e: &reqwest::Error) -> TransportKind {
+    let mut io_kind = None;
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        if let Some(io) = s.downcast_ref::<std::io::Error>() {
+            io_kind = Some(io.kind());
+        }
+        source = s.source();
+    }
+    if e.is_connect() || io_kind == Some(std::io::ErrorKind::ConnectionRefused) {
+        return TransportKind::Refused;
+    }
+    let what = match io_kind {
+        Some(k) => format!("{k:?}"),
+        None if e.is_timeout() => "Zeitüberschreitung".into(),
+        None if e.is_body() || e.is_decode() => "Antwort unvollständig".into(),
+        None => "Verbindung getrennt".into(),
+    };
+    TransportKind::Lost(what)
+}
+
+/// Windows NTSTATUS exit codes of crashes.
+const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005_u32 as i32;
+const STATUS_STACK_BUFFER_OVERRUN: i32 = 0xC000_0409_u32 as i32;
+const STATUS_STACK_OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
+const STATUS_ILLEGAL_INSTRUCTION: i32 = 0xC000_001D_u32 as i32;
+
+/// German explanation for a crash of the running server (exit code on
+/// Windows, signal on macOS/Linux; else hints from the log). Pure.
+pub fn explain_crash(code: Option<i32>, signal: Option<i32>, log_tail: &str) -> String {
+    let text = match (code, signal) {
+        (Some(STATUS_ACCESS_VIOLATION), _) => {
+            "Speicherzugriffsfehler in der KI-Laufzeit (häufig zu wenig Arbeitsspeicher oder \
+             ein Fehler der Laufzeit)."
+        }
+        (Some(STATUS_STACK_BUFFER_OVERRUN), _) => {
+            "Die KI-Laufzeit hat sich wegen eines internen Fehlers selbst beendet."
+        }
+        (Some(STATUS_STACK_OVERFLOW), _) => "Stapelüberlauf in der KI-Laufzeit.",
+        (Some(STATUS_ILLEGAL_INSTRUCTION), _) | (None, Some(4)) => {
+            "Der Prozessor unterstützt einen benötigten Befehl nicht (z. B. AVX2)."
+        }
+        (Some(STATUS_DLL_NOT_FOUND), _) => {
+            "Eine benötigte Systembibliothek fehlt (Microsoft Visual C++ Redistributable)."
+        }
+        (None, Some(9)) => {
+            "Sie wurde vom Betriebssystem beendet, vermutlich wegen Speichermangel. Bitte \
+             andere Programme schließen oder ein kleineres Modell wählen."
+        }
+        (None, Some(11)) => {
+            "Speicherzugriffsfehler in der KI-Laufzeit (häufig zu wenig Arbeitsspeicher oder \
+             ein Fehler der Laufzeit)."
+        }
+        (None, Some(6)) => "Die KI-Laufzeit hat sich wegen eines internen Fehlers selbst beendet.",
+        _ => "",
+    };
+    if !text.is_empty() {
+        return text.into();
+    }
+    let lower = log_tail.to_ascii_lowercase();
+    if lower.contains("out of memory") || lower.contains("failed to allocate") {
+        "Zu wenig Arbeitsspeicher.".into()
+    } else {
+        String::new()
+    }
+}
+
+/// Last at most 5 lines of a log, each at most 200 characters, redacted
+/// (for messages).
+pub fn tail_lines(log: &[String]) -> Vec<String> {
+    let mut last: Vec<&String> = log
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(5)
+        .collect();
+    last.reverse();
+    last.into_iter()
+        .map(|l| {
+            let r = crate::applog::redact(l);
+            if r.chars().count() > 200 {
+                let mut cut: String = r.chars().take(199).collect();
+                cut.push('…');
+                cut
+            } else {
+                r
+            }
+        })
+        .collect()
+}
+
+/// What failed, by priority: how the process ended > a hang verdict >
+/// the kind of transport error. Pure.
+pub fn classify(
+    exit: Option<&ExitInfo>,
+    hung: Option<(u64, HangKind)>,
+    transport: Option<TransportKind>,
+) -> RuntimeFault {
+    if let Some(e) = exit {
+        return match e.reason {
+            ExitReason::Hung { silent_secs, what } => RuntimeFault::Hung { silent_secs, what },
+            ExitReason::Stopped => RuntimeFault::Stopped,
+            ExitReason::Restarted => {
+                RuntimeFault::ConnectionLost("KI-Laufzeit wird neu gestartet".into())
+            }
+            ExitReason::Natural => RuntimeFault::Crashed {
+                code: e.code,
+                signal: e.signal,
+                explanation: explain_crash(e.code, e.signal, &e.log_tail.join("\n")),
+                log_tail: e.log_tail.clone(),
+            },
+        };
+    }
+    if let Some((silent_secs, what)) = hung {
+        return RuntimeFault::Hung { silent_secs, what };
+    }
+    match transport {
+        Some(TransportKind::Refused) => RuntimeFault::Unreachable,
+        Some(TransportKind::Lost(m)) => RuntimeFault::ConnectionLost(m),
+        None => RuntimeFault::ConnectionLost(String::new()),
+    }
+}
+
 /// Address and key of the running server.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
@@ -463,12 +673,140 @@ pub struct Endpoint {
     pub api_key: String,
 }
 
+/// State of a server instance, published by its monitor task.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerHealth {
+    Running,
+    /// Found hanging; it is being killed.
+    Hung {
+        silent_secs: u64,
+        what: HangKind,
+    },
+    /// The process has ended.
+    Exited(ExitInfo),
+}
+
+/// What the server was started with; a running server is reused only for
+/// the same values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerSpec {
+    pub model: PathBuf,
+    pub parallel: usize,
+    pub template: ChatTemplate,
+}
+
+/// One started server: how to reach it, its number (epoch, counts up with
+/// every start) and its state. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct Instance {
+    pub endpoint: Endpoint,
+    pub epoch: u64,
+    health: tokio::sync::watch::Receiver<ServerHealth>,
+    /// Requests in flight (inference checks only run while > 0).
+    busy: Arc<AtomicUsize>,
+}
+
+impl Instance {
+    /// An endpoint without a monitor (tests, `LlamaClient::new`): its
+    /// state never changes.
+    pub fn detached(endpoint: Endpoint) -> Self {
+        let (_, health) = tokio::sync::watch::channel(ServerHealth::Running);
+        Self {
+            endpoint,
+            epoch: 0,
+            health,
+            busy: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn alive(&self) -> bool {
+        matches!(*self.health.borrow(), ServerHealth::Running)
+    }
+
+    pub fn health(&self) -> ServerHealth {
+        self.health.borrow().clone()
+    }
+}
+
+/// Counts a request as in flight while it lives.
+struct BusyGuard(Arc<AtomicUsize>);
+
+impl BusyGuard {
+    fn new(busy: &Arc<AtomicUsize>) -> Self {
+        busy.fetch_add(1, AtomicOrdering::SeqCst);
+        Self(busy.clone())
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+}
+
+/// Waits until the instance is no longer running (hang or exit). Never
+/// returns for an instance without a monitor.
+async fn wait_fault(health: &mut tokio::sync::watch::Receiver<ServerHealth>) -> ServerHealth {
+    loop {
+        let now = health.borrow_and_update().clone();
+        if now != ServerHealth::Running {
+            return now;
+        }
+        if health.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Waits up to `wait` for the process to have ended.
+async fn wait_exit(
+    health: &mut tokio::sync::watch::Receiver<ServerHealth>,
+    wait: Duration,
+) -> Option<ExitInfo> {
+    let exited = |h: &ServerHealth| match h {
+        ServerHealth::Exited(e) => Some(e.clone()),
+        _ => None,
+    };
+    let r = tokio::time::timeout(
+        wait,
+        health.wait_for(|h| matches!(h, ServerHealth::Exited(_))),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok().and_then(|h| exited(&h)));
+    r.or_else(|| exited(&health.borrow()))
+}
+
+/// After a transport error: how long to wait for the exit status (a
+/// crashing process closes its sockets a moment before it is reaped).
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// Classifies a fault seen while waiting for an answer.
+async fn fault_of(
+    seen: ServerHealth,
+    health: &mut tokio::sync::watch::Receiver<ServerHealth>,
+    transport: Option<TransportKind>,
+) -> RuntimeFault {
+    match seen {
+        ServerHealth::Exited(e) => classify(Some(&e), None, transport),
+        ServerHealth::Hung { silent_secs, what } => {
+            let exit = wait_exit(health, EXIT_WAIT).await;
+            classify(exit.as_ref(), Some((silent_secs, what)), transport)
+        }
+        ServerHealth::Running => {
+            let exit = wait_exit(health, EXIT_WAIT).await;
+            classify(exit.as_ref(), None, transport)
+        }
+    }
+}
+
 struct Running {
-    child: tokio::process::Child,
-    model: PathBuf,
-    parallel: usize,
-    template: ChatTemplate,
-    endpoint: Endpoint,
+    spec: ServerSpec,
+    instance: Instance,
+    /// Ends the process (monitor task).
+    kill: CancellationToken,
+    /// Why the app kills it (read by the monitor).
+    reason: Arc<Mutex<ExitReason>>,
     /// Kills the server with the app (Windows).
     #[cfg(windows)]
     _job: Option<crate::proc_guard::KillJob>,
@@ -478,17 +816,44 @@ struct Running {
 struct Started {
     child: tokio::process::Child,
     endpoint: Endpoint,
+    epoch: u64,
+    log: Arc<Mutex<VecDeque<String>>>,
     #[cfg(windows)]
     job: Option<crate::proc_guard::KillJob>,
 }
 
 static SERVER: tokio::sync::Mutex<Option<Running>> = tokio::sync::Mutex::const_new(None);
+/// Number of the next server instance.
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-fn local_http(timeout: Duration) -> Result<reqwest::Client, AiError> {
+/// Client for probes and the start (whole request limited to `timeout`).
+fn probe_http(timeout: Duration) -> Result<reqwest::Client, AiError> {
     reqwest::Client::builder()
         // Never route 127.0.0.1 through a configured proxy.
         .no_proxy()
         .timeout(timeout)
+        .build()
+        .map_err(|e| AiError::Http(e.to_string()))
+}
+
+/// Connecting to llama-server on 127.0.0.1 takes milliseconds.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Client for requests to the model: only the connection is limited in
+/// time; a long answer is not an error (hangs are found by the monitor).
+///
+/// No idle connections are kept: llama-server (cpp-httplib) closes an idle
+/// keep-alive connection after about 5 s and after 100 requests, reqwest
+/// keeps it for 90 s; a request on a connection the server just closed
+/// breaks ("connection closed before message completed") and would count
+/// as a runtime fault. A new connection to 127.0.0.1 costs well under a
+/// millisecond, an answer seconds; a shorter idle timeout would still race
+/// with the server's request limit.
+fn local_http() -> Result<reqwest::Client, AiError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| AiError::Http(e.to_string()))
 }
@@ -501,48 +866,82 @@ pub async fn ensure_running(
     template: ChatTemplate,
     cancel: &CancellationToken,
     mut on_status: impl FnMut(String),
-) -> Result<Endpoint, AiError> {
-    let parallel = parallel.max(1);
+) -> Result<Instance, AiError> {
+    let spec = ServerSpec {
+        model: model.to_path_buf(),
+        parallel: parallel.max(1),
+        template,
+    };
     let mut guard = SERVER.lock().await;
-    if let Some(r) = guard.as_mut() {
-        let alive = matches!(r.child.try_wait(), Ok(None));
-        if alive && r.model == model && r.parallel == parallel && r.template == template {
-            return Ok(r.endpoint.clone());
+    if let Some(r) = guard.as_ref() {
+        if r.spec == spec && r.instance.alive() {
+            match reuse_check(&r.instance).await {
+                Ok(()) => {
+                    crate::applog::event(
+                        "wiederverwendung",
+                        &format!("KI-Laufzeit #{} wird weiter genutzt", r.instance.epoch),
+                    );
+                    return Ok(r.instance.clone());
+                }
+                Err(why) => {
+                    crate::applog::event(
+                        "wiederverwendung",
+                        &format!(
+                            "KI-Laufzeit #{} antwortet nicht ({why}); sie wird neu gestartet",
+                            r.instance.epoch
+                        ),
+                    );
+                    if let Some(old) = guard.take() {
+                        stop(old, ExitReason::Restarted).await;
+                    }
+                }
+            }
         }
     }
-    if let Some(old) = guard.take() {
-        stop(old).await;
-    }
+    start_locked(&mut guard, &spec, cancel, &mut on_status).await
+}
 
+/// Starts a new server in place of the current one (held lock).
+async fn start_locked(
+    guard: &mut tokio::sync::MutexGuard<'_, Option<Running>>,
+    spec: &ServerSpec,
+    cancel: &CancellationToken,
+    on_status: &mut impl FnMut(String),
+) -> Result<Instance, AiError> {
+    if let Some(old) = guard.take() {
+        let reason = if old.spec == *spec && !old.instance.alive() {
+            ExitReason::Restarted
+        } else {
+            ExitReason::Stopped
+        };
+        stop(old, reason).await;
+    }
     let binary = server_path()?;
     on_status("KI-Modell wird geladen …".into());
-    let model_bytes = std::fs::metadata(model).map(|m| m.len()).unwrap_or(0);
+    let model_bytes = std::fs::metadata(&spec.model).map(|m| m.len()).unwrap_or(0);
     let mut kv_quant = kv_quant_needed(available_memory(), model_bytes);
     loop {
         let config = ServerConfig {
-            model: model.to_path_buf(),
+            model: spec.model.clone(),
             port: free_port()?,
             api_key: random_api_key()?,
             alias: random_alias()?,
-            template,
+            template: spec.template,
             threads: thread_count(),
             threads_batch: batch_thread_count(),
-            parallel,
+            parallel: spec.parallel,
             kv_quant,
         };
-        match start_server(&binary, &config, cancel, &mut on_status).await {
+        let result = start_server(&binary, &config, cancel, on_status).await;
+        if result.is_err() {
+            crate::applog::remove_secret(&config.api_key);
+        }
+        match result {
             Ok(started) => {
-                let endpoint = started.endpoint.clone();
-                *guard = Some(Running {
-                    child: started.child,
-                    model: model.to_path_buf(),
-                    parallel,
-                    template,
-                    endpoint: endpoint.clone(),
-                    #[cfg(windows)]
-                    _job: started.job,
-                });
-                return Ok(endpoint);
+                let running = supervise(started, spec.clone(), REAL_TIMING);
+                let instance = running.instance.clone();
+                **guard = Some(running);
+                return Ok(instance);
             }
             Err(StartFailure::KvQuant) if kv_quant => kv_quant = false,
             Err(StartFailure::KvQuant) => {
@@ -553,6 +952,141 @@ pub async fn ensure_running(
             Err(StartFailure::Error(e)) => return Err(e),
         }
     }
+}
+
+/// Hands a started server to its monitor task.
+fn supervise(started: Started, spec: ServerSpec, timing: Timing) -> Running {
+    let kill = CancellationToken::new();
+    let reason = Arc::new(Mutex::new(ExitReason::Natural));
+    let (tx, rx) = tokio::sync::watch::channel(ServerHealth::Running);
+    let instance = Instance {
+        endpoint: started.endpoint.clone(),
+        epoch: started.epoch,
+        health: rx,
+        busy: Arc::new(AtomicUsize::new(0)),
+    };
+    let probes = tokio::spawn(probe_loop(
+        started.endpoint.clone(),
+        started.epoch,
+        instance.busy.clone(),
+        timing,
+        kill.child_token(),
+    ));
+    tokio::spawn(monitor(
+        started.child,
+        Identity {
+            epoch: started.epoch,
+            api_key: started.endpoint.api_key.clone(),
+            log: started.log,
+        },
+        probes,
+        kill.clone(),
+        reason.clone(),
+        tx,
+    ));
+    Running {
+        spec,
+        instance,
+        kill,
+        reason,
+        #[cfg(windows)]
+        _job: started.job,
+    }
+}
+
+/// Owns the server process: waits for it to end (by itself, or killed by
+/// the app), then publishes how it ended. Never takes the `SERVER` lock.
+/// Which instance a monitor watches.
+struct Identity {
+    epoch: u64,
+    api_key: String,
+    log: Arc<Mutex<VecDeque<String>>>,
+}
+
+async fn monitor(
+    mut child: tokio::process::Child,
+    id: Identity,
+    mut probes: tokio::task::JoinHandle<Option<(u64, HangKind)>>,
+    kill: CancellationToken,
+    reason: Arc<Mutex<ExitReason>>,
+    health: tokio::sync::watch::Sender<ServerHealth>,
+) {
+    let Identity {
+        epoch,
+        api_key,
+        log,
+    } = id;
+    let pid = child.id();
+    let status = tokio::select! {
+        s = child.wait() => s,
+        _ = kill.cancelled() => {
+            let _ = child.start_kill();
+            child.wait().await
+        }
+        Ok(Some((silent_secs, what))) = &mut probes => {
+            crate::applog::event(
+                "hängt",
+                &format!(
+                    "KI-Laufzeit #{epoch} antwortet seit {silent_secs} s nicht ({}); sie wird beendet",
+                    match what {
+                        HangKind::Http => "/health",
+                        HangKind::Inference => "/slots",
+                    }
+                ),
+            );
+            if let Ok(mut r) = reason.lock() {
+                if *r == ExitReason::Natural {
+                    *r = ExitReason::Hung { silent_secs, what };
+                }
+            }
+            let _ = health.send(ServerHealth::Hung { silent_secs, what });
+            let _ = child.start_kill();
+            child.wait().await
+        }
+    };
+    kill.cancel();
+    let reason = reason.lock().map(|r| *r).unwrap_or(ExitReason::Natural);
+    if reason == ExitReason::Natural {
+        // Give the log reader a moment to collect the last lines.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let mut info = match &status {
+        Ok(s) => ExitInfo::from_status(s, reason),
+        Err(_) => ExitInfo {
+            code: None,
+            signal: None,
+            reason,
+            log_tail: Vec::new(),
+        },
+    };
+    let lines: Vec<String> = log
+        .lock()
+        .map(|l| l.iter().cloned().collect())
+        .unwrap_or_default();
+    info.log_tail = tail_lines(&lines);
+    if let Some(pid) = pid {
+        remove_pid_file_for(pid);
+    }
+    let text = match reason {
+        ExitReason::Natural => format!(
+            "KI-Laufzeit #{epoch} beendet: {}",
+            classify(Some(&info), None, None)
+        ),
+        ExitReason::Hung { silent_secs, what } => format!(
+            "KI-Laufzeit #{epoch} nach {silent_secs} s ohne Antwort ({}) beendet",
+            match what {
+                HangKind::Http => "/health",
+                HangKind::Inference => "/slots",
+            }
+        ),
+        ExitReason::Stopped => format!("KI-Laufzeit #{epoch} von der App beendet"),
+        ExitReason::Restarted => {
+            format!("KI-Laufzeit #{epoch} für einen Neustart beendet")
+        }
+    };
+    crate::applog::event("ende", &text.replace('\n', " | "));
+    crate::applog::remove_secret(&api_key);
+    let _ = health.send(ServerHealth::Exited(info));
 }
 
 enum StartFailure {
@@ -567,6 +1101,44 @@ impl From<AiError> for StartFailure {
     }
 }
 
+/// Command line for the log file: the model as file name only, never the
+/// key (which is not an argument anyway).
+fn args_for_log(args: &[String]) -> String {
+    let mut out = Vec::with_capacity(args.len());
+    let mut model_next = false;
+    for a in args {
+        if model_next {
+            let name = Path::new(a)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            out.push(name);
+        } else {
+            out.push(a.clone());
+        }
+        model_next = a == "-m";
+    }
+    out.join(" ")
+}
+
+/// Reads lines until the end of the stream; bytes that are not UTF-8
+/// (model metadata, a foreign code page) are replaced, never a reason to
+/// stop reading (the pipe must stay drained).
+async fn drain_lines(stream: impl tokio::io::AsyncRead + Unpin, mut on_line: impl FnMut(String)) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                on_line(line.trim_end_matches(['\n', '\r']).to_string());
+            }
+        }
+    }
+}
+
 /// Spawns llama-server, waits for `/health` and checks that the answering
 /// server is ours (alias via authenticated `/v1/models`).
 async fn start_server(
@@ -575,8 +1147,11 @@ async fn start_server(
     cancel: &CancellationToken,
     on_status: &mut impl FnMut(String),
 ) -> Result<Started, StartFailure> {
+    let epoch = NEXT_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
+    crate::applog::add_secret(&config.api_key);
+    let args = server_args(config);
     let mut cmd = tokio::process::Command::new(binary);
-    cmd.args(server_args(config))
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -597,9 +1172,13 @@ async fn start_server(
                                      // then ends the server itself.
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AiError::Start(format!("{}: {e}", binary.display())))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        crate::applog::event(
+            "start",
+            &format!("KI-Laufzeit #{epoch} ließ sich nicht starten: {e}"),
+        );
+        AiError::Start(format!("{}: {e}", binary.display()))
+    })?;
     // Windows: the job kills the server when the app ends in any way. If
     // it cannot be created, the server still runs (and is ended on exit).
     #[cfg(windows)]
@@ -608,77 +1187,121 @@ async fn start_server(
         job.assign(handle).ok()?;
         Some(job)
     });
-    if let Some(pid) = child.id() {
+    #[cfg(windows)]
+    let job_note = if job.is_some() {
+        ", Job-Objekt: ja"
+    } else {
+        ", Job-Objekt: nein"
+    };
+    #[cfg(not(windows))]
+    let job_note = "";
+    let pid = child.id();
+    if let Some(pid) = pid {
         write_pid_file(pid, binary);
     }
+    crate::applog::event(
+        "start",
+        &format!(
+            "KI-Laufzeit #{epoch} (llama.cpp {LLAMA_CPP_VERSION}) gestartet, pid {}{job_note}, \
+             Argumente: {}",
+            pid.map_or("?".to_string(), |p| p.to_string()),
+            args_for_log(&args)
+        ),
+    );
 
     let log = Arc::new(Mutex::new(VecDeque::<String>::new()));
     if let Some(stderr) = child.stderr.take() {
         let log = log.clone();
         // Must keep draining stderr, or the server blocks on a full pipe.
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(mut l) = log.lock() {
-                    if l.len() >= STDERR_LINES {
-                        l.pop_front();
-                    }
-                    l.push_back(line);
+        tokio::spawn(drain_lines(stderr, move |line| {
+            crate::applog::server_line(epoch, &line);
+            if let Ok(mut l) = log.lock() {
+                if l.len() >= STDERR_LINES {
+                    l.pop_front();
                 }
+                l.push_back(line);
             }
-        });
+        }));
     }
     let log_tail = || {
         log.lock()
             .map(|l| l.iter().cloned().collect::<Vec<_>>().join("\n"))
             .unwrap_or_default()
     };
+    let abandon = |why: &str| {
+        crate::applog::event("start", &format!("KI-Laufzeit #{epoch}: {why}"));
+        if let Some(pid) = pid {
+            remove_pid_file_for(pid);
+        }
+    };
 
     let endpoint = Endpoint {
         base_url: format!("http://127.0.0.1:{}", config.port),
         api_key: config.api_key.clone(),
     };
-    let http = local_http(Duration::from_secs(2))?;
+    let http = probe_http(Duration::from_secs(2))?;
     let started = Instant::now();
+    // Last "loading" answer (503) of `/health`.
+    let mut answered = started;
     loop {
         if cancel.is_cancelled() {
             let _ = child.kill().await;
-            remove_pid_file();
+            abandon("Start abgebrochen");
             return Err(AiError::Cancelled.into());
         }
         if let Ok(Some(status)) = child.try_wait() {
-            remove_pid_file();
             // Give the log reader a moment to collect the last lines.
             tokio::time::sleep(Duration::from_millis(100)).await;
             let tail = log_tail();
+            let explanation = explain_exit(status.code(), &tail);
+            abandon(&format!(
+                "beim Laden beendet: {}",
+                explanation.replace('\n', " | ")
+            ));
             if config.kv_quant && kv_quant_unsupported(&tail) {
                 return Err(StartFailure::KvQuant);
             }
-            return Err(AiError::Start(explain_exit(status.code(), &tail)).into());
+            return Err(AiError::Start(explanation).into());
         }
         if let Ok(resp) = http
             .get(format!("{}/health", endpoint.base_url))
             .send()
             .await
         {
+            if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                answered = Instant::now();
+            }
             if resp.status().is_success() {
                 if let Err(e) = verify_identity(&http, &endpoint, &config.alias, &mut child).await {
                     let _ = child.kill().await;
-                    remove_pid_file();
+                    abandon("fremdes Programm auf dem Port");
                     return Err(e.into());
                 }
+                crate::applog::event(
+                    "start",
+                    &format!(
+                        "KI-Laufzeit #{epoch} bereit nach {:.1} s",
+                        started.elapsed().as_secs_f64()
+                    ),
+                );
                 return Ok(Started {
                     child,
                     endpoint,
+                    epoch,
+                    log,
                     #[cfg(windows)]
                     job,
                 });
             }
         }
         let waited = started.elapsed();
-        if waited >= HEALTH_TIMEOUT {
+        if load_gives_up(waited, answered.elapsed()) {
             let _ = child.kill().await;
-            remove_pid_file();
+            abandon(&format!(
+                "nach {} s nicht geladen (letzte Antwort vor {} s)",
+                waited.as_secs(),
+                answered.elapsed().as_secs()
+            ));
             return Err(AiError::Start(format!(
                 "Das Modell wurde nach {} s noch nicht geladen.\n{}",
                 waited.as_secs(),
@@ -724,6 +1347,99 @@ async fn verify_identity(
     Ok(())
 }
 
+/// After a runtime fault seen on instance `seen`: returns a running
+/// server for `spec`. If another request already restarted it (newer
+/// epoch, alive), that one is used. If the app stopped `seen` on purpose
+/// (model deleted or imported, app exit), nothing is started
+/// ([`RuntimeFault::Stopped`]). If `seen` still runs and `/health` answers
+/// (a broken connection, not a broken server), it is kept. Else the old
+/// one is ended (if still there) and a new one started; `on_status` gets
+/// [`RESTART_NOTICE`] and the loading progress. Serialised by the `SERVER`
+/// lock, so requests that saw the same fault share one restart.
+pub async fn recover(
+    spec: &ServerSpec,
+    seen: &Instance,
+    fault: &RuntimeFault,
+    cancel: &CancellationToken,
+    mut on_status: impl FnMut(String),
+) -> Result<Instance, AiError> {
+    let seen_epoch = seen.epoch;
+    let mut guard = SERVER.lock().await;
+    if let Some(r) = guard.as_ref() {
+        if r.instance.epoch > seen_epoch && r.instance.alive() && r.spec == *spec {
+            return Ok(r.instance.clone());
+        }
+    }
+    let in_slot = guard
+        .as_ref()
+        .is_some_and(|r| r.instance.epoch == seen_epoch);
+    if !in_slot && seen.alive() {
+        // Taken out by `shutdown` or another start: it is being ended.
+        let mut health = seen.health.clone();
+        let _ = wait_exit(&mut health, STOP_WAIT).await;
+    }
+    if let ServerHealth::Exited(e) = seen.health() {
+        if e.reason == ExitReason::Stopped {
+            crate::applog::event(
+                "neustart",
+                &format!("KI-Laufzeit #{seen_epoch} wurde von der App beendet – kein Neustart"),
+            );
+            return Err(AiError::Runtime(RuntimeFailure {
+                fault: RuntimeFault::Stopped,
+                retried: false,
+            }));
+        }
+    }
+    if let Some(r) = guard.as_ref() {
+        if in_slot && r.spec == *spec && r.instance.alive() {
+            let http = probe_http(REUSE_HEALTH_TIMEOUT)?;
+            match probe_health(&http, &r.instance.endpoint).await {
+                Ok(()) => {
+                    crate::applog::event(
+                        "neustart",
+                        &format!(
+                            "KI-Laufzeit #{seen_epoch}: {} – sie läuft und antwortet, kein Neustart",
+                            fault.kind()
+                        ),
+                    );
+                    return Ok(r.instance.clone());
+                }
+                Err(why) => crate::applog::event(
+                    "neustart",
+                    &format!("KI-Laufzeit #{seen_epoch}: /health fehlgeschlagen ({why})"),
+                ),
+            }
+        }
+    }
+    on_status(RESTART_NOTICE.to_string());
+    crate::applog::event(
+        "neustart",
+        &format!(
+            "KI-Laufzeit #{seen_epoch}: {} – Neustart",
+            fault.to_string().replace('\n', " | ")
+        ),
+    );
+    if let Some(old) = guard.take() {
+        stop(old, ExitReason::Restarted).await;
+    }
+    let mut progress = |m: String| on_status(format!("Neustart der KI-Laufzeit: {m}"));
+    let r = start_locked(&mut guard, spec, cancel, &mut progress).await;
+    match &r {
+        Ok(i) => crate::applog::event(
+            "neustart",
+            &format!("KI-Laufzeit #{} ersetzt #{seen_epoch}", i.epoch),
+        ),
+        Err(e) => crate::applog::event(
+            "neustart",
+            &format!(
+                "Neustart fehlgeschlagen: {}",
+                e.to_string().replace('\n', " | ")
+            ),
+        ),
+    }
+    r
+}
+
 /// Starts llama-server for the selected model in the background, so the
 /// first request does not wait for the model to load (task confirmed,
 /// model selected). Returns `false` if nothing is to be done (no model,
@@ -732,12 +1448,12 @@ pub async fn warm_up(cancel: &CancellationToken) -> Result<bool, AiError> {
     let model = super::models::selected_model()?;
     server_path()?;
     {
-        let mut guard = SERVER.lock().await;
-        if let Some(r) = guard.as_mut() {
-            if matches!(r.child.try_wait(), Ok(None))
-                && r.model == model.path
-                && r.parallel == model.server_slots()
-                && r.template == model.chat_template()
+        let guard = SERVER.lock().await;
+        if let Some(r) = guard.as_ref() {
+            if r.instance.alive()
+                && r.spec.model == model.path
+                && r.spec.parallel == model.server_slots().max(1)
+                && r.spec.template == model.chat_template()
             {
                 return Ok(false);
             }
@@ -754,16 +1470,332 @@ pub async fn warm_up(cancel: &CancellationToken) -> Result<bool, AiError> {
     Ok(true)
 }
 
-async fn stop(mut r: Running) {
-    let _ = r.child.kill().await;
-    remove_pid_file();
+/// How long [`stop`] waits for the process to end (Windows releases the
+/// model file only then: delete, import).
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// Ends a server and waits (up to [`STOP_WAIT`]) until it is gone.
+async fn stop(r: Running, reason: ExitReason) {
+    if r.instance.alive() {
+        if let Ok(mut rs) = r.reason.lock() {
+            *rs = reason;
+        }
+    }
+    r.kill.cancel();
+    let mut health = r.instance.health.clone();
+    if wait_exit(&mut health, STOP_WAIT).await.is_none() {
+        crate::applog::event(
+            "ende",
+            &format!(
+                "KI-Laufzeit #{} nach {} s noch nicht beendet",
+                r.instance.epoch,
+                STOP_WAIT.as_secs()
+            ),
+        );
+    }
 }
 
 /// Stops the server, if any (cancel, model change, app exit).
 pub async fn shutdown() {
     if let Some(r) = SERVER.lock().await.take() {
-        stop(r).await;
+        stop(r, ExitReason::Stopped).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hang detection
+
+/// Timing of the health probes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timing {
+    /// Pause between two probes.
+    pub interval: Duration,
+    /// Limit of one probe request.
+    pub probe_timeout: Duration,
+    /// `/health` silent this long (and [`Timing::min_fails`] failed probes
+    /// in a row): hung.
+    pub hang_after: Duration,
+    /// Requests running, but `/slots` silent or without progress this
+    /// long: hung.
+    pub stall_after: Duration,
+    pub min_fails: u32,
+}
+
+/// `/health` is answered by its own HTTP threads even under full load
+/// (tools/server/server-http.cpp); `/slots` goes through the task queue
+/// and waits for a running batch, hence the long limit for inference.
+pub const REAL_TIMING: Timing = Timing {
+    interval: Duration::from_secs(30),
+    probe_timeout: Duration::from_secs(5),
+    hang_after: Duration::from_secs(120),
+    stall_after: Duration::from_secs(600),
+    min_fails: 4,
+};
+
+/// Limits of the check before a running server is used again.
+const REUSE_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const REUSE_SLOTS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Result of one probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Healthy,
+    /// A probe failed, but not long enough for a verdict.
+    Suspect,
+    Hung {
+        silent_secs: u64,
+        what: HangKind,
+    },
+}
+
+/// Progress counters of one slot in `/slots` (b11700 `server_slot::to_json`
+/// with `only_metrics`: no prompt or answer text). Any change counts as
+/// progress; the counters restart with every task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotProgress {
+    pub id: i64,
+    pub id_task: i64,
+    pub is_processing: bool,
+    pub n_prompt_tokens_processed: i64,
+    pub n_decoded: i64,
+}
+
+/// Parses the progress counters from a `/slots` answer. Pure.
+pub fn parse_slots(v: &Value) -> Option<Vec<SlotProgress>> {
+    let int = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(-1);
+    v.as_array().map(|slots| {
+        slots
+            .iter()
+            .map(|s| SlotProgress {
+                id: int(s, "id"),
+                id_task: int(s, "id_task"),
+                is_processing: s
+                    .get("is_processing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                n_prompt_tokens_processed: int(s, "n_prompt_tokens_processed"),
+                n_decoded: s
+                    .get("next_token")
+                    .and_then(|n| n.get(0))
+                    .map_or(-1, |n| int(n, "n_decoded")),
+            })
+            .collect()
+    })
+}
+
+/// Decides from probe results whether the server hangs. Pure (time is
+/// passed in), unit-tested.
+#[derive(Debug, Clone)]
+pub struct HealthTracker {
+    timing: Timing,
+    last_probe: Instant,
+    health_ok_at: Instant,
+    fails: u32,
+    busy: bool,
+    slots_ok_at: Instant,
+    progress_at: Instant,
+    last_slots: Option<Vec<SlotProgress>>,
+}
+
+impl HealthTracker {
+    pub fn new(timing: Timing, now: Instant) -> Self {
+        Self {
+            timing,
+            last_probe: now,
+            health_ok_at: now,
+            fails: 0,
+            busy: false,
+            slots_ok_at: now,
+            progress_at: now,
+            last_slots: None,
+        }
+    }
+
+    /// A gap far longer than the probe interval (computer in standby, app
+    /// paused): the time in between says nothing about the server.
+    fn skip_gap(&mut self, now: Instant) {
+        let gap = now.saturating_duration_since(self.last_probe);
+        let expected = self.timing.interval + 2 * self.timing.probe_timeout;
+        if gap > 3 * expected {
+            self.health_ok_at = now;
+            self.slots_ok_at = now;
+            self.progress_at = now;
+            self.fails = 0;
+        }
+        self.last_probe = now;
+    }
+
+    /// Result of a `/health` probe.
+    pub fn health(&mut self, now: Instant, ok: bool) -> Verdict {
+        self.skip_gap(now);
+        if ok {
+            self.health_ok_at = now;
+            self.fails = 0;
+            return Verdict::Healthy;
+        }
+        self.fails += 1;
+        let silent = now.saturating_duration_since(self.health_ok_at);
+        if silent >= self.timing.hang_after && self.fails >= self.timing.min_fails {
+            Verdict::Hung {
+                silent_secs: silent.as_secs(),
+                what: HangKind::Http,
+            }
+        } else {
+            Verdict::Suspect
+        }
+    }
+
+    /// Result of a `/slots` probe (`None`: no answer). Only judged while
+    /// requests run (`busy`); idle time never counts.
+    pub fn slots(
+        &mut self,
+        now: Instant,
+        busy: bool,
+        answer: Option<Vec<SlotProgress>>,
+    ) -> Verdict {
+        if !busy || !self.busy {
+            self.slots_ok_at = now;
+            self.progress_at = now;
+            self.busy = busy;
+            self.last_slots = if busy { answer } else { None };
+            return Verdict::Healthy;
+        }
+        let answered = answer.is_some();
+        if let Some(a) = answer {
+            self.slots_ok_at = now;
+            if self.last_slots.as_ref() != Some(&a) {
+                self.progress_at = now;
+                self.last_slots = Some(a);
+            }
+        }
+        let silent = now.saturating_duration_since(self.slots_ok_at);
+        let stalled = now.saturating_duration_since(self.progress_at);
+        let worst = silent.max(stalled);
+        if worst >= self.timing.stall_after {
+            Verdict::Hung {
+                silent_secs: worst.as_secs(),
+                what: HangKind::Inference,
+            }
+        } else if answered && stalled.is_zero() {
+            Verdict::Healthy
+        } else {
+            Verdict::Suspect
+        }
+    }
+}
+
+async fn probe_health(http: &reqwest::Client, endpoint: &Endpoint) -> Result<(), String> {
+    match http
+        .get(format!("{}/health", endpoint.base_url))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+        Err(e) if e.is_timeout() => Err("keine Antwort".into()),
+        Err(e) => Err(match transport_kind(&e) {
+            TransportKind::Refused => "Verbindung abgelehnt".into(),
+            TransportKind::Lost(m) => m,
+        }),
+    }
+}
+
+/// `/slots` with the key (the server never puts prompts into it: they are
+/// only shown with `LLAMA_SERVER_SLOTS_DEBUG`, which `server_env` removes).
+/// The body is only parsed, never logged.
+async fn probe_slots(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+) -> Result<Vec<SlotProgress>, String> {
+    let r = http
+        .get(format!("{}/slots", endpoint.base_url))
+        .bearer_auth(&endpoint.api_key)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "keine Antwort".to_string()
+            } else {
+                "Verbindungsfehler".to_string()
+            }
+        })?;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status().as_u16()));
+    }
+    let v: Value = r
+        .json()
+        .await
+        .map_err(|_| "unerwartete Antwort".to_string())?;
+    parse_slots(&v).ok_or_else(|| "unerwartete Antwort".to_string())
+}
+
+/// Probes the server every [`Timing::interval`] until `stop`; returns the
+/// hang verdict (the monitor then kills it).
+async fn probe_loop(
+    endpoint: Endpoint,
+    epoch: u64,
+    busy: Arc<AtomicUsize>,
+    timing: Timing,
+    stop: CancellationToken,
+) -> Option<(u64, HangKind)> {
+    let http = probe_http(timing.probe_timeout).ok()?;
+    let mut tracker = HealthTracker::new(timing, Instant::now());
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return None,
+            _ = tokio::time::sleep(timing.interval) => {}
+        }
+        let health = probe_health(&http, &endpoint).await;
+        let verdict = tracker.health(Instant::now(), health.is_ok());
+        if let Err(why) = &health {
+            crate::applog::event(
+                "probe",
+                &format!("KI-Laufzeit #{epoch}: /health fehlgeschlagen ({why})"),
+            );
+        }
+        if let Verdict::Hung { silent_secs, what } = verdict {
+            return Some((silent_secs, what));
+        }
+        let is_busy = busy.load(AtomicOrdering::SeqCst) > 0;
+        let slots = if is_busy {
+            match probe_slots(&http, &endpoint).await {
+                Ok(s) => Some(s),
+                Err(why) => {
+                    crate::applog::event(
+                        "probe",
+                        &format!("KI-Laufzeit #{epoch}: /slots fehlgeschlagen ({why})"),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let verdict = tracker.slots(Instant::now(), is_busy, slots);
+        if let Verdict::Hung { silent_secs, what } = verdict {
+            return Some((silent_secs, what));
+        }
+    }
+}
+
+/// Before a running server is used again: `/health` (2 s) and `/slots`
+/// (5 s) must answer. While requests run, neither is judged with a short
+/// limit (a busy server may answer slowly; `/slots` waits for a batch of
+/// another operation): the process must be alive (checked by the caller),
+/// the monitor judges hangs.
+async fn reuse_check(instance: &Instance) -> Result<(), String> {
+    if instance.busy.load(AtomicOrdering::SeqCst) > 0 {
+        return Ok(());
+    }
+    let http = probe_http(REUSE_HEALTH_TIMEOUT).map_err(|e| e.to_string())?;
+    probe_health(&http, &instance.endpoint)
+        .await
+        .map_err(|why| format!("/health: {why}"))?;
+    let http = probe_http(REUSE_SLOTS_TIMEOUT).map_err(|e| e.to_string())?;
+    probe_slots(&http, &instance.endpoint)
+        .await
+        .map_err(|why| format!("/slots: {why}"))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,29 +2036,168 @@ pub fn parse_completions(raw: &str, n: usize) -> Result<Vec<ChatResponse>, AiErr
         .collect()
 }
 
+/// Shown while the runtime is restarted after a fault.
+pub const RESTART_NOTICE: &str =
+    "Die KI-Laufzeit wurde neu gestartet; der letzte Schritt wird einmal wiederholt …";
+
+/// Steps that saw a fault wait here for the (shared) restart; holds the
+/// last failed restart (epoch of the instance it replaced, its error), so
+/// the waiting steps take that result instead of trying again.
+pub type RecoveryGate = tokio::sync::Mutex<Option<(u64, AiError)>>;
+
+/// Runs one step (`attempt`) on the current instance. After a runtime
+/// fault the step is repeated once on the instance `recover` returns (a
+/// restarted one, or the same one if it still works); a second runtime
+/// fault in the same step is final (`retried: true`). Steps that see the
+/// same fault share one restart: under `gate`, a step whose instance is
+/// already outdated (newer epoch in `current`) only takes the new one, and
+/// a failed restart for its instance is its result, too. A cancel wins at
+/// any point.
+pub async fn with_recovery<I, T, A, AF, R, RF>(
+    current: &Mutex<I>,
+    gate: &RecoveryGate,
+    epoch_of: impl Fn(&I) -> u64,
+    cancel: &CancellationToken,
+    attempt: A,
+    recover: R,
+) -> Result<T, AiError>
+where
+    I: Clone,
+    A: Fn(I) -> AF,
+    AF: Future<Output = Result<T, AiError>>,
+    R: FnOnce(I, RuntimeFault) -> RF,
+    RF: Future<Output = Result<I, AiError>>,
+{
+    let snapshot = || current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let first = snapshot();
+    let seen = epoch_of(&first);
+    let fault = match attempt(first.clone()).await {
+        Err(AiError::Runtime(f)) if f.fault.retriable() && !cancel.is_cancelled() => f.fault,
+        Err(AiError::Runtime(_)) if cancel.is_cancelled() => return Err(AiError::Cancelled),
+        other => return other,
+    };
+    let next = {
+        let mut failed = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AiError::Cancelled),
+            g = gate.lock() => g,
+        };
+        let now = snapshot();
+        if epoch_of(&now) > seen {
+            now
+        } else if let Some((_, e)) = failed.as_ref().filter(|(epoch, _)| *epoch == seen) {
+            return Err(e.clone());
+        } else {
+            let fresh = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                r = recover(first, fault) => match r {
+                    Ok(i) => i,
+                    Err(AiError::Cancelled) => return Err(AiError::Cancelled),
+                    Err(e) => {
+                        *failed = Some((seen, e.clone()));
+                        return Err(e);
+                    }
+                },
+            };
+            *current.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+            fresh
+        }
+    };
+    match attempt(next).await {
+        Err(AiError::Runtime(_)) if cancel.is_cancelled() => Err(AiError::Cancelled),
+        Err(AiError::Runtime(f)) => Err(AiError::Runtime(RuntimeFailure {
+            retried: f.fault.retriable(),
+            fault: f.fault,
+        })),
+        other => other,
+    }
+}
+
+type RecoverFn = Arc<
+    dyn Fn(
+            Instance,
+            RuntimeFault,
+        ) -> futures_util::future::BoxFuture<'static, Result<Instance, AiError>>
+        + Send
+        + Sync,
+>;
+
 /// HTTP client for the running llama-server.
 pub struct LlamaClient {
     http: reqwest::Client,
-    endpoint: Endpoint,
+    /// The instance requests go to (replaced after a restart).
+    current: Mutex<Instance>,
+    /// Steps that saw a fault wait here for the (shared) restart.
+    gate: RecoveryGate,
+    /// Restarts the runtime (supervised clients only).
+    recover: Option<RecoverFn>,
     cancel: CancellationToken,
     /// `/apply-template` results by exact message list. The template output
     /// depends on every message, so only identical requests (the N
     /// solution requests of one run, JSON retries) share an entry; a cache
     /// "per prompt type" with placeholders would be wrong for templates
     /// that escape or transform the content. The lock is held during the
-    /// request, so concurrent identical requests cost one call.
+    /// request, so concurrent identical requests cost one call. Still
+    /// valid after a restart (same model and template).
     templates: tokio::sync::Mutex<HashMap<String, String>>,
     template_calls: AtomicUsize,
+    restarts: Arc<AtomicUsize>,
 }
 
 impl LlamaClient {
+    /// A client without restarts (tests): runtime faults are final.
     pub fn new(endpoint: Endpoint, cancel: CancellationToken) -> Result<Self, AiError> {
+        Self::build(Instance::detached(endpoint), None, cancel)
+    }
+
+    /// A client for a monitored server: after a crash, hang or lost
+    /// connection the runtime is restarted (`spec`) and the step repeated
+    /// once; `notice` gets the German status line for that.
+    pub fn supervised(
+        instance: Instance,
+        spec: ServerSpec,
+        cancel: CancellationToken,
+        notice: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<Self, AiError> {
+        let notice = Arc::new(notice);
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let counter = restarts.clone();
+        let token = cancel.clone();
+        let recover: RecoverFn = Arc::new(move |seen, fault| {
+            let spec = spec.clone();
+            let token = token.clone();
+            let notice = notice.clone();
+            let counter = counter.clone();
+            Box::pin(async move {
+                let seen_epoch = seen.epoch;
+                let r = recover(&spec, &seen, &fault, &token, |m| notice(m)).await;
+                // The same instance back: it still worked, no restart.
+                if r.as_ref().is_ok_and(|i| i.epoch != seen_epoch) {
+                    counter.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                r
+            })
+        });
+        let mut client = Self::build(instance, Some(recover), cancel)?;
+        client.restarts = restarts;
+        Ok(client)
+    }
+
+    fn build(
+        instance: Instance,
+        recover: Option<RecoverFn>,
+        cancel: CancellationToken,
+    ) -> Result<Self, AiError> {
         Ok(Self {
-            http: local_http(REQUEST_TIMEOUT)?,
-            endpoint,
+            http: local_http()?,
+            current: Mutex::new(instance),
+            gate: tokio::sync::Mutex::new(None),
+            recover,
             cancel,
             templates: tokio::sync::Mutex::new(HashMap::new()),
             template_calls: AtomicUsize::new(0),
+            restarts: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1035,32 +2206,95 @@ impl LlamaClient {
         self.template_calls.load(AtomicOrdering::Relaxed)
     }
 
-    async fn template(&self, req: &ChatRequest) -> Result<String, AiError> {
+    /// How often the runtime was restarted for this client (measured
+    /// speeds of such a run are not stored).
+    pub fn restarts(&self) -> usize {
+        self.restarts.load(AtomicOrdering::SeqCst)
+    }
+
+    /// One step with the restart rule of [`with_recovery`].
+    async fn step<T, A, AF>(&self, attempt: A) -> Result<T, AiError>
+    where
+        A: Fn(Instance) -> AF,
+        AF: Future<Output = Result<T, AiError>>,
+    {
+        let run = with_recovery(
+            &self.current,
+            &self.gate,
+            |i: &Instance| i.epoch,
+            &self.cancel,
+            &attempt,
+            |seen, fault| {
+                let recover = self.recover.clone();
+                async move {
+                    match recover {
+                        Some(r) => r(seen, fault).await,
+                        // No restart possible: the fault is final.
+                        None => Err(AiError::Runtime(RuntimeFailure {
+                            fault,
+                            retried: false,
+                        })),
+                    }
+                }
+            },
+        );
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(AiError::Cancelled),
+            r = run => r,
+        }
+    }
+
+    async fn template(&self, inst: &Instance, req: &ChatRequest) -> Result<String, AiError> {
         let key = serde_json::to_string(&req.messages).map_err(|e| AiError::Http(e.to_string()))?;
         let mut cache = self.templates.lock().await;
         if let Some(p) = cache.get(&key) {
             return Ok(p.clone());
         }
         self.template_calls.fetch_add(1, AtomicOrdering::Relaxed);
-        let prompt = parse_template(&self.post("/apply-template", &template_body(req)).await?)?;
+        let prompt = parse_template(
+            &self
+                .post(inst, "/apply-template", &template_body(req))
+                .await?,
+        )?;
         cache.insert(key, prompt.clone());
         Ok(prompt)
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Result<String, AiError> {
-        let resp = self
-            .http
-            .post(format!("{}{path}", self.endpoint.base_url))
-            .bearer_auth(&self.endpoint.api_key)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| AiError::Http(e.to_string()))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AiError::Http(e.to_string()))?;
+    /// One request; while it runs, the monitor's verdict (exit, hang) ends
+    /// it with a runtime fault, as does a failed transport.
+    async fn post(&self, inst: &Instance, path: &str, body: &Value) -> Result<String, AiError> {
+        let _busy = BusyGuard::new(&inst.busy);
+        let mut health = inst.health.clone();
+        let send = async {
+            let resp = self
+                .http
+                .post(format!("{}{path}", inst.endpoint.base_url))
+                .bearer_auth(&inst.endpoint.api_key)
+                .json(body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            Ok::<_, reqwest::Error>((status, text))
+        };
+        let (status, text) = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(AiError::Cancelled),
+            seen = wait_fault(&mut health) => {
+                let fault = fault_of(seen, &mut health, None).await;
+                return Err(self.runtime_error(inst, path, fault));
+            }
+            r = send => match r {
+                Ok(ok) => ok,
+                Err(e) if e.is_builder() => return Err(AiError::Http(e.to_string())),
+                Err(e) => {
+                    let seen = inst.health();
+                    let fault = fault_of(seen, &mut health, Some(transport_kind(&e))).await;
+                    return Err(self.runtime_error(inst, path, fault));
+                }
+            },
+        };
         if !status.is_success() {
             let snippet: String = text.chars().take(300).collect();
             if context_exceeded(&text) {
@@ -1073,22 +2307,52 @@ impl LlamaClient {
         }
         Ok(text)
     }
+
+    fn runtime_error(&self, inst: &Instance, path: &str, fault: RuntimeFault) -> AiError {
+        if !self.cancel.is_cancelled() {
+            crate::applog::event(
+                "anfrage",
+                &format!(
+                    "KI-Laufzeit #{}: {path} fehlgeschlagen – {}",
+                    inst.epoch,
+                    fault.kind()
+                ),
+            );
+        }
+        AiError::Runtime(RuntimeFailure {
+            fault,
+            retried: false,
+        })
+    }
+
+    async fn chat_once(&self, inst: Instance, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let prompt = full_prompt(&self.template(&inst, req).await?, req);
+        let raw = self
+            .post(&inst, "/completion", &completion_body(&prompt, req))
+            .await?;
+        Ok(assemble_answer(req, parse_completion(&raw)?))
+    }
+
+    async fn chat_n_once(
+        &self,
+        inst: Instance,
+        req: &ChatRequest,
+        n: usize,
+    ) -> Result<Vec<ChatResponse>, AiError> {
+        let prompt = full_prompt(&self.template(&inst, req).await?, req);
+        let raw = self
+            .post(&inst, "/completion", &completion_body_n(&prompt, req, n))
+            .await?;
+        Ok(parse_completions(&raw, n)?
+            .into_iter()
+            .map(|r| assemble_answer(req, r))
+            .collect())
+    }
 }
 
 impl Llm for LlamaClient {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let send = async {
-            let prompt = full_prompt(&self.template(req).await?, req);
-            let raw = self
-                .post("/completion", &completion_body(&prompt, req))
-                .await?;
-            Ok(assemble_answer(req, parse_completion(&raw)?))
-        };
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => Err(AiError::Cancelled),
-            r = send => r,
-        }
+        self.step(|inst| self.chat_once(inst, req)).await
     }
 
     async fn chat_n(&self, req: &ChatRequest, n: usize) -> Result<Vec<ChatResponse>, AiError> {
@@ -1097,21 +2361,7 @@ impl Llm for LlamaClient {
         }
         // Dropping the request on cancel closes the connection; the server
         // then stops all child slots.
-        let send = async {
-            let prompt = full_prompt(&self.template(req).await?, req);
-            let raw = self
-                .post("/completion", &completion_body_n(&prompt, req, n))
-                .await?;
-            Ok(parse_completions(&raw, n)?
-                .into_iter()
-                .map(|r| assemble_answer(req, r))
-                .collect())
-        };
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => Err(AiError::Cancelled),
-            r = send => r,
-        }
+        self.step(|inst| self.chat_n_once(inst, req, n)).await
     }
 }
 
@@ -1200,9 +2450,24 @@ mod tests {
         assert_eq!(pair("--threads-batch"), "6");
         assert_eq!(pair("--parallel"), "3");
         assert_eq!(pair("--flash-attn"), "on");
-        for flag in ["--no-webui", "--offline", "--jinja", "--kv-unified"] {
+        for flag in [
+            "--no-webui",
+            "--offline",
+            "--jinja",
+            "--kv-unified",
+            "--log-timestamps",
+            "--log-prefix",
+        ] {
             assert!(args.iter().any(|a| a == flag), "{flag}");
         }
+        // Never debug level (request bodies) or verbose logging.
+        assert_eq!(pair("--log-verbosity"), "3");
+        assert_eq!(pair("--log-colors"), "off");
+        assert!(!args.iter().any(|a| a == "-v" || a == "--verbose"));
+        // The log names the model file, not its path.
+        let logged = args_for_log(&args);
+        assert!(logged.contains("-m model.gguf "), "{logged}");
+        assert!(!logged.contains("/m/"), "{logged}");
         // Default: f16 KV cache (no flag); q8_0 only when memory is short.
         assert!(!args.iter().any(|a| a.starts_with("--cache-type")));
         let quant = server_args(&ServerConfig {
@@ -1576,6 +2841,714 @@ mod tests {
         assert!(m.contains("unbekannt"), "{m}");
     }
 
+    fn exit(code: Option<i32>, signal: Option<i32>, reason: ExitReason) -> ExitInfo {
+        ExitInfo {
+            code,
+            signal,
+            reason,
+            log_tail: vec!["letzte Zeile".into()],
+        }
+    }
+
+    #[test]
+    fn exit_status_beats_hang_verdict_beats_transport_error() {
+        let crashed = exit(None, Some(9), ExitReason::Natural);
+        let f = classify(
+            Some(&crashed),
+            Some((130, HangKind::Http)),
+            Some(TransportKind::Refused),
+        );
+        match &f {
+            RuntimeFault::Crashed {
+                signal,
+                explanation,
+                log_tail,
+                ..
+            } => {
+                assert_eq!(*signal, Some(9));
+                assert!(explanation.contains("Speichermangel"), "{explanation}");
+                assert_eq!(log_tail, &["letzte Zeile"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(f
+            .to_string()
+            .starts_with("Die KI-Laufzeit ist abgestürzt (Signal 9)."));
+        let hung = ExitReason::Hung {
+            silent_secs: 600,
+            what: HangKind::Inference,
+        };
+        assert_eq!(
+            classify(Some(&exit(None, Some(9), hung)), None, None),
+            RuntimeFault::Hung {
+                silent_secs: 600,
+                what: HangKind::Inference
+            }
+        );
+        assert_eq!(
+            classify(
+                None,
+                Some((121, HangKind::Http)),
+                Some(TransportKind::Refused)
+            ),
+            RuntimeFault::Hung {
+                silent_secs: 121,
+                what: HangKind::Http
+            }
+        );
+        assert_eq!(
+            classify(None, None, Some(TransportKind::Refused)),
+            RuntimeFault::Unreachable
+        );
+        assert!(matches!(
+            classify(None, None, Some(TransportKind::Lost("x".into()))),
+            RuntimeFault::ConnectionLost(_)
+        ));
+        // Stopped on purpose: no restart; killed for a restart: repeatable.
+        let stopped = classify(Some(&exit(Some(1), None, ExitReason::Stopped)), None, None);
+        assert_eq!(stopped, RuntimeFault::Stopped);
+        assert!(!stopped.retriable());
+        let restarted = classify(
+            Some(&exit(Some(1), None, ExitReason::Restarted)),
+            None,
+            None,
+        );
+        assert!(restarted.retriable());
+    }
+
+    #[test]
+    fn crash_explanations() {
+        let w = |c: u32| explain_crash(Some(c as i32), None, "");
+        assert!(w(0xC000_0005).contains("Speicherzugriffsfehler"));
+        assert!(w(0xC000_0409).contains("internen Fehlers"));
+        assert!(w(0xC000_00FD).contains("Stapelüberlauf"));
+        assert!(w(0xC000_001D).contains("AVX2"));
+        assert!(w(0xC000_0135).contains("Visual C++"));
+        assert!(explain_crash(None, Some(9), "").contains("Speichermangel"));
+        assert!(explain_crash(None, Some(11), "").contains("Speicherzugriffsfehler"));
+        assert!(explain_crash(None, Some(4), "").contains("AVX2"));
+        assert!(
+            explain_crash(Some(1), None, "ggml: failed to allocate buffer")
+                .contains("Arbeitsspeicher")
+        );
+        assert_eq!(explain_crash(Some(1), None, "irgendwas"), "");
+        // Windows codes are shown in hex.
+        let f = classify(
+            Some(&exit(
+                Some(0xC000_0005_u32 as i32),
+                None,
+                ExitReason::Natural,
+            )),
+            None,
+            None,
+        );
+        assert!(f.to_string().contains("Exit-Code 0xC0000005"), "{f}");
+    }
+
+    #[test]
+    fn log_tail_is_short_and_redacted() {
+        let log: Vec<String> = (0..10)
+            .map(|i| format!("zeile {i}"))
+            .chain(["x".repeat(500), String::new()])
+            .collect();
+        let t = tail_lines(&log);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t[0], "zeile 6");
+        assert_eq!(t[4].chars().count(), 200);
+    }
+
+    fn plain_request() -> ChatRequest {
+        ChatRequest {
+            messages: vec![ChatMessage::user("u")],
+            temperature: 0.7,
+            max_tokens: 5,
+            json_schema: None,
+            seed: None,
+            prefill: None,
+            stop: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_connection_is_unreachable() {
+        // A port that was free a moment ago: nothing listens.
+        let port = free_port().unwrap();
+        let http = local_http().unwrap();
+        let e = http
+            .post(format!("http://127.0.0.1:{port}/completion"))
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(transport_kind(&e), TransportKind::Refused);
+        assert_eq!(
+            classify(None, None, Some(transport_kind(&e))),
+            RuntimeFault::Unreachable
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_connection_is_lost() {
+        use tokio::io::AsyncReadExt;
+        // Reads the request, then resets the connection (linger 0).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                #[allow(deprecated)] // blocking is fine here: linger 0
+                let _ = sock.set_linger(Some(Duration::ZERO));
+                drop(sock);
+            }
+        });
+        let http = local_http().unwrap();
+        let e = http
+            .post(format!("http://{addr}/completion"))
+            .json(&completion_body("p", &plain_request()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(transport_kind(&e), TransportKind::Lost(_)),
+            "{e:?}"
+        );
+    }
+
+    /// A stand-in process under the monitor (`sleep`).
+    #[cfg(unix)]
+    fn supervised_sleep(timing: Timing) -> (Running, u32) {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30").kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+        let log = Arc::new(Mutex::new(VecDeque::from(vec![
+            "srv  load_model: geladen".to_string()
+        ])));
+        let started = Started {
+            child,
+            endpoint: Endpoint {
+                base_url: format!("http://127.0.0.1:{}", free_port().unwrap()),
+                api_key: "k".into(),
+            },
+            epoch: NEXT_EPOCH.fetch_add(1, AtomicOrdering::SeqCst),
+            log,
+        };
+        let spec = ServerSpec {
+            model: "/m/x.gguf".into(),
+            parallel: 1,
+            template: ChatTemplate::FromModel,
+        };
+        (supervise(started, spec, timing), pid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_reports_a_killed_server_as_crash() {
+        let (running, pid) = supervised_sleep(REAL_TIMING);
+        assert!(running.instance.alive());
+        // Killed from outside (like the out-of-memory killer).
+        // SAFETY: plain syscall on our own child process.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        let mut health = running.instance.health.clone();
+        let seen = tokio::time::timeout(Duration::from_secs(5), wait_fault(&mut health))
+            .await
+            .unwrap();
+        let ServerHealth::Exited(info) = seen else {
+            panic!("{seen:?}")
+        };
+        assert_eq!(info.reason, ExitReason::Natural);
+        assert_eq!(info.signal, Some(9));
+        assert_eq!(info.log_tail, ["srv  load_model: geladen"]);
+        let fault = classify(Some(&info), None, None);
+        assert!(fault.retriable());
+        assert!(fault.to_string().contains("Signal 9"), "{fault}");
+        assert!(!running.instance.alive());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_waits_for_the_end_and_marks_it_intentional() {
+        let (running, _) = supervised_sleep(REAL_TIMING);
+        let instance = running.instance.clone();
+        let started = Instant::now();
+        stop(running, ExitReason::Stopped).await;
+        assert!(started.elapsed() < STOP_WAIT);
+        let ServerHealth::Exited(info) = instance.health() else {
+            panic!("still running")
+        };
+        assert_eq!(info.reason, ExitReason::Stopped);
+        assert_eq!(classify(Some(&info), None, None), RuntimeFault::Stopped);
+        // Stopped for a restart: the requests on it may be repeated.
+        let (running, _) = supervised_sleep(REAL_TIMING);
+        let instance = running.instance.clone();
+        stop(running, ExitReason::Restarted).await;
+        let ServerHealth::Exited(info) = instance.health() else {
+            panic!("still running")
+        };
+        assert!(classify(Some(&info), None, None).retriable());
+    }
+
+    #[cfg(unix)]
+    const FAST: Timing = Timing {
+        interval: Duration::from_millis(40),
+        probe_timeout: Duration::from_millis(40),
+        hang_after: Duration::from_millis(250),
+        stall_after: Duration::from_millis(400),
+        min_fails: 3,
+    };
+
+    fn at(base: Instant, secs: u64) -> Instant {
+        base + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn http_hang_needs_120_s_and_4_failed_probes() {
+        let t0 = Instant::now();
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        assert_eq!(h.health(at(t0, 30), true), Verdict::Healthy);
+        // Silent from 30 s on: probes at 60, 90, 120, 149 s.
+        assert_eq!(h.health(at(t0, 60), false), Verdict::Suspect);
+        assert_eq!(h.health(at(t0, 90), false), Verdict::Suspect);
+        assert_eq!(h.health(at(t0, 120), false), Verdict::Suspect);
+        // 119 s silent, 4 failures: not yet.
+        assert_eq!(h.health(at(t0, 149), false), Verdict::Suspect);
+        assert_eq!(
+            h.health(at(t0, 150), false),
+            Verdict::Hung {
+                silent_secs: 120,
+                what: HangKind::Http
+            }
+        );
+        // An answer resets everything.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        for s in [30, 60, 90] {
+            assert_eq!(h.health(at(t0, s), false), Verdict::Suspect);
+        }
+        assert_eq!(h.health(at(t0, 120), true), Verdict::Healthy);
+        for s in [150, 180] {
+            assert_eq!(h.health(at(t0, s), false), Verdict::Suspect);
+        }
+        // 120 s silent, but only 3 failures in a row (one probe missed).
+        assert_eq!(h.health(at(t0, 240), false), Verdict::Suspect);
+        assert!(matches!(h.health(at(t0, 270), false), Verdict::Hung { .. }));
+    }
+
+    #[test]
+    fn standby_gap_is_no_hang() {
+        let t0 = Instant::now();
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        assert_eq!(h.health(at(t0, 30), false), Verdict::Suspect);
+        // The computer slept for an hour: the first probe after it fails.
+        for s in [3630, 3660, 3690] {
+            assert_eq!(h.health(at(t0, s), false), Verdict::Suspect);
+        }
+        assert_eq!(h.health(at(t0, 3700), true), Verdict::Healthy);
+        // Busy across standby: no inference verdict either.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        h.slots(at(t0, 30), true, None);
+        h.health(at(t0, 3630), true);
+        assert_eq!(h.slots(at(t0, 3630), true, None), Verdict::Suspect);
+    }
+
+    fn slot(task: i64, decoded: i64) -> Vec<SlotProgress> {
+        vec![SlotProgress {
+            id: 0,
+            id_task: task,
+            is_processing: true,
+            n_prompt_tokens_processed: 100,
+            n_decoded: decoded,
+        }]
+    }
+
+    #[test]
+    fn inference_hang_only_while_busy() {
+        let t0 = Instant::now();
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        // Idle for an hour: never a verdict.
+        for m in 1..60 {
+            assert_eq!(h.slots(at(t0, m * 60), false, None), Verdict::Healthy);
+        }
+        // Busy from 3600 s on, progress until 3700 s.
+        assert_eq!(
+            h.slots(at(t0, 3600), true, Some(slot(1, 0))),
+            Verdict::Healthy
+        );
+        assert_eq!(
+            h.slots(at(t0, 3700), true, Some(slot(1, 50))),
+            Verdict::Healthy
+        );
+        // Same counters: no progress, but < 10 min.
+        assert_eq!(
+            h.slots(at(t0, 4000), true, Some(slot(1, 50))),
+            Verdict::Suspect
+        );
+        assert_eq!(
+            h.slots(at(t0, 4299), true, Some(slot(1, 50))),
+            Verdict::Suspect
+        );
+        assert_eq!(
+            h.slots(at(t0, 4300), true, Some(slot(1, 50))),
+            Verdict::Hung {
+                silent_secs: 600,
+                what: HangKind::Inference
+            }
+        );
+        // A new task restarts the counters: that is progress.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        h.slots(at(t0, 0), true, Some(slot(1, 900)));
+        assert_eq!(
+            h.slots(at(t0, 590), true, Some(slot(2, 0))),
+            Verdict::Healthy
+        );
+        assert_eq!(
+            h.slots(at(t0, 1180), true, Some(slot(2, 0))),
+            Verdict::Suspect
+        );
+        // /slots silent (a long batch) for 10 min while busy: hung.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        h.slots(at(t0, 0), true, Some(slot(1, 0)));
+        assert_eq!(h.slots(at(t0, 300), true, None), Verdict::Suspect);
+        assert!(matches!(
+            h.slots(at(t0, 600), true, None),
+            Verdict::Hung {
+                what: HangKind::Inference,
+                ..
+            }
+        ));
+        // Idle in between resets the clock.
+        let mut h = HealthTracker::new(REAL_TIMING, t0);
+        h.slots(at(t0, 0), true, Some(slot(1, 0)));
+        h.slots(at(t0, 500), false, None);
+        assert_eq!(
+            h.slots(at(t0, 900), true, Some(slot(1, 0))),
+            Verdict::Healthy
+        );
+        assert_eq!(
+            h.slots(at(t0, 1000), true, Some(slot(1, 0))),
+            Verdict::Suspect
+        );
+    }
+
+    #[test]
+    fn slots_progress_is_parsed_without_texts() {
+        // b11700 `server_slot::to_json(only_metrics = true)`.
+        let v = json!([
+            {"id": 0, "n_ctx": 6144, "speculative": false, "is_processing": true,
+             "id_task": 17, "n_prompt_tokens": 900, "n_prompt_tokens_processed": 512,
+             "n_prompt_tokens_cache": 0, "params": {},
+             "next_token": [{"has_next_token": true, "has_new_line": false,
+                             "n_remain": 100, "n_decoded": 33}]},
+            {"id": 1, "n_ctx": 6144, "speculative": false, "is_processing": false}
+        ]);
+        let p = parse_slots(&v).unwrap();
+        assert_eq!(
+            p[0],
+            SlotProgress {
+                id: 0,
+                id_task: 17,
+                is_processing: true,
+                n_prompt_tokens_processed: 512,
+                n_decoded: 33
+            }
+        );
+        assert_eq!(p[1].id_task, -1);
+        assert!(!p[1].is_processing);
+        assert!(parse_slots(&json!({"error": "x"})).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_kills_a_server_whose_health_does_not_answer() {
+        // Nothing listens on the endpoint: every /health probe fails.
+        let (running, _) = supervised_sleep(FAST);
+        let mut health = running.instance.health.clone();
+        let seen = tokio::time::timeout(Duration::from_secs(10), wait_fault(&mut health))
+            .await
+            .unwrap();
+        let fault = fault_of(seen, &mut health, None).await;
+        assert!(
+            matches!(
+                fault,
+                RuntimeFault::Hung {
+                    what: HangKind::Http,
+                    ..
+                }
+            ),
+            "{fault:?}"
+        );
+        let ServerHealth::Exited(info) = running.instance.health() else {
+            panic!("not killed")
+        };
+        assert!(matches!(info.reason, ExitReason::Hung { .. }));
+    }
+
+    fn crash() -> AiError {
+        AiError::Runtime(RuntimeFailure {
+            fault: RuntimeFault::ConnectionLost("weg".into()),
+            retried: false,
+        })
+    }
+
+    /// `with_recovery` on plain epochs: `faults` says how many attempts on
+    /// which epoch fail; counts attempts and restarts.
+    struct Scripted {
+        current: Mutex<u64>,
+        gate: RecoveryGate,
+        attempts: AtomicUsize,
+        recovers: AtomicUsize,
+        cancel: CancellationToken,
+    }
+
+    impl Scripted {
+        fn new() -> Self {
+            Self {
+                current: Mutex::new(1),
+                gate: tokio::sync::Mutex::new(None),
+                attempts: AtomicUsize::new(0),
+                recovers: AtomicUsize::new(0),
+                cancel: CancellationToken::new(),
+            }
+        }
+
+        /// One step; attempts on an epoch in `bad` fail.
+        async fn step(&self, bad: &[u64]) -> Result<u64, AiError> {
+            with_recovery(
+                &self.current,
+                &self.gate,
+                |e: &u64| *e,
+                &self.cancel,
+                |epoch| async move {
+                    self.attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if bad.contains(&epoch) {
+                        Err(crash())
+                    } else {
+                        Ok(epoch)
+                    }
+                },
+                |seen, _fault| async move {
+                    self.recovers.fetch_add(1, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(seen + 1)
+                },
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn one_fault_one_restart_two_attempts() {
+        let s = Scripted::new();
+        assert_eq!(s.step(&[1]).await.unwrap(), 2);
+        assert_eq!(s.attempts.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn second_fault_in_the_same_step_is_final() {
+        let s = Scripted::new();
+        let e = s.step(&[1, 2]).await.unwrap_err();
+        match &e {
+            AiError::Runtime(f) => assert!(f.retried),
+            other => panic!("{other:?}"),
+        }
+        assert!(e.ends_run());
+        assert!(e.to_string().contains("ohne Erfolg"), "{e}");
+        // Exactly one repetition, no loop.
+        assert_eq!(s.attempts.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_steps_share_one_restart() {
+        let s = Scripted::new();
+        let rs = futures_util::future::join_all((0..3).map(|_| s.step(&[1]))).await;
+        assert!(rs.iter().all(|r| r.as_ref().unwrap() == &2), "{rs:?}");
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(s.attempts.load(AtomicOrdering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn restart_budget_is_per_step() {
+        let s = Scripted::new();
+        assert_eq!(s.step(&[1]).await.unwrap(), 2);
+        // A later step: the new instance breaks, too – again one restart.
+        assert_eq!(s.step(&[1, 2]).await.unwrap(), 3);
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn stopped_runtime_is_not_restarted_and_cancel_wins() {
+        let s = Scripted::new();
+        let r: Result<(), AiError> = with_recovery(
+            &s.current,
+            &s.gate,
+            |e: &u64| *e,
+            &s.cancel,
+            |_| async {
+                Err(AiError::Runtime(RuntimeFailure {
+                    fault: RuntimeFault::Stopped,
+                    retried: false,
+                }))
+            },
+            |_, _| async { panic!("no restart") },
+        )
+        .await;
+        assert!(matches!(r, Err(AiError::Runtime(f)) if !f.retried));
+        // Cancelled while the restart runs.
+        let s = Scripted::new();
+        let c = s.cancel.clone();
+        let r: Result<u64, AiError> = with_recovery(
+            &s.current,
+            &s.gate,
+            |e: &u64| *e,
+            &s.cancel,
+            |_| async { Err(crash()) },
+            |_, _| async move {
+                c.cancel();
+                std::future::pending::<Result<u64, AiError>>().await
+            },
+        )
+        .await;
+        assert!(matches!(r, Err(AiError::Cancelled)));
+        // A fault after a cancel is reported as cancel.
+        let s = Scripted::new();
+        s.cancel.cancel();
+        let r: Result<u64, AiError> = with_recovery(
+            &s.current,
+            &s.gate,
+            |e: &u64| *e,
+            &s.cancel,
+            |_| async { Err(crash()) },
+            |_, _| async { panic!("no restart") },
+        )
+        .await;
+        assert!(matches!(r, Err(AiError::Cancelled)));
+    }
+
+    /// A llama-server stand-in that resets every connection.
+    async fn resetting_server() -> std::net::SocketAddr {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                #[allow(deprecated)] // blocking is fine here: linger 0
+                let _ = sock.set_linger(Some(Duration::ZERO));
+                drop(sock);
+            }
+        });
+        addr
+    }
+
+    fn endpoint(addr: std::net::SocketAddr) -> Endpoint {
+        Endpoint {
+            base_url: format!("http://{addr}"),
+            api_key: "k".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn client_restarts_once_and_repeats_the_step() {
+        let broken = resetting_server().await;
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        let good = fake_server(counts.clone()).await;
+        let recovers = Arc::new(AtomicUsize::new(0));
+        let n = recovers.clone();
+        let recover: RecoverFn = Arc::new(move |seen, fault| {
+            n.fetch_add(1, AtomicOrdering::SeqCst);
+            assert!(
+                matches!(fault, RuntimeFault::ConnectionLost(_)),
+                "{fault:?}"
+            );
+            Box::pin(async move {
+                let mut i = Instance::detached(endpoint(good));
+                i.epoch = seen.epoch + 1;
+                Ok(i)
+            })
+        });
+        let client = LlamaClient::build(
+            Instance::detached(endpoint(broken)),
+            Some(recover),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let rs = client.chat_n(&plain_request(), 3).await.unwrap();
+        assert_eq!(rs.len(), 3);
+        assert_eq!(recovers.load(AtomicOrdering::SeqCst), 1);
+        // The next step goes to the new instance directly.
+        client.chat(&plain_request()).await.unwrap();
+        assert_eq!(recovers.load(AtomicOrdering::SeqCst), 1);
+        let c = counts.lock().unwrap().clone();
+        assert_eq!(c.get("/completion"), Some(&2), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn client_without_restart_reports_the_fault() {
+        let broken = resetting_server().await;
+        let client = LlamaClient::new(endpoint(broken), CancellationToken::new()).unwrap();
+        let e = client.chat(&plain_request()).await.unwrap_err();
+        assert!(
+            matches!(&e, AiError::Runtime(f) if matches!(f.fault, RuntimeFault::ConnectionLost(_))),
+            "{e:?}"
+        );
+        // Nothing listens: unreachable.
+        let port = free_port().unwrap();
+        let client = LlamaClient::new(
+            Endpoint {
+                base_url: format!("http://127.0.0.1:{port}"),
+                api_key: "k".into(),
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let e = client.chat(&plain_request()).await.unwrap_err();
+        assert!(
+            matches!(&e, AiError::Runtime(f) if f.fault == RuntimeFault::Unreachable),
+            "{e:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_ends_when_the_monitored_server_dies() {
+        // The server accepts but never answers; its process is killed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut keep = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                keep.push(sock);
+            }
+        });
+        let (running, pid) = supervised_sleep(REAL_TIMING);
+        let mut instance = running.instance.clone();
+        instance.endpoint = endpoint(addr);
+        let client = LlamaClient::build(instance.clone(), None, CancellationToken::new()).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // SAFETY: plain syscall on our own child process.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        });
+        let e = tokio::time::timeout(Duration::from_secs(5), client.chat(&plain_request()))
+            .await
+            .expect("the monitor ends the request")
+            .unwrap_err();
+        assert!(
+            matches!(&e, AiError::Runtime(f) if matches!(f.fault, RuntimeFault::Crashed { signal: Some(9), .. })),
+            "{e:?}"
+        );
+        // The busy counter is back at 0.
+        assert_eq!(instance.busy.load(AtomicOrdering::SeqCst), 0);
+        drop(running);
+    }
+
     #[test]
     fn request_bodies() {
         let req = ChatRequest {
@@ -1667,5 +3640,155 @@ mod tests {
         // A cold cache reports 0, not "unknown".
         let r = parse_completion(r#"{"content":"x","timings":{"cache_n":0}}"#).unwrap();
         assert_eq!(r.cached_tokens, Some(0));
+    }
+
+    /// A server that keeps connections open (HTTP/1.1 keep-alive) and
+    /// counts accepted connections.
+    async fn keep_alive_server(accepts: Arc<AtomicUsize>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                accepts.fetch_add(1, AtomicOrdering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buf.drain(..end + 4);
+                            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn requests_to_the_runtime_never_reuse_idle_connections() {
+        // llama-server (cpp-httplib) closes idle keep-alive connections
+        // after about 5 s; a reused one then breaks mid-request.
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let addr = keep_alive_server(accepts.clone()).await;
+        let http = local_http().unwrap();
+        for _ in 0..2 {
+            let r = http.get(format!("http://{addr}/x")).send().await.unwrap();
+            assert_eq!(r.text().await.unwrap(), "ok");
+        }
+        assert_eq!(accepts.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn reuse_check_while_busy_relies_on_the_process_state() {
+        // Nothing listens: /health fails. While requests run, a short
+        // /health timeout says nothing (the monitor judges the server).
+        let port = free_port().unwrap();
+        let instance = Instance::detached(Endpoint {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: "k".into(),
+        });
+        assert!(reuse_check(&instance).await.is_err());
+        let _busy = BusyGuard::new(&instance.busy);
+        assert_eq!(reuse_check(&instance).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_steps_share_a_failed_restart() {
+        let s = Scripted::new();
+        let rs = futures_util::future::join_all((0..3).map(|_| {
+            with_recovery(
+                &s.current,
+                &s.gate,
+                |e: &u64| *e,
+                &s.cancel,
+                |_| async {
+                    s.attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err::<u64, _>(crash())
+                },
+                |_, _| async {
+                    s.recovers.fetch_add(1, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(AiError::Start("Modell fehlt".into()))
+                },
+            )
+        }))
+        .await;
+        assert!(
+            rs.iter()
+                .all(|r| matches!(r, Err(AiError::Start(m)) if m == "Modell fehlt")),
+            "{rs:?}"
+        );
+        // One restart attempt for all; the waiting steps take its result.
+        assert_eq!(s.recovers.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(s.attempts.load(AtomicOrdering::SeqCst), 3);
+    }
+
+    #[test]
+    fn loading_is_awaited_while_the_server_answers() {
+        let s = Duration::from_secs;
+        assert!(!load_gives_up(s(30), s(30)));
+        // Never any answer: broken.
+        assert!(load_gives_up(s(120), s(120)));
+        // Answers "loading" all the time: wait, up to the upper limit.
+        assert!(!load_gives_up(s(300), s(1)));
+        assert!(!load_gives_up(s(599), s(0)));
+        assert!(load_gives_up(s(600), s(0)));
+        // Answered once, then silent too long.
+        assert!(load_gives_up(s(400), s(120)));
+    }
+
+    #[tokio::test]
+    async fn server_log_lines_survive_invalid_utf8() {
+        let bytes: &[u8] = b"a\n\xff\xfe b\r\nc";
+        let mut lines = Vec::new();
+        drain_lines(bytes, |l| lines.push(l)).await;
+        assert_eq!(lines, vec!["a", "\u{FFFD}\u{FFFD} b", "c"]);
+    }
+
+    /// `recover` on the global server slot (the only unit test using it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_keeps_a_healthy_runtime_and_never_restarts_a_stopped_one() {
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        let good = fake_server(counts.clone()).await;
+        let (mut running, _) = supervised_sleep(REAL_TIMING);
+        running.instance.endpoint = endpoint(good);
+        let spec = running.spec.clone();
+        let seen = running.instance.clone();
+        *SERVER.lock().await = Some(running);
+        let cancel = CancellationToken::new();
+        let fault = RuntimeFault::ConnectionLost("IncompleteMessage".into());
+        // A broken connection to a running, answering server: kept.
+        let mut notes = Vec::new();
+        let i = recover(&spec, &seen, &fault, &cancel, |m| notes.push(m))
+            .await
+            .unwrap();
+        assert_eq!(i.epoch, seen.epoch);
+        assert!(i.alive() && seen.alive());
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(counts.lock().unwrap().get("/health"), Some(&1));
+        // Stopped by the app (model deleted) while the step waited: no
+        // restart, whatever the fault said.
+        shutdown().await;
+        let e = recover(&spec, &seen, &fault, &cancel, |m| notes.push(m))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, AiError::Runtime(f) if f.fault == RuntimeFault::Stopped),
+            "{e:?}"
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(SERVER.lock().await.is_none());
     }
 }

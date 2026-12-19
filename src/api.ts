@@ -657,6 +657,8 @@ export function applyVariation(report: RunReport, result: VariationResult | null
 
 /** Cancels test generation, OCR correction and model downloads/imports. */
 export const cancelAi = () => invoke<void>("cancel_ai");
+/** Opens the folder with the AI runtime's log file; returns its path. */
+export const openLogDir = () => invoke<string>("open_log_dir");
 export const onAiProgress = (cb: (p: AiProgress) => void): Promise<UnlistenFn> =>
   listen<AiProgress>("ai-progress", (e) => cb(e.payload));
 export const onModelsProgress = (cb: (p: ModelsProgress) => void): Promise<UnlistenFn> =>

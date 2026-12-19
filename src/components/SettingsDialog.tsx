@@ -2,6 +2,7 @@ import type { RefObject } from "react";
 import type { AiStatus, UpdateInfo, UpdateInterval } from "../api";
 import type { ThemePref } from "../theme";
 import { EngineSettings, type EngineState } from "./DockerBanner";
+import { LogFolderButton } from "./LogFolderButton";
 import { Modal } from "./Modal";
 import { ThemeToggle } from "./ThemeToggle";
 import { UpdateSettings, type CheckNote } from "./UpdateSettings";
@@ -80,6 +81,7 @@ export function SettingsDialog(p: Props) {
             KI-Modell verwalten …
           </button>
         </div>
+        <LogFolderButton />
       </section>
       <section className="settings-section" aria-labelledby="set-updates">
         <h3 id="set-updates">Updates</h3>
