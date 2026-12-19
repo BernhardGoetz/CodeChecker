@@ -1,180 +1,192 @@
-# Graph Report - Code-Prüfer  (2026-12-13)
+# Graph Report - Code-Prüfer  (2026-12-19)
 
 ## Corpus Check
-- 157 files · ~294,161 words
+- 157 files · ~294,321 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 25 file(s) not represented in the graph (top: .jsonl 13, (none) 5, .css 2)
 
 ## Summary
-- 4597 nodes · 11066 edges · 177 communities (159 shown, 18 thin omitted)
+- 4598 nodes · 11068 edges · 189 communities (169 shown, 20 thin omitted)
 - Extraction: 94% EXTRACTED · 6% INFERRED · 0% AMBIGUOUS · INFERRED: 714 edges (avg confidence: 0.8)
 - Token cost: 0 input · 0 output
 
 ## Community Hubs (Navigation)
 - pipeline.rs
-- sources_import.rs
-- docker.rs
-- podman_setup.rs
-- docker_integration.rs
-- engine.rs
-- Output
-- llama.rs
-- .new
-- runner/mod.rs
-- LanguageConfig
-- eta.rs
-- api.ts
-- prompts.rs
-- ocr_fix.rs
-- lib.rs
-- DocsError
-- variation.rs
-- evaluate.py
-- gguf.rs
-- package.json
+- template.rs
 - images.rs
-- multi_file.rs
-- prepare.rs
+- llama.rs
+- RunnerError
+- docker_integration.rs
+- pdf_guard.rs
+- podman_setup.rs
+- super
+- AiError
 - models.rs
+- runner/mod.rs
+- ai_integration.rs
+- .new
+- LanguageConfig
+- ocr_fix.rs
+- prompts.rs
+- api.ts
+- variation.rs
 - compare.rs
+- DocsError
+- package.json
+- prepare.rs
+- StepOutput
+- engine.rs
 - CodeEditor.tsx
 - deploy
-- AiPanel.tsx
-- generate
 - cleanup.rs
-- ai/mod.rs
-- AiError
+- AiPanel.tsx
+- docker.rs
+- lib.rs
 - prompt_tolerance.rs
 - pdf.rs
 - win.rs
-- applog.rs
-- monitor
+- eta.rs
 - steps
-- RunnerError
-- status
-- Progress
-- picker.rs
+- LlamaClient
+- multi_file.rs
 - api_task.rs
 - check_scenarios
-- ai_integration.rs
-- app_update.rs
 - build-site.mjs
-- podman_path
-- pdf_guard.rs
-- LlamaClient
-- java.rs
-- template.rs
-- worker.rs
-- SettingsDialog.tsx
-- mac.rs
-- Änderungsprotokoll
-- release
-- layout.rs
-- steps
-- catalog
-- .generate_api
-- ki_bench.rs
 - ChatMessage
+- status
+- generate
+- podman_path
+- worker.rs
+- Änderungsprotokoll
+- SettingsDialog.tsx
+- layout.rs
+- monitor
+- mac.rs
+- release
+- run
+- ChatRequest
+- Stored
 - api_tests.rs
-- ocr/mod.rs
-- start_server
 - steps
-- check
-- check_output
-- ensure_running_with
-- Verify
+- import_for
+- CatalogModel
+- app_update.rs
+- serialize
+- start_locked
+- solution_messages
+- picker.rs
+- ocr/mod.rs
+- project.rs
+- ai/mod.rs
+- applog.rs
+- steps
+- sources_import.rs
 - steps
 - Code-Prüfer
 - ResultsPanel.tsx
 - limits.rs
+- .generate_api
 - proc_guard.rs
 - steps
-- import_for
 - docs_worker.rs
 - no_input.rs
 - sources.rs
-- project.rs
+- java.rs
 - Entscheidungsgrundlage: Lokale Offline-KI für einen Programmieraufgaben-Checker
 - images
 - env
 - with
-- api_multi_solution_messages
+- .health
 - run_check
 - supervise
+- from_zip
 - 6. Bausteine
-- .chat
 - ModelSetup.tsx
-- .health
-- super
+- docx.rs
+- signpath-stage.mjs
 - react
 - TestCaseEditor.tsx
-- try_host
 - with_recovery
-- signpath-stage.mjs
 - build-site.test.mjs
 - compilerOptions
+- py_loader.py
 - Mitmachen beim Code-Prüfer (für Entwicklerinnen und Entwickler)
-- Sandbox
-- python.rs
 - updater.mjs
+- ensure_running_with
 - env
-- repair_with
-- .chat_n_once
-- CONTRIBUTING.md
+- Output
+- evaluate.py
 - image_bundle.rs
 - App-Updater
-- docker_detect.rs
-- OutputTemplate
+- .calls
+- .work
+- import
+- CONTRIBUTING.md
+- Collector
+- repair_with
 - site-screenshots.mjs
-- solution_messages
-- check
-- placeholder_kind
 - Einrichtung – Schritt für Schritt
+- PickKind
 - mockBackend.ts
+- set_interval
 - StepOutput
+- try_host
 - tauri.conf.json
-- download_and_install
-- check-site-links.mjs
+- free_port
+- extract_files
+- RotatingFile
 - Warum warnt Windows bzw. macOS beim Installieren?
+- ApiReference
+- check-site-links.mjs
 - RuntimeFault
-- MockLlm
 - bundle
 - Event
-- check_document
+- describe_error
 - steps
+- classify
 - WireError
 - updates
 - env
 - bundle-windows
 - pr
 - outputs
-- run
-- Phase
-- decoded_size
+- check
 - outputs
+- .create
+- JavaProgram
 - TestStatus
-- http_client
-- CappedBuffer
 - resources
+- instance_id
+- Endpoint
+- Interval
+- classify
 - resources
+- run_solution
 - KI-Benchmark
 - default.json
-- part_set
+- run
+- MockLlm
 - MockSession
+- Availability
+- not_podman
 - [1.2.0] - 2026-12-08
 - artifact-manifest.sh
 - export-image-archives.sh
-- AiGate
+- sha256_file
+- fetch-llama-server.sh
+- numbers_match
+- Reference
 - pin-models.sh
 - release-stage.sh
+- FileLayout
+- language_rules
 - VariationState
-- fetch-llama-server.sh
+- check_error_text
+- RetryPolicy
+- on_drag_drop
 - fetch-podman-installer.sh
 - fetch-model.sh
-- ApiKind
-- Role
-- SelectedModel
-- TestSource
+- candidate_hosts
 - check-version-unreleased.sh
 - install-signer.sh
 - pr-head-check.sh
@@ -213,663 +225,703 @@
 - 2-file cycle: `src-tauri/src/runner/docker.rs -> src-tauri/src/runner/mod.rs -> src-tauri/src/runner/docker.rs`
 - 2-file cycle: `src-tauri/src/runner/mod.rs -> src-tauri/src/runner/project.rs -> src-tauri/src/runner/mod.rs`
 
-## Communities (177 total, 18 thin omitted)
+## Communities (189 total, 20 thin omitted)
 
 ### Community 0 - "pipeline.rs"
 Cohesion: 0.02
-Nodes (169): all_crash_input_is_invalid_not_dropped(), Alternative, alternatives(), alternatives_list_the_minority_outputs(), API_TASK_REASON, as_stdin(), cap_for_method_demo(), chars() (+161 more)
+Nodes (134): API_TASK_REASON, as_stdin(), cap_for_method_demo(), CHARS_PER_TOKEN, CHECK_SECONDS, clean_inputs(), close_all(), close_enough() (+126 more)
 
-### Community 1 - "sources_import.rs"
+### Community 1 - "template.rs"
 Cohesion: 0.06
-Nodes (70): BUILD_DIRS, choose_language(), Class, BuildDir, Ignore, Skip, Source, classify() (+62 more)
+Nodes (85): runtime_fault_texts(), accept_templates(), block_template(), check_output(), compatible(), contains_token(), Declared, declared_placeholder_tokens() (+77 more)
 
-### Community 2 - "docker.rs"
+### Community 2 - "images.rs"
+Cohesion: 0.07
+Nodes (63): engine_arch(), ImageIdentity, inspect_identity(), tag_image(), arch_mapping(), archive_path(), archive_path_selection(), ArchiveDigests (+55 more)
+
+### Community 3 - "llama.rs"
 Cohesion: 0.04
-Nodes (52): discovered_podman_host(), at_most_three_sandboxes_at_once(), candidate_hosts(), CONNECT_POLICY, CountingReader, CountingReader<R>, describe_error(), docker_host_env_overrides_candidates() (+44 more)
+Nodes (74): API_KEY_ENV, api_key_in_environment_and_foreign_llama_variables_removed(), api_keys_are_random_hex(), args_for_log(), batch_thread_count(), batch_threads_are_the_physical_cores(), CACHE_RAM_MIB, ChatTemplate (+66 more)
 
-### Community 3 - "podman_setup.rs"
-Cohesion: 0.05
-Nodes (71): install_podman(), bundled_installer(), cli_exit_code(), cli_exit_codes(), decode_wsl_output(), elevated_script(), elevated_script_checks_the_copy_and_installs_for_all_users(), encode_ps() (+63 more)
+### Community 4 - "RunnerError"
+Cohesion: 0.06
+Nodes (51): prepare_images(), spawn_cleanup(), update_images(), connect(), connect_policy(), connect_quick(), ExecOutput, image_exists() (+43 more)
 
-### Community 4 - "docker_integration.rs"
+### Community 5 - "docker_integration.rs"
 Cohesion: 0.07
 Nodes (64): environment, needs, outputs, runs-on, strategy, strategy, arch, file_arch (+56 more)
 
-### Community 5 - "engine.rs"
+### Community 6 - "pdf_guard.rs"
+Cohesion: 0.07
+Nodes (59): account(), ascii85(), bomb_pdf(), Bounded, bounded_decoders(), check(), check_document(), check_raw() (+51 more)
+
+### Community 7 - "podman_setup.rs"
 Cohesion: 0.05
-Nodes (65): acknowledge_migration(), choice_serializes_for_frontend(), ChoiceSource, Config, Default, Registry, CONFIG_DIR, config_dir() (+57 more)
+Nodes (65): bundled_installer(), cli_exit_code(), cli_exit_codes(), decode_wsl_output(), elevated_script(), elevated_script_checks_the_copy_and_installs_for_all_users(), encode_ps(), EXIT_BAD_HASH (+57 more)
 
-### Community 6 - "Output"
-Cohesion: 0.06
-Nodes (23): cancellable(), CompileOutcome, Connection, Counters, engine_progress_text(), ExecInner, Executor, InFlight (+15 more)
+### Community 8 - "super"
+Cohesion: 0.05
+Nodes (50): ARRAY, Builder, check_header(), implausible_headers_are_refused(), MAX_ARRAY_LEN, MAX_DIMS, MAX_KEY_BYTES, MAX_KV (+42 more)
 
-### Community 7 - "llama.rs"
-Cohesion: 0.04
-Nodes (60): API_KEY_ENV, api_keys_are_random_hex(), available_memory(), batch_thread_count(), batch_threads_are_the_physical_cores(), CACHE_RAM_MIB, CONNECT_TIMEOUT, context_exceeded() (+52 more)
+### Community 9 - "AiError"
+Cohesion: 0.07
+Nodes (24): StartFailure, Error, KvQuant, AiError, Cancelled, Http, Other, RuntimeMissing (+16 more)
 
-### Community 8 - ".new"
+### Community 10 - "models.rs"
+Cohesion: 0.05
+Nodes (52): ai_available(), AiStatus, CATALOG, CATALOG_JSON, CHUNK, CONFIG_DIR, CONFIG_FILE, CONFIG_LOCK (+44 more)
+
+### Community 11 - "runner/mod.rs"
+Cohesion: 0.07
+Nodes (51): ends_with_newline(), ai_prompt_tolerance_respects_forbidden_newline(), ai_template_check_uses_cleaned_output(), ai_test_tolerates_prompt(), apply_template_check(), apply_template_check_to(), bad_files_are_rejected_before_engine_access(), block_on() (+43 more)
+
+### Community 12 - "ai_integration.rs"
+Cohesion: 0.07
+Nodes (32): cli(), engine_running(), kill_server_later(), killed_runtime_is_restarted_once_per_step(), llama_server_answers_with_json_schema(), llama_server_hardening(), local(), lost_connection_to_a_healthy_runtime_does_not_restart_it() (+24 more)
+
+### Community 13 - ".new"
 Cohesion: 0.13
-Nodes (62): cancellation_stops_the_flow(), clear_majority_skips_repairs(), constant_output_without_input_hint_is_only_yellow(), cut_off_inputs_answer_is_salvaged_without_second_request(), failed_structure_step_still_requests_inputs(), failing_forced_empty_input_is_only_dropped(), first_round_is_one_request_with_n_answers(), generate_with() (+54 more)
+Nodes (61): clear_majority_skips_repairs(), constant_output_without_input_hint_is_only_yellow(), cut_off_inputs_answer_is_salvaged_without_second_request(), failed_structure_step_still_requests_inputs(), failing_forced_empty_input_is_only_dropped(), first_round_is_one_request_with_n_answers(), generate_with(), green_with_examples_and_clear_majority() (+53 more)
 
-### Community 9 - "runner/mod.rs"
-Cohesion: 0.08
-Nodes (52): ends_with_newline(), ai_prompt_tolerance_respects_forbidden_newline(), ai_template_check_uses_cleaned_output(), ai_test_tolerates_prompt(), apply_template_check(), apply_template_check_to(), bad_files_are_rejected_before_engine_access(), block_on() (+44 more)
-
-### Community 10 - "LanguageConfig"
+### Community 14 - "LanguageConfig"
 Cohesion: 0.07
-Nodes (44): list_languages(), DEV_OVERRIDES, EntryError, EntryPoint, FILE_PLACEHOLDER, FILES_PLACEHOLDER, fixed_entry(), get() (+36 more)
+Nodes (46): list_languages(), DEV_OVERRIDES, EntryError, EntryPoint, FILE_PLACEHOLDER, FILES_PLACEHOLDER, fixed_entry(), get() (+38 more)
 
-### Community 11 - "eta.rs"
-Cohesion: 0.07
-Nodes (40): answers_of_one_request_are_combined(), BLEND_TOKENS, covered_seconds(), default_speeds(), defaults_are_the_slow_assumption(), eta_range(), EtaRange, format_range() (+32 more)
+### Community 15 - "ocr_fix.rs"
+Cohesion: 0.06
+Nodes (50): added_lines_and_content_are_rejected(), Answer, apply_fixes(), check(), confusable(), CONFUSABLE, edit_distance(), edit_distance_counts_characters() (+42 more)
 
-### Community 12 - "api.ts"
+### Community 16 - "prompts.rs"
+Cohesion: 0.05
+Nodes (58): API_SOLUTION_RULES, Block, class_name_from_task(), class_name_from_task_sheet(), CODE_STOP, COMMON_SYSTEM, context_separator(), extract_blocks() (+50 more)
+
+### Community 17 - "api.ts"
 Cohesion: 0.08
 Nodes (55): acknowledgeEngineNotice(), aiStatus(), applyVariation(), cancelVariations(), checkForUpdate(), checkVariations(), ConfidenceLevel, DiffKind (+47 more)
 
-### Community 13 - "prompts.rs"
-Cohesion: 0.05
-Nodes (58): API_SOLUTION_RULES, Block, class_name_from_task(), class_name_from_task_sheet(), CODE_STOP, COMMON_SYSTEM, common_system_prompt_is_unchanged(), extract_blocks() (+50 more)
-
-### Community 14 - "ocr_fix.rs"
-Cohesion: 0.07
-Nodes (49): added_lines_and_content_are_rejected(), Answer, apply_fixes(), check(), confusable(), CONFUSABLE, edit_distance(), edit_distance_counts_characters() (+41 more)
-
-### Community 15 - "lib.rs"
-Cohesion: 0.05
-Nodes (30): start(), acknowledge_engine_notice(), AI_EVENT, ai_status(), check_for_update(), check_variations(), delete_model(), docker_status() (+22 more)
-
-### Community 16 - "DocsError"
-Cohesion: 0.07
-Nodes (46): data_url(), detect(), detect_checks_extension_and_content(), DocsError, Invalid, Mismatch, OcrUnavailable, Read (+38 more)
-
-### Community 17 - "variation.rs"
+### Community 18 - "variation.rs"
 Cohesion: 0.06
 Nodes (51): assignment_target(), ch(), Change, code_mask(), collapse_ws(), describe(), explain_messages(), EXPLAIN_SYSTEM (+43 more)
 
-### Community 18 - "evaluate.py"
-Cohesion: 0.07
-Nodes (21): ApiReference, check_tasks(), classify(), close(), fmt(), java_test_source(), label_of(), load_runs() (+13 more)
-
-### Community 19 - "gguf.rs"
+### Community 19 - "compare.rs"
 Cohesion: 0.06
-Nodes (24): ARRAY, Builder, check_header(), implausible_headers_are_refused(), MAX_ARRAY_LEN, MAX_DIMS, MAX_KEY_BYTES, MAX_KV (+16 more)
+Nodes (39): capped_buffer_cut_utf8_is_lossy_not_panicking(), capped_buffer_exact_limit_not_truncated(), capped_buffer_truncates(), CappedBuffer, CompareMode, Float, Lines, Tokens (+31 more)
 
-### Community 20 - "package.json"
+### Community 20 - "DocsError"
+Cohesion: 0.07
+Nodes (45): data_url(), detect(), detect_checks_extension_and_content(), DocsError, Invalid, Mismatch, OcrUnavailable, Read (+37 more)
+
+### Community 21 - "package.json"
 Cohesion: 0.05
 Nodes (47): dependencies, monaco-editor@0.58.0, @monaco-editor/react@4.7.0, react@19.3.1, react-dom@19.3.1, @tauri-apps/plugin-opener@2.7.3, devDependencies, marked@18.4.0 (+39 more)
 
-### Community 21 - "images.rs"
-Cohesion: 0.09
-Nodes (44): arch_mapping(), archive_path(), archive_path_selection(), ArchiveDigests, bundle_dir(), BUNDLE_DIR, BUNDLE_SUBDIR, bundled_archive() (+36 more)
-
-### Community 22 - "multi_file.rs"
-Cohesion: 0.07
-Nodes (48): bare_word(), blocks_closed(), closed_blocks(), expected_files(), extract_files(), ExtractedFiles, file_blocks(), file_name() (+40 more)
-
-### Community 23 - "prepare.rs"
+### Community 22 - "prepare.rs"
 Cohesion: 0.07
 Nodes (41): BORDER_COLUMN_SHARE, border_columns(), choose_scale(), content_bounds(), content_bounds_crop_with_margin(), CONTENT_THRESHOLD, contrast_is_stretched(), CROP_MARGIN (+33 more)
 
-### Community 24 - "models.rs"
+### Community 23 - "StepOutput"
+Cohesion: 0.08
+Nodes (40): all_crash_input_is_invalid_not_dropped(), Alternative, alternatives(), alternatives_list_the_minority_outputs(), Attempt, compiler_text(), first_fatal(), fits_templates() (+32 more)
+
+### Community 24 - "engine.rs"
 Cohesion: 0.06
-Nodes (39): ai_available(), CATALOG, CATALOG_JSON, CHUNK, CONFIG_DIR, CONFIG_FILE, CONFIG_LOCK, content_range_and_percent() (+31 more)
+Nodes (40): CONFIG_DIR, CONFIG_FILE, ConfigFile, CREATE_NO_WINDOW, DEFAULT_MACHINE, DOWNLOAD_URL, ENGINE_NAME, FAST (+32 more)
 
-### Community 25 - "compare.rs"
-Cohesion: 0.07
-Nodes (35): CompareMode, Float, Lines, Tokens, crlf_and_cr_become_lf(), diff_handles_empty_sides(), diff_marks_missing_and_extra_lines(), diff_of_equal_texts_is_all_equal() (+27 more)
-
-### Community 26 - "CodeEditor.tsx"
+### Community 25 - "CodeEditor.tsx"
 Cohesion: 0.10
 Nodes (40): JAVA, PY, SourceFile, SourcePickKind, SourcesInfo, clamp(), CodeEditor(), maxHeight() (+32 more)
 
-### Community 27 - "deploy"
+### Community 26 - "deploy"
 Cohesion: 0.05
 Nodes (43): if, name, permissions, runs-on, steps, concurrency, cancel-in-progress, group (+35 more)
+
+### Community 27 - "cleanup.rs"
+Cohesion: 0.11
+Nodes (38): app_repos_are_own_registry(), broken_tags_kept(), classify(), CleanupReport, core(), current_with_pre_release(), dev_and_foreign_never_removed(), higher_versions_kept() (+30 more)
 
 ### Community 28 - "AiPanel.tsx"
 Cohesion: 0.08
 Nodes (41): AiProgress, AiStatus, applyOcrFixes(), cancelAi(), CANCELLED, GenerateResult, generateTests(), ImportResult (+33 more)
 
-### Community 29 - "generate"
-Cohesion: 0.15
-Nodes (40): AiProgress, api_model(), api_task_result(), block_on(), blocks(), cancel_while_solutions_are_written(), class_task_gets_test_programs(), class_task_in_a_language_without_test_programs_is_reported() (+32 more)
+### Community 29 - "docker.rs"
+Cohesion: 0.05
+Nodes (24): CountingReader, ENV, FSIZE_LIMIT, insecure_host_warning(), INSTANCE_LABEL, kill_outcome_accepts_only_a_clean_sandbox(), kill_run(), KILL_SCRIPT (+16 more)
 
-### Community 30 - "cleanup.rs"
-Cohesion: 0.11
-Nodes (37): app_repos_are_own_registry(), broken_tags_kept(), classify(), CleanupReport, core(), current_with_pre_release(), dev_and_foreign_never_removed(), higher_versions_kept() (+29 more)
+### Community 30 - "lib.rs"
+Cohesion: 0.06
+Nodes (20): AI_EVENT, ai_status(), check_for_update(), check_variations(), DOCS_EVENT, ENGINE_EVENT, generate_tests(), IMAGES_EVENT (+12 more)
 
-### Community 31 - "ai/mod.rs"
-Cohesion: 0.08
-Nodes (31): Runtime, cancel_kind(), cancel_kind_only_hits_that_kind(), cancel_where(), hex_is_lowercase(), NEXT_OP, Operation, OperationKind (+23 more)
-
-### Community 32 - "AiError"
-Cohesion: 0.11
-Nodes (20): ChatRequest, ChatResponse, Llm, AiError, Cancelled, Http, Other, RuntimeMissing (+12 more)
-
-### Community 33 - "prompt_tolerance.rs"
+### Community 31 - "prompt_tolerance.rs"
 Cohesion: 0.11
 Nodes (40): analyze(), budget_counts_tokens(), exact_lines_mode(), has_result_stem(), INF, is_keyword_line(), is_prompt_fragment(), java_print_prompts_before_scanner() (+32 more)
 
-### Community 34 - "pdf.rs"
+### Community 32 - "pdf.rs"
 Cohesion: 0.09
 Nodes (24): MAX_PAGES, damaged(), extract(), gaps_inside_a_string_become_spaces(), garbage_gives_german_error(), guard_enabled(), guarded(), INNER_GAP_EMS (+16 more)
 
-### Community 35 - "win.rs"
+### Community 33 - "win.rs"
 Cohesion: 0.09
 Nodes (15): Apartment, bytes_from_stream(), decode(), engine(), LANGUAGE_HINT, load_pdf(), max_dimension(), max_image_dimension() (+7 more)
 
-### Community 36 - "applog.rs"
+### Community 34 - "eta.rs"
 Cohesion: 0.10
-Nodes (27): add_secret(), DIR, events_are_written_redacted_with_timestamp(), failed_rotation_stops_writing_instead_of_growing(), FILE, FILE_NAME, file_rotates_and_keeps_one_old_generation(), home_dir() (+19 more)
+Nodes (29): answers_of_one_request_are_combined(), BLEND_TOKENS, covered_seconds(), default_speeds(), defaults_are_the_slow_assumption(), eta_range(), EtaRange, format_range() (+21 more)
 
-### Community 37 - "monitor"
-Cohesion: 0.08
-Nodes (33): classify(), crash_explanations(), exit(), exit_status_beats_hang_verdict_beats_transport_error(), ExitInfo, ExitReason, Hung, Natural (+25 more)
-
-### Community 38 - "steps"
+### Community 35 - "steps"
 Cohesion: 0.05
 Nodes (37): permissions, runs-on, steps, strategy, concurrency, cancel-in-progress, group, ACTOR (+29 more)
 
-### Community 39 - "RunnerError"
-Cohesion: 0.09
-Nodes (28): prepare_images(), spawn_cleanup(), update_images(), connect(), connect_policy(), connect_quick(), engine_arch(), image_exists() (+20 more)
-
-### Community 40 - "status"
-Cohesion: 0.15
-Nodes (36): AiConfig, AiStatus, config_dir(), config_roundtrip_and_tolerance(), delete(), file_len(), import_for_unpinned_entry_attributes_unverified_files(), imported_path() (+28 more)
-
-### Community 41 - "Progress"
+### Community 36 - "LlamaClient"
 Cohesion: 0.11
-Nodes (25): PullProgress, check_limits(), collect_outputs(), collect_outputs_checks_limits_before_engine_access(), CollectedOutputs, compile_in_sandbox(), Compiled, memory_limit_applied() (+17 more)
+Nodes (25): assemble_answer(), cancel_stops_a_request_with_n_answers(), client_restarts_once_and_repeats_the_step(), client_without_restart_reports_the_fault(), completion_body(), completion_body_n(), endpoint(), fake_server() (+17 more)
 
-### Community 42 - "picker.rs"
-Cohesion: 0.11
-Nodes (28): pick_files(), dialog_filters(), dialog_spec(), drops_never_push_out_other_selections(), Entry, MAX_ENTRIES, MAX_SOURCE_ENTRIES, Picked (+20 more)
+### Community 37 - "multi_file.rs"
+Cohesion: 0.08
+Nodes (35): bare_word(), blocks_closed(), closed_blocks(), expected_files(), ExtractedFiles, file_blocks(), file_name(), FileBlock (+27 more)
 
-### Community 43 - "api_task.rs"
+### Community 38 - "api_task.rs"
 Cohesion: 0.10
 Nodes (36): api_class_name(), api_task_kind(), BACKWARDS, backwards_is_a_method_demo_task(), backwards_is_a_program(), bank_account_is_class_only(), benchmark_tasks_keep_their_kind(), class_and_io_tasks_are_no_method_demo_tasks() (+28 more)
 
-### Community 44 - "check_scenarios"
+### Community 39 - "check_scenarios"
 Cohesion: 0.14
 Nodes (19): ask(), check(), check_inner(), check_inputs(), check_scenarios(), Ctx, explain_schema(), json_request() (+11 more)
 
-### Community 45 - "ai_integration.rs"
-Cohesion: 0.12
-Nodes (23): cli(), engine_running(), kill_server_later(), killed_runtime_is_restarted_once_per_step(), llama_server_answers_with_json_schema(), llama_server_hardening(), local(), lost_connection_to_a_healthy_runtime_does_not_restart_it() (+15 more)
-
-### Community 46 - "app_update.rs"
-Cohesion: 0.08
-Nodes (23): Availability, Available, availability(), NotConfigured, Portable, CHECK_LOCK, CHECK_TIMEOUT, clean_notes() (+15 more)
-
-### Community 47 - "build-site.mjs"
+### Community 40 - "build-site.mjs"
 Cohesion: 0.11
 Nodes (33): ALLOWED_SCHEMES, ASSET_PATTERNS, breadcrumbJsonLd(), build(), checkSitemapText(), DOC_BY_SRC, docBody(), DOCS (+25 more)
 
-### Community 48 - "podman_path"
-Cohesion: 0.10
-Nodes (25): ensure_running(), failed_commands_are_described(), launch(), machine_selection_prefers_default(), output_detail(), pick_machine(), podman_info_summary(), podman_path() (+17 more)
+### Community 41 - "ChatMessage"
+Cohesion: 0.11
+Nodes (31): ChatMessage, Role, Assistant, User, chars(), remaining_time_counts_only_uncached_prompt_tokens(), all_steps_share_the_same_prefix(), answer_sentence() (+23 more)
 
-### Community 49 - "pdf_guard.rs"
-Cohesion: 0.13
-Nodes (31): account(), check_raw(), do_operands_are_found(), Filter, Ascii85, Flate, filter_from_name(), Lzw (+23 more)
+### Community 42 - "status"
+Cohesion: 0.17
+Nodes (32): AiConfig, catalog(), config_dir(), config_roundtrip_and_tolerance(), delete(), file_len(), import_for_unpinned_entry_attributes_unverified_files(), imported_path() (+24 more)
 
-### Community 50 - "LlamaClient"
-Cohesion: 0.16
-Nodes (22): Endpoint, ensure_running(), Instance, LlamaClient, probe_health(), probe_http(), probe_loop(), probe_slots() (+14 more)
+### Community 43 - "generate"
+Cohesion: 0.20
+Nodes (32): api_task_result(), block_on(), cancel_while_solutions_are_written(), cancellation_stops_the_flow(), class_task_gets_test_programs(), class_task_in_a_language_without_test_programs_is_reported(), class_task_without_compiling_solution_or_programs_is_red(), container_error_while_solutions_are_written_is_reported() (+24 more)
 
-### Community 51 - "java.rs"
-Cohesion: 0.14
-Nodes (31): accepts_parameter_variants(), analyze(), choose_main(), DEFAULT_CLASS, finds_main_in_any_class(), folder(), has(), ignores_comments_and_strings() (+23 more)
+### Community 44 - "podman_path"
+Cohesion: 0.11
+Nodes (24): ensure_podman_pipe(), ensure_running(), failed_commands_are_described(), launch(), machine_selection_prefers_default(), output_detail(), pick_machine(), podman_info_summary() (+16 more)
 
-### Community 52 - "template.rs"
-Cohesion: 0.10
-Nodes (33): accept_templates(), Declared, declared_placeholder_tokens(), declared_placeholders(), detect_templates(), detects_placeholder_block_after_intro(), EXAMPLE_GAP, EXAMPLE_INTROS (+25 more)
-
-### Community 53 - "worker.rs"
+### Community 45 - "worker.rs"
 Cohesion: 0.09
 Nodes (23): skip_guard_for_self_test(), child_main(), ChildGuard, EXIT_GRACE, MAX_HEADER_BYTES, MAX_OUTPUT_BYTES, MEMORY_LIMIT, MIB (+15 more)
 
-### Community 54 - "SettingsDialog.tsx"
-Cohesion: 0.12
-Nodes (29): DockerStatus, ENGINE_NAME, EngineChoice, PodmanOutdated, UpdateInfo, UpdateInterval, EngineNotices(), EngineSettings() (+21 more)
-
-### Community 55 - "mac.rs"
-Cohesion: 0.10
-Nodes (12): load_pdf(), pdf_error(), recognize_data(), recognize_image(), recognize_pdf_pages(), render_page(), render_pdf_preview(), restore() (+4 more)
-
-### Community 56 - "Änderungsprotokoll"
+### Community 46 - "Änderungsprotokoll"
 Cohesion: 0.06
 Nodes (32): [1.0.0] - 2026-11-03, [1.0.1] - 2026-11-04, [1.0.2] - 2026-11-06, [1.0.3] - 2026-11-07, [1.1.0] - 2026-11-16, [1.1.1] - 2026-11-16, [1.1.2] - 2026-11-26, [1.2.1] - 2026-12-13 (+24 more)
 
-### Community 57 - "release"
+### Community 47 - "SettingsDialog.tsx"
+Cohesion: 0.12
+Nodes (29): DockerStatus, ENGINE_NAME, EngineChoice, PodmanOutdated, UpdateInfo, UpdateInterval, EngineNotices(), EngineSettings() (+21 more)
+
+### Community 48 - "layout.rs"
+Cohesion: 0.13
+Nodes (27): CW, empty_input_gives_empty_text(), group_lines(), INDENT_CLUSTER_CHARS, indentations(), LH, Line, lower_quartile() (+19 more)
+
+### Community 49 - "monitor"
+Cohesion: 0.10
+Nodes (26): classify(), crash_explanations(), exit(), exit_status_beats_hang_verdict_beats_transport_error(), ExitInfo, ExitReason, Hung, Natural (+18 more)
+
+### Community 50 - "mac.rs"
+Cohesion: 0.10
+Nodes (11): load_pdf(), pdf_error(), recognize_data(), recognize_pdf_pages(), render_page(), render_pdf_preview(), restore(), SCALE (+3 more)
+
+### Community 51 - "release"
+Cohesion: 0.09
+Nodes (31): Code signing policy, Release process, Team roles, What is signed, Abbruch nach der Abnahme, Ablauf, Abnehmen oder ablehnen, Grenzen (+23 more)
+
+### Community 52 - "run"
 Cohesion: 0.08
-Nodes (32): Code signing policy, Release process, Team roles, What is signed, Abbruch nach der Abnahme, Ablauf, Abnehmen oder ablehnen, Grenzen (+24 more)
+Nodes (21): AiGate, AiProgress, gate_waits_for_release(), GenerateRequest, InFlight, LastProgress, Phase, Correction (+13 more)
 
-### Community 58 - "layout.rs"
+### Community 53 - "ChatRequest"
+Cohesion: 0.16
+Nodes (13): ChatRequest, ChatResponse, Llm, MockLlm, AnswerFn, CutInputsLlm<F>, CuttingLlm<F>, Indexed (+5 more)
+
+### Community 54 - "Stored"
+Cohesion: 0.10
+Nodes (28): acknowledge_migration(), choice_serializes_for_frontend(), ChoiceSource, Config, Default, Registry, config_dir(), config_file_roundtrip() (+20 more)
+
+### Community 55 - "api_tests.rs"
 Cohesion: 0.14
-Nodes (26): CW, empty_input_gives_empty_text(), group_lines(), INDENT_CLUSTER_CHARS, indentations(), LH, Line, lower_quartile() (+18 more)
+Nodes (26): ApiKind, ClassOnly, MethodDemo, ApiEvidence, confidence_rule_of_issue_59(), crash(), decide_api_confidence(), discard_disagree_and_crash() (+18 more)
 
-### Community 59 - "steps"
+### Community 56 - "steps"
 Cohesion: 0.08
 Nodes (29): concurrency, cancel-in-progress, group, runs-on, steps, jobs, frontend, rust (+21 more)
 
-### Community 60 - "catalog"
-Cohesion: 0.12
-Nodes (28): bundled_catalog_is_valid(), catalog(), catalog_installed(), CatalogFile, CatalogModel, CatalogRoot, effective_files(), effective_files_keep_one_variant() (+20 more)
-
-### Community 61 - ".generate_api"
-Cohesion: 0.14
-Nodes (6): Attempt, Attempt<S>, close_all(), first_fatal(), parse_json(), Run<'_, L, E, P>
-
-### Community 62 - "ki_bench.rs"
-Cohesion: 0.14
-Nodes (9): BenchLlm, done_runs(), env(), env_num(), ki_bench(), load_tasks(), repo_root(), request_kind() (+1 more)
-
-### Community 63 - "ChatMessage"
+### Community 57 - "import_for"
 Cohesion: 0.15
-Nodes (25): ChatMessage, all_steps_share_the_same_prefix(), answer_sentence(), api_prompts_name_class_and_signatures(), comment_marker(), input_ignored_repair_messages(), input_ignored_repair_messages_in(), more_programs_messages() (+17 more)
+Nodes (24): hex(), allowed_url(), check_gguf_file(), copy_to_part(), download(), download_file(), download_resumes_verifies_and_renames(), ensure_ai_available() (+16 more)
 
-### Community 64 - "api_tests.rs"
+### Community 58 - "CatalogModel"
+Cohesion: 0.11
+Nodes (27): bundled_catalog_is_valid(), catalog_installed(), CatalogFile, CatalogModel, CatalogRoot, download_url(), effective_files(), installed_files() (+19 more)
+
+### Community 59 - "app_update.rs"
+Cohesion: 0.09
+Nodes (17): CHECK_LOCK, CHECK_TIMEOUT, clean_notes(), CONFIG_DIR, CONFIG_FILE, CONFIGURED, configured(), configured_needs_a_non_empty_pubkey() (+9 more)
+
+### Community 60 - "serialize"
+Cohesion: 0.12
+Nodes (23): classify(), detect(), detect_engine(), DockerStatus, NotInstalled, NotRunning, Ok, ok_status() (+15 more)
+
+### Community 61 - "start_locked"
+Cohesion: 0.18
+Nodes (21): available_memory(), ensure_running(), Instance, local_http(), probe_health(), probe_http(), probe_loop(), recover() (+13 more)
+
+### Community 62 - "solution_messages"
+Cohesion: 0.13
+Nodes (27): api_context_lines(), api_language_rules(), api_multi_language_rules(), api_multi_solution_messages(), api_prompts_name_class_and_signatures(), api_solution_messages(), ApiContext, code_prefill() (+19 more)
+
+### Community 63 - "picker.rs"
 Cohesion: 0.16
-Nodes (23): ApiEvidence, confidence_rule_of_issue_59(), crash(), decide_api_confidence(), discard_disagree_and_crash(), every_failed_solution_is_repaired(), evidence(), GREEN_MIN_TESTS (+15 more)
+Nodes (18): pick_files(), dialog_filters(), dialog_spec(), drops_never_push_out_other_selections(), Entry, MAX_ENTRIES, MAX_SOURCE_ENTRIES, Picked (+10 more)
 
-### Community 65 - "ocr/mod.rs"
+### Community 64 - "ocr/mod.rs"
 Cohesion: 0.13
 Nodes (22): AVAILABLE, check_image_dimensions(), chunk(), crc32(), decoder_limits_are_recognized(), image_size_is_checked_from_the_header(), is_limit_error(), MAX_IMAGE_PIXELS (+14 more)
 
-### Community 66 - "start_server"
-Cohesion: 0.11
-Nodes (21): api_key_in_environment_and_foreign_llama_variables_removed(), args_for_log(), ChatTemplate, BuiltinChatml, FromModel, config(), ctx_size(), drain_lines() (+13 more)
+### Community 65 - "project.rs"
+Cohesion: 0.20
+Nodes (22): BuildPlan, expand(), files(), inspect(), inspect_reports_without_engine(), java(), JAVA, java_file_names_and_warnings() (+14 more)
 
-### Community 67 - "steps"
+### Community 66 - "ai/mod.rs"
+Cohesion: 0.13
+Nodes (16): Runtime, cancel_kind(), cancel_kind_only_hits_that_kind(), cancel_where(), hex_is_lowercase(), NEXT_OP, Operation, OperationKind (+8 more)
+
+### Community 67 - "applog.rs"
+Cohesion: 0.13
+Nodes (20): add_secret(), DIR, events_are_written_redacted_with_timestamp(), FILE_NAME, home_dir(), home_is_matched_case_insensitively_only_when_asked(), init(), log_dir() (+12 more)
+
+### Community 68 - "steps"
 Cohesion: 0.08
 Nodes (24): concurrency, cancel-in-progress, group, BASE, GH_REPO, GH_TOKEN, jobs, pin (+16 more)
 
-### Community 68 - "check"
-Cohesion: 0.13
-Nodes (21): Walker, check(), due_rules(), endpoint(), info(), Interval, Daily, Never (+13 more)
+### Community 69 - "sources_import.rs"
+Cohesion: 0.12
+Nodes (18): BUILD_DIRS, choose_language(), common_prefix(), decode(), finish(), ImportedSources, KONTO_JAVA, MAIN_JAVA (+10 more)
 
-### Community 69 - "check_output"
-Cohesion: 0.15
-Nodes (25): runtime_fault_texts(), templates_contradicting_an_example_are_dropped(), check_output(), example_sentences_are_no_templates(), line_matches(), line_matches_with(), lines(), long_lines_are_fast() (+17 more)
-
-### Community 70 - "ensure_running_with"
-Cohesion: 0.13
-Nodes (11): EngineOps, ensure(), ensure_running_is_a_no_op_when_engine_answers(), ensure_running_reports_launch_errors_and_timeouts(), ensure_running_starts_podman_and_refreshes_its_endpoint(), ensure_running_waits_for_a_start_in_progress(), ensure_running_with(), messages_are_german_and_actionable() (+3 more)
-
-### Community 71 - "Verify"
-Cohesion: 0.21
-Nodes (14): bundle_for(), check(), EngineStore, ensure_image(), execute(), ImagesReport, load_checked(), normalize_id() (+6 more)
-
-### Community 72 - "steps"
+### Community 70 - "steps"
 Cohesion: 0.08
 Nodes (23): concurrency, cancel-in-progress, group, GH_REPO, GH_TOKEN, jobs, pull-request, name (+15 more)
 
-### Community 73 - "Code-Prüfer"
+### Community 71 - "Code-Prüfer"
 Cohesion: 0.08
 Nodes (24): 10. Weiterentwickeln und Lizenz, 1. Was ist der Code-Prüfer?, 2. Was du brauchst (Systemvoraussetzungen), 3. Installation Schritt für Schritt, 4. Erster Start, 5. So funktioniert das Programm, 6. Bedienung Schritt für Schritt, 7. Häufige Probleme und Lösungen (+16 more)
 
-### Community 74 - "ResultsPanel.tsx"
+### Community 72 - "ResultsPanel.tsx"
 Cohesion: 0.16
 Nodes (21): DiffLine, RunReport, StepOutput, TestResult, TestStatus, VariationResult, DiffView(), PREFIX (+13 more)
 
-### Community 75 - "limits.rs"
+### Community 73 - "limits.rs"
 Cohesion: 0.21
 Nodes (20): Clause, clauses(), End, fits(), is_var(), JOINT_WORDS, lim(), Limits (+12 more)
 
-### Community 76 - "proc_guard.rs"
+### Community 74 - ".generate_api"
+Cohesion: 0.18
+Nodes (3): Attempt<S>, parse_json(), Run<'_, L, E, P>
+
+### Community 75 - "proc_guard.rs"
 Cohesion: 0.10
 Nodes (6): System, ADDRESS_SPACE_SLACK, KillJob, MEMORY_POLL, resident_bytes(), resident_memory_of_this_process()
 
-### Community 77 - "steps"
+### Community 76 - "steps"
 Cohesion: 0.09
 Nodes (22): concurrency, cancel-in-progress, group, GH_REPO, GH_TOKEN, jobs, publish, name (+14 more)
 
-### Community 78 - "import_for"
-Cohesion: 0.21
-Nodes (19): hex(), check_gguf_file(), copy_to_part(), download(), download_file(), download_resumes_verifies_and_renames(), ensure_ai_available(), gib() (+11 more)
-
-### Community 79 - "docs_worker.rs"
+### Community 77 - "docs_worker.rs"
 Cohesion: 0.23
 Nodes (20): bomb_pdf(), bomb_pdf_is_rejected_by_the_checks(), config(), errors_of_the_import_keep_their_wording(), flooding_and_garbage_output(), hanging_worker_is_killed(), import_err(), memory_limit_of_the_worker() (+12 more)
 
-### Community 80 - "no_input.rs"
+### Community 78 - "no_input.rs"
 Cohesion: 0.15
 Nodes (22): BANK_ACCOUNT, CONTEXT_WORDS, default_or_example_value(), DEFAULT_STEMS, default_values_of_attributes_are_no_fixed_values(), EXAMPLE_WORDS, fixed_values_need_a_real_number_and_a_variable_word(), has_fixed_value_hint() (+14 more)
 
-### Community 81 - "sources.rs"
+### Community 79 - "sources.rs"
 Cohesion: 0.20
 Nodes (20): normalize_newlines(), MAX_INPUT_BYTES, clean_content(), dangerous_or_odd_paths_are_rejected(), err(), files(), files_are_cleaned(), java() (+12 more)
 
-### Community 82 - "project.rs"
-Cohesion: 0.23
-Nodes (20): BuildPlan, expand(), files(), inspect(), inspect_reports_without_engine(), java(), JAVA, java_file_names_and_warnings() (+12 more)
+### Community 80 - "java.rs"
+Cohesion: 0.20
+Nodes (22): accepts_parameter_variants(), analyze(), choose_main(), DEFAULT_CLASS, finds_main_in_any_class(), has(), ignores_comments_and_strings(), is_main_params() (+14 more)
 
-### Community 83 - "Entscheidungsgrundlage: Lokale Offline-KI für einen Programmieraufgaben-Checker"
+### Community 81 - "Entscheidungsgrundlage: Lokale Offline-KI für einen Programmieraufgaben-Checker"
 Cohesion: 0.09
 Nodes (21): 10. Verteilung und Paketierung, 11. Grenzen des Ansatzes (offen kommunizieren), 12. Vor der Entscheidung zu erledigen (Validierungsplan), 13. Quellen (Auswahl), 1. Projektziel und harte Anforderungen, 2. Zentrale Designentscheidung (wichtigste Best Practice), 3. Empfohlene Pipeline pro Aufgabe, 4. Modellauswahl (+13 more)
 
-### Community 84 - "images"
+### Community 82 - "images"
 Cohesion: 0.10
 Nodes (21): needs, outputs, permissions, runs-on, permissions, concurrency, cancel-in-progress, group (+13 more)
 
-### Community 85 - "env"
+### Community 83 - "env"
 Cohesion: 0.09
 Nodes (22): ACTOR, ARCHIVE_JAVA, ARCHIVE_PYTHON, CATALOG_MANIFEST, EVENT_PR, EVENT_SHA, GH_REPO, GH_TOKEN (+14 more)
 
-### Community 86 - "with"
+### Community 84 - "with"
 Cohesion: 0.09
 Nodes (22): with, api-token, artifact-configuration-slug, compression-level, github-artifact-id, if-no-files-found, merge-multiple, name (+14 more)
 
-### Community 87 - "api_multi_solution_messages"
-Cohesion: 0.15
-Nodes (19): FileLayout, api_context_lines(), api_language_rules(), api_multi_language_rules(), api_multi_solution_messages(), api_solution_messages(), ApiContext, code_prefill() (+11 more)
+### Community 85 - ".health"
+Cohesion: 0.14
+Nodes (18): at(), FAST, HealthTracker, http_hang_needs_120_s_and_4_failed_probes(), inference_hang_only_while_busy(), parse_slots(), probe_slots(), REAL_TIMING (+10 more)
 
-### Community 88 - "run_check"
+### Community 86 - "run_check"
 Cohesion: 0.23
 Nodes (21): block_on(), correct_code_is_ok(), different_replacement_counts_skip_the_scenario(), ineffective_scenario_is_skipped(), inputs_case_compares_with_the_reference(), is_explain(), is_scenarios(), llm() (+13 more)
 
-### Community 89 - "supervise"
+### Community 87 - "supervise"
 Cohesion: 0.18
 Nodes (17): DocsError, Failure, Crashed, Memory, failure_message(), failure_messages_are_german(), Protocol, Timeout (+9 more)
 
-### Community 90 - "6. Bausteine"
+### Community 88 - "from_zip"
+Cohesion: 0.21
+Nodes (22): encodings(), encrypted_entries_are_skipped(), from_zip(), java_package_folders_are_kept_and_src_folders_removed(), lying_declared_size_is_caught_while_reading(), mixed_languages_prefer_the_current_one(), not_a_zip_and_no_sources(), paths() (+14 more)
+
+### Community 89 - "6. Bausteine"
 Cohesion: 0.10
 Nodes (20): 1. Leitlinien, 2. Typografie, 3. Abstände (4/8-px-Raster), 4. Radius, Größen, Bewegung, 5. Farbrollen, 6. Bausteine, 7. Layout, 8. Begründung (+12 more)
 
-### Community 91 - ".chat"
-Cohesion: 0.17
-Nodes (15): BusyGuard, cancel_stops_a_request_with_n_answers(), client_restarts_once_and_repeats_the_step(), client_without_restart_reports_the_fault(), endpoint(), fake_server(), keep_alive_server(), local_http() (+7 more)
-
-### Community 92 - "ModelSetup.tsx"
+### Community 90 - "ModelSetup.tsx"
 Cohesion: 0.18
 Nodes (19): deleteModel(), downloadModel(), formatGb(), importModel(), ModelInfo, ModelsProgress, onModelsProgress(), openLogDir() (+11 more)
 
-### Community 93 - ".health"
-Cohesion: 0.14
-Nodes (17): at(), FAST, HealthTracker, http_hang_needs_120_s_and_4_failed_probes(), inference_hang_only_while_busy(), parse_slots(), REAL_TIMING, slot() (+9 more)
-
-### Community 94 - "super"
+### Community 91 - "docx.rs"
 Cohesion: 0.18
 Nodes (14): body(), document_text(), DOCUMENT_XML, docx(), DocxText, extract(), images_are_reported(), invalid() (+6 more)
 
-### Community 95 - "react"
+### Community 92 - "signpath-stage.mjs"
+Cohesion: 0.24
+Nodes (18): Ablauf im Workflow, Warum so (Abwägung), 6. Wo liegt was, apply(), args, classify(), env(), fail() (+10 more)
+
+### Community 93 - "react"
 Cohesion: 0.16
 Nodes (17): react, formatMb(), installUpdate(), UpdateOffer, Modal(), Props, panelId(), Props (+9 more)
 
-### Community 96 - "TestCaseEditor.tsx"
+### Community 94 - "TestCaseEditor.tsx"
 Cohesion: 0.17
 Nodes (18): AlternativeOutput, CompareMode, MAX_TOLERANCE, TestCase, CompareModeSelect(), Kind, parseTolerance(), Props (+10 more)
 
-### Community 97 - "try_host"
-Cohesion: 0.16
-Nodes (16): AttemptError, Timeout, Unreachable, connect_gives_up_with_reason(), connect_retries_with_backoff_until_engine_answers(), connect_with(), failure_reason(), hosts() (+8 more)
-
-### Community 98 - "with_recovery"
+### Community 95 - "with_recovery"
 Cohesion: 0.16
 Nodes (13): concurrent_steps_share_a_failed_restart(), concurrent_steps_share_one_restart(), crash(), Identity, one_fault_one_restart_two_attempts(), RecoveryGate, restart_budget_is_per_step(), Scripted (+5 more)
 
-### Community 99 - "signpath-stage.mjs"
-Cohesion: 0.26
-Nodes (17): Ablauf im Workflow, Warum so (Abwägung), apply(), args, classify(), env(), fail(), handle() (+9 more)
-
-### Community 100 - "build-site.test.mjs"
+### Community 96 - "build-site.test.mjs"
 Cohesion: 0.15
 Nodes (15): assetNames(), checkHref(), checkTokens(), decodeEntities(), downloads(), excerpt(), findUnfinished(), makeSlugger() (+7 more)
 
-### Community 101 - "compilerOptions"
+### Community 97 - "compilerOptions"
 Cohesion: 0.11
 Nodes (18): compilerOptions, allowImportingTsExtensions, isolatedModules, jsx, lib, module, moduleResolution, noEmit (+10 more)
 
-### Community 102 - "Mitmachen beim Code-Prüfer (für Entwicklerinnen und Entwickler)"
+### Community 98 - "py_loader.py"
+Cohesion: 0.14
+Nodes (4): Fallback, load(), main(), note()
+
+### Community 99 - "Mitmachen beim Code-Prüfer (für Entwicklerinnen und Entwickler)"
 Cohesion: 0.11
 Nodes (18): 10. Release-Workflow, 11. Konventionen, 12. Eine neue Programmiersprache hinzufügen, 13. Ein neues KI-Modell hinzufügen, 14. Beitragsablauf (Branch und Pull Request), 16. Weitere Dokumente, 17. Website (GitHub Pages), 1. Architektur (+10 more)
 
-### Community 103 - "Sandbox"
-Cohesion: 0.22
-Nodes (6): active(), ExecOutput, kill_outcome(), kill_outcome_accepts_only_a_clean_sandbox(), kill_run(), Sandbox
-
-### Community 104 - "python.rs"
-Cohesion: 0.23
-Nodes (16): python_project(), auto_start(), DEFAULT_START, has_main_guard(), in_root(), is_importable(), main_guard_variants(), module_name() (+8 more)
-
-### Community 105 - "updater.mjs"
-Cohesion: 0.22
+### Community 100 - "updater.mjs"
+Cohesion: 0.20
 Nodes (14): RFC-8410, b64(), blake2b512(), [cmd, ...rest], cmdConfig(), cmdManifest(), cmdVerify(), ED25519_SPKI_PREFIX (+6 more)
 
-### Community 106 - "env"
+### Community 101 - "ensure_running_with"
+Cohesion: 0.20
+Nodes (10): ensure(), ensure_running_is_a_no_op_when_engine_answers(), ensure_running_reports_launch_errors_and_timeouts(), ensure_running_starts_podman_and_refreshes_its_endpoint(), ensure_running_waits_for_a_start_in_progress(), ensure_running_with(), messages_are_german_and_actionable(), missing_podman_is_reported_without_start_or_connection_details() (+2 more)
+
+### Community 102 - "env"
 Cohesion: 0.12
 Nodes (17): env, AMD64_JAVA, AMD64_PYTHON, BUNDLE_ARTIFACT, BUNDLE_STAGE, DIGESTS_JAVA, DIGESTS_PYTHON, HAS_SIGNPATH_TOKEN (+9 more)
 
-### Community 107 - "repair_with"
-Cohesion: 0.18
-Nodes (9): PODMAN_PIPE, repair_falls_back_to_rootful_but_never_drops_limits(), repair_recreates_the_machine_and_probes(), repair_sim(), repair_with(), Repaired, Recreated, Rootful (+1 more)
+### Community 103 - "Output"
+Cohesion: 0.17
+Nodes (3): Output, EngineOps, RepairOps
 
-### Community 108 - ".chat_n_once"
+### Community 104 - "evaluate.py"
 Cohesion: 0.24
-Nodes (12): assemble_answer(), completion_body(), completion_body_n(), full_prompt(), parse_answers(), parse_cached_prompt_tokens(), parse_completion(), parse_completions() (+4 more)
+Nodes (8): fmt(), label_of(), load_runs(), load_tasks(), main(), mean(), print_compare(), print_table()
 
-### Community 109 - "CONTRIBUTING.md"
-Cohesion: 0.23
-Nodes (5): Privacy policy, Sicherheit, Sicherheitslücke melden, Unterstützte Versionen, Was als Sicherheitslücke gilt
-
-### Community 110 - "image_bundle.rs"
+### Community 105 - "image_bundle.rs"
 Cohesion: 0.25
 Nodes (11): bundle_dir(), cli(), DEV_IMAGE, image_id(), load_via_app(), loads_image_from_bundled_archive(), rmi(), save_gz() (+3 more)
 
-### Community 111 - "App-Updater"
+### Community 106 - "App-Updater"
 Cohesion: 0.13
 Nodes (16): 15. Sicherheit, 1. Schlüssel erzeugen (lokal, nie in CI), 2. GitHub einrichten, 3. Erstes Release mit Updater, App-Updater, Der Dialog, Echtes Update unter Windows/macOS (empfohlen vor dem ersten produktiven Einsatz), Einrichtung durch Bernhard (einmalig) (+8 more)
 
-### Community 112 - "docker_detect.rs"
-Cohesion: 0.24
-Nodes (13): classify(), detect(), detect_engine(), DockerStatus, NotInstalled, NotRunning, Ok, ok_status() (+5 more)
+### Community 107 - ".calls"
+Cohesion: 0.27
+Nodes (15): api_model(), blocks(), class_task_repairs_every_failed_solution(), disagreeing_solution_makes_test_programs_yellow(), invalid_paths_and_two_mains_are_repaired(), is_api_solution(), is_programs(), java_req() (+7 more)
 
-### Community 113 - "OutputTemplate"
+### Community 108 - ".work"
 Cohesion: 0.23
-Nodes (15): block_template(), compatible(), contains_token(), is_ellipsis_line(), joining_keeps_fixed_text_and_prefers_the_block_after_an_intro(), line_starts(), merge_chains(), OutputTemplate (+7 more)
+Nodes (10): Plan, plan(), remaining_work_of_test_programs(), remaining_work_per_step(), Step, Inputs, Majority, Repairs (+2 more)
 
-### Community 114 - "site-screenshots.mjs"
+### Community 109 - "import"
+Cohesion: 0.23
+Nodes (13): display_name(), folder_depth_limit_skips_only_the_deep_folder(), folder_import(), folder_limits(), folder_symlinks_are_not_followed(), import(), is_zip(), read_limited() (+5 more)
+
+### Community 110 - "CONTRIBUTING.md"
+Cohesion: 0.24
+Nodes (5): Privacy policy, Sicherheit, Sicherheitslücke melden, Unterstützte Versionen, Was als Sicherheitslücke gilt
+
+### Community 111 - "Collector"
+Cohesion: 0.25
+Nodes (10): Collector, is_link(), lower_extension(), Raw, read_zip_bytes(), take_file(), too_large(), too_many_files() (+2 more)
+
+### Community 112 - "repair_with"
+Cohesion: 0.21
+Nodes (8): repair_falls_back_to_rootful_but_never_drops_limits(), repair_recreates_the_machine_and_probes(), repair_sim(), repair_with(), Repaired, Recreated, Rootful, SimRepair
+
+### Community 113 - "site-screenshots.mjs"
 Cohesion: 0.15
 Nodes (9): capture(), { chromium }, IMG, require, ROOT, settle(), SMALLER, toWebp() (+1 more)
 
-### Community 115 - "solution_messages"
-Cohesion: 0.17
-Nodes (13): context_separator(), inputs_messages(), inputs_prompt_contains_format_examples_constraints(), inputs_schema(), InputsContext, prompts_contain_task_and_rules(), push_solution_context(), solution_messages() (+5 more)
-
-### Community 116 - "check"
-Cohesion: 0.26
-Nodes (15): bomb_pdf(), check(), decompression_bomb_is_rejected(), deflate(), forms_pdf(), inherited_resources_without_recursion_are_fine(), load(), nesting_depth_and_fan_out() (+7 more)
-
-### Community 117 - "placeholder_kind"
-Cohesion: 0.18
-Nodes (13): is_integer(), match_from(), placeholder_kind(), placeholder_kinds(), PlaceholderKind, Decimal, Integer, Text (+5 more)
-
-### Community 118 - "Einrichtung – Schritt für Schritt"
+### Community 114 - "Einrichtung – Schritt für Schritt"
 Cohesion: 0.14
 Nodes (14): 1. Voraussetzungen im Repository (erledigt), 2. MFA einschalten, 3. Antrag bei der SignPath Foundation, 4. SignPath einrichten (nach der Zusage), 5. GitHub einrichten, 6. Testlauf mit Test-Signing (= QAS-Lauf), 7. Erster echter Release, Einrichtung – Schritt für Schritt (+6 more)
 
-### Community 119 - "mockBackend.ts"
+### Community 115 - "PickKind"
+Cohesion: 0.14
+Nodes (12): import_sources(), import_task_document(), PickKind, Dropped, Model, ModelParts, SourceFiles, SourceFolder (+4 more)
+
+### Community 116 - "mockBackend.ts"
 Cohesion: 0.19
 Nodes (13): @tauri-apps/api@2.12.5, @tauri-apps/api, InstallProgress, RunRequest, VariationRequest, AI, IMPORTED, IMPORTED_SOURCES (+5 more)
 
-### Community 120 - "StepOutput"
+### Community 117 - "set_interval"
+Cohesion: 0.19
+Nodes (10): Walker, download_and_install(), info(), InstallProgress, Download, Installing, set_interval(), UpdateInfo (+2 more)
+
+### Community 118 - "StepOutput"
 Cohesion: 0.25
 Nodes (8): Ctx<'_, E>, output_for(), shown_output(), step(), Verdict, Differs, Same, Unclear
 
-### Community 121 - "tauri.conf.json"
+### Community 119 - "try_host"
+Cohesion: 0.23
+Nodes (11): AttemptError, Timeout, Unreachable, connect_gives_up_with_reason(), connect_retries_with_backoff_until_engine_answers(), connect_with(), failure_reason(), hosts() (+3 more)
+
+### Community 120 - "tauri.conf.json"
 Cohesion: 0.14
 Nodes (13): app, security, windows, build, beforeBuildCommand, beforeDevCommand, devUrl, frontendDist (+5 more)
 
-### Community 122 - "download_and_install"
-Cohesion: 0.17
-Nodes (8): check_error_text(), download_and_install(), error_texts_are_german(), install_error_text(), InstallProgress, Download, Installing, install_update()
+### Community 121 - "free_port"
+Cohesion: 0.18
+Nodes (11): BusyGuard, free_port(), free_port_is_nonzero(), keep_alive_server(), refused_connection_is_unreachable(), requests_to_the_runtime_never_reuse_idle_connections(), reuse_check_while_busy_relies_on_the_process_state(), transport_kind() (+3 more)
 
-### Community 123 - "check-site-links.mjs"
-Cohesion: 0.17
-Nodes (10): CSP, UNFINISHED_MARK, decode(), errors, htmlFiles, idCache, idsOf(), OUT (+2 more)
+### Community 122 - "extract_files"
+Cohesion: 0.28
+Nodes (13): extract_files(), header_path(), java(), java_path(), java_paths_come_from_the_code_without_headers(), looks_like(), missing_closing_fence_and_sample_blocks(), programs_without_a_single_start_get_a_hint() (+5 more)
+
+### Community 123 - "RotatingFile"
+Cohesion: 0.28
+Nodes (7): failed_rotation_stops_writing_instead_of_growing(), FILE, file_rotates_and_keeps_one_old_generation(), log_file(), RotatingFile, temp_dir(), unwritable_location_is_ignored()
 
 ### Community 124 - "Warum warnt Windows bzw. macOS beim Installieren?"
 Cohesion: 0.17
 Nodes (12): 1. Kurz erklärt: Was ist eine Signatur?, 2. Warum ist der Code-Prüfer nicht signiert?, 3. Windows: Schritt für Schritt, 4. macOS: Schritt für Schritt, 5. Echtheit prüfen, 6. Quellen, Fehlalarm des Virenschutzes melden, Inhalt (+4 more)
 
-### Community 125 - "RuntimeFault"
+### Community 126 - "check-site-links.mjs"
+Cohesion: 0.18
+Nodes (10): CSP, UNFINISHED_MARK, decode(), errors, htmlFiles, idCache, idsOf(), OUT (+2 more)
+
+### Community 127 - "RuntimeFault"
 Cohesion: 0.18
 Nodes (7): RuntimeFailure, RuntimeFault, ConnectionLost, Crashed, Hung, Stopped, Unreachable
 
-### Community 126 - "MockLlm"
-Cohesion: 0.27
-Nodes (11): CutInputsLlm, CuttingLlm, MeteredLlm, MockLlm, qas_structure(), reading_solutions_fail_without_repair_round(), time_llm(), time_req() (+3 more)
-
-### Community 127 - "bundle"
+### Community 128 - "bundle"
 Cohesion: 0.17
 Nodes (12): bundle, active, icon, resources, targets, windows, displayLanguageSelector, installerHooks (+4 more)
 
-### Community 128 - "Event"
+### Community 129 - "Event"
 Cohesion: 0.20
 Nodes (9): Event, Eof, Message, Overflow, Message, Done, Failed, Progress (+1 more)
 
-### Community 129 - "check_document"
-Cohesion: 0.33
-Nodes (6): check_document(), deref(), dict_entry(), page_resources(), Walk, Walk<'a>
+### Community 130 - "describe_error"
+Cohesion: 0.24
+Nodes (10): describe_error(), engine_errors_are_described_in_german_with_cause(), error_chain(), error_chain_lists_causes_once(), io_error_kind(), is_limits_error(), limits_message(), missing_cgroup_controllers_are_recognised() (+2 more)
 
-### Community 130 - "steps"
+### Community 131 - "steps"
 Cohesion: 0.40
 Nodes (11): steps, steps, steps, steps, id, if, name, run (+3 more)
 
-### Community 131 - "WireError"
+### Community 132 - "classify"
+Cohesion: 0.20
+Nodes (6): check_tasks(), classify(), matches(), normalize(), summarize(), task_kind()
+
+### Community 133 - "WireError"
 Cohesion: 0.42
 Nodes (9): errors_cross_the_process_boundary(), Invalid, WireError, Invalid, Mismatch, OcrUnavailable, TooLarge, TooManyPages (+1 more)
 
-### Community 132 - "updates"
+### Community 134 - "updates"
 Cohesion: 0.20
 Nodes (9): default-days, interval, updates, cooldown, directories, directory, package-ecosystem, schedule (+1 more)
 
-### Community 133 - "env"
+### Community 135 - "env"
 Cohesion: 0.20
 Nodes (10): env, FILE_ARCH, HAS_APPLE_CERT, LLAMA_PLATFORM, OUTPUT_KEY, QAS_IMAGE_TAG, REPO, TARGET (+2 more)
 
-### Community 134 - "bundle-windows"
+### Community 136 - "bundle-windows"
 Cohesion: 0.20
 Nodes (10): environment, needs, outputs, permissions, runs-on, bundle-windows, installer, signed (+2 more)
 
-### Community 135 - "pr"
+### Community 137 - "pr"
 Cohesion: 0.20
 Nodes (10): pr, on, pull_request, workflow_dispatch, description, required, type, branches (+2 more)
 
-### Community 136 - "outputs"
+### Community 138 - "outputs"
 Cohesion: 0.20
 Nodes (10): version, catalog, pr, qas_tag, registry, sha, version, if (+2 more)
 
-### Community 137 - "run"
-Cohesion: 0.22
-Nodes (10): init_resource_dir(), shutdown(), cancel_all(), init(), init(), cancel_ai(), run(), shutdown_background() (+2 more)
-
-### Community 138 - "Phase"
-Cohesion: 0.20
-Nodes (10): LastProgress, Phase, Correction, Engine, Inputs, Majority, Model, Solutions (+2 more)
-
-### Community 139 - "decoded_size"
-Cohesion: 0.38
-Nodes (7): ascii85(), Bounded, bounded_decoders(), decoded_size(), Exceeded, flate(), lzw()
+### Community 139 - "check"
+Cohesion: 0.29
+Nodes (9): check(), endpoint(), now_secs(), read_stored(), Stored, stored(), stored_settings_roundtrip_and_defaults(), UpdateOffer (+1 more)
 
 ### Community 140 - "outputs"
 Cohesion: 0.22
 Nodes (9): outputs, amd64_java, amd64_python, arm64_java, arm64_python, digests_java, digests_python, image_java (+1 more)
 
-### Community 141 - "TestStatus"
+### Community 141 - ".create"
+Cohesion: 0.25
+Nodes (4): active(), at_most_three_sandboxes_at_once(), multi_sandbox_lock(), sandbox_slots()
+
+### Community 142 - "JavaProgram"
+Cohesion: 0.33
+Nodes (7): folder(), JavaFile, JavaProgram, main_candidates(), multi_file_helpers(), package_warning(), target_path()
+
+### Community 143 - "TestStatus"
 Cohesion: 0.22
 Nodes (9): TestStatus, ApiMismatch, Error, Failed, FormatMismatch, Passed, RuntimeError, Timeout (+1 more)
-
-### Community 142 - "http_client"
-Cohesion: 0.25
-Nodes (5): allowed_url(), download_url(), http_client(), only_hugging_face_hosts_are_allowed(), serve()
-
-### Community 143 - "CappedBuffer"
-Cohesion: 0.36
-Nodes (4): capped_buffer_cut_utf8_is_lossy_not_panicking(), capped_buffer_exact_limit_not_truncated(), capped_buffer_truncates(), CappedBuffer
 
 ### Community 144 - "resources"
 Cohesion: 0.25
 Nodes (7): bundle, resources, resources/images/image-digests.json, resources/images/*.tar.gz, resources/llama/*, resources/podman/*, $schema
 
-### Community 145 - "resources"
+### Community 145 - "instance_id"
+Cohesion: 0.38
+Nodes (6): instance_id(), is_orphan(), orphan_rules(), sandbox_config(), sandbox_config_is_hardened(), sandboxes_carry_instance_label()
+
+### Community 146 - "Endpoint"
+Cohesion: 0.33
+Nodes (6): Endpoint, identity_check_needs_our_alias(), is_our_server(), random_alias(), Started, verify_identity()
+
+### Community 147 - "Interval"
+Cohesion: 0.33
+Nodes (6): due_rules(), Interval, Daily, Never, Weekly, is_due()
+
+### Community 148 - "classify"
+Cohesion: 0.43
+Nodes (7): Class, BuildDir, Ignore, Skip, Source, classify(), is_system_name()
+
+### Community 149 - "resources"
 Cohesion: 0.29
 Nodes (6): bundle, resources, resources/images/image-digests.json, resources/images/*.tar.gz, resources/llama/*, $schema
 
-### Community 146 - "KI-Benchmark"
+### Community 151 - "KI-Benchmark"
 Cohesion: 0.33
 Nodes (5): Auswertung, Bekannte Grenzen, KI-Benchmark, Lauf, Vorbereitung (Linux)
 
-### Community 147 - "default.json"
+### Community 152 - "default.json"
 Cohesion: 0.33
 Nodes (5): description, identifier, permissions, $schema, windows
 
-### Community 148 - "part_set"
-Cohesion: 0.47
-Nodes (6): part_set(), part_sets(), PartSet, Complete, Invalid, Missing
+### Community 153 - "run"
+Cohesion: 0.33
+Nodes (6): init_resource_dir(), init(), init(), run(), init(), init_bundle_dir()
 
-### Community 149 - "MockSession"
+### Community 154 - "MockLlm"
+Cohesion: 0.60
+Nodes (5): CutInputsLlm, CuttingLlm, MeteredLlm, MockLlm, TimedLlm
+
+### Community 155 - "MockSession"
 Cohesion: 0.47
 Nodes (3): Counters, MockExec, MockSession
 
-### Community 150 - "[1.2.0] - 2026-12-08"
+### Community 156 - "Availability"
+Cohesion: 0.33
+Nodes (6): Availability, Available, availability(), NotConfigured, Portable, is_portable()
+
+### Community 157 - "not_podman"
+Cohesion: 0.53
+Nodes (5): is_podman(), not_podman(), only_podman_is_accepted(), product_name(), version()
+
+### Community 158 - "[1.2.0] - 2026-12-08"
 Cohesion: 0.40
 Nodes (5): [1.2.0] - 2026-12-08, Behoben, Bekannte Einschränkungen, Geändert, Hinzugefügt
 
-### Community 151 - "artifact-manifest.sh"
+### Community 159 - "artifact-manifest.sh"
 Cohesion: 0.60
 Nodes (3): die(), manifest(), artifact-manifest.sh script
 
-### Community 152 - "export-image-archives.sh"
+### Community 160 - "export-image-archives.sh"
 Cohesion: 0.70
 Nodes (4): image_ids_of(), platform_digest(), export-image-archives.sh script, sha256_of()
 
-### Community 154 - "pin-models.sh"
+### Community 161 - "sha256_file"
+Cohesion: 0.40
+Nodes (3): CountingReader<R>, file_hash_is_sha256_hex(), sha256_file()
+
+### Community 162 - "fetch-llama-server.sh"
+Cohesion: 0.83
+Nodes (3): fetch-llama-server.sh script, sha256_of(), unzip_to()
+
+### Community 163 - "numbers_match"
+Cohesion: 0.50
+Nodes (3): close(), numbers(), numbers_match()
+
+### Community 165 - "pin-models.sh"
 Cohesion: 1.00
 Nodes (3): files_at(), get(), pin-models.sh script
 
-### Community 155 - "release-stage.sh"
+### Community 166 - "release-stage.sh"
 Cohesion: 0.83
 Nodes (3): contained(), published(), release-stage.sh script
 
-### Community 156 - "VariationState"
+### Community 168 - "language_rules"
+Cohesion: 0.67
+Nodes (4): java_input_rule(), language_rules(), multi_language_rules(), python_input_rule()
+
+### Community 169 - "VariationState"
 Cohesion: 0.50
 Nodes (4): VariationState, Failed, Ok, Skipped
 
-### Community 160 - "ApiKind"
+### Community 170 - "check_error_text"
 Cohesion: 0.67
-Nodes (3): ApiKind, ClassOnly, MethodDemo
+Nodes (3): check_error_text(), error_texts_are_german(), install_error_text()
 
-### Community 161 - "Role"
-Cohesion: 0.67
-Nodes (3): Role, Assistant, User
+### Community 171 - "RetryPolicy"
+Cohesion: 0.50
+Nodes (4): CONNECT_POLICY, FAST, QUICK_POLICY, RetryPolicy
 
-### Community 163 - "TestSource"
+### Community 175 - "candidate_hosts"
 Cohesion: 0.67
-Nodes (3): TestSource, Generated, Sheet
+Nodes (3): discovered_podman_host(), candidate_hosts(), docker_host_env_overrides_candidates()
 
 ## Knowledge Gaps
 - **156 isolated node(s):** `RFC-8410`, `code-pruefer`, `ClassOnly`, `MethodDemo`, `Comma` (+151 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 1339 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **18 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **20 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `images` connect `images` to `steps`, `docker_integration.rs`, `env`, `outputs`, `image_bundle.rs`, `lib.rs`?**
+- **Why does `images` connect `images` to `steps`, `docker_integration.rs`, `env`, `image_bundle.rs`, `outputs`, `lib.rs`?**
   _High betweenness centrality (0.066) - this node is a cross-community bridge._
 - **Are the 8 inferred relationships involving `AiError` (e.g. with `check_variations()` and `delete_model()`) actually correct?**
   _`AiError` has 8 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `RFC-8410`, `code-pruefer`, `ClassOnly` to the rest of the system?**
   _156 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `pipeline.rs` be split into smaller, more focused modules?**
-  _Cohesion score 0.01958445797501726 - nodes in this community are weakly interconnected._
-- **Why does `AiError` connect `AiError` to `pipeline.rs`, `Output`, `llama.rs`, `.new`, `eta.rs`, `http_client`, `ocr_fix.rs`, `lib.rs`, `variation.rs`, `MockSession`, `models.rs`, `generate`, `ai/mod.rs`, `monitor`, `status`, `check_scenarios`, `LlamaClient`, `.generate_api`, `start_server`, `import_for`, `run_check`, `.chat`, `with_recovery`, `.chat_n_once`, `StepOutput`, `RuntimeFault`, `MockLlm`?**
-  _High betweenness centrality (0.057) - this node is a cross-community bridge._
+  _Cohesion score 0.021051518036602136 - nodes in this community are weakly interconnected._
+- **Why does `AiError` connect `AiError` to `pipeline.rs`, `llama.rs`, `models.rs`, `.new`, `ocr_fix.rs`, `Endpoint`, `variation.rs`, `StepOutput`, `MockSession`, `lib.rs`, `eta.rs`, `LlamaClient`, `check_scenarios`, `status`, `generate`, `run`, `ChatRequest`, `import_for`, `start_locked`, `ai/mod.rs`, `.generate_api`, `run_check`, `with_recovery`, `Output`, `.calls`, `StepOutput`, `free_port`, `RuntimeFault`?**
+  _High betweenness centrality (0.054) - this node is a cross-community bridge._
 - **Are the 2 inferred relationships involving `RunnerError` (e.g. with `.handle()` and `.fail()`) actually correct?**
   _`RunnerError` has 2 INFERRED edges - model-reasoned connections that need verification._
-- **Should `sources_import.rs` be split into smaller, more focused modules?**
-  _Cohesion score 0.06253585771658061 - nodes in this community are weakly interconnected._
+- **Should `template.rs` be split into smaller, more focused modules?**
+  _Cohesion score 0.057967313585291114 - nodes in this community are weakly interconnected._
