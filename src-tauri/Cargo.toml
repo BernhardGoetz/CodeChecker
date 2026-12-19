@@ -60,7 +60,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 # Built-in OCR (Windows.Media.Ocr) and PDF page rendering (Windows.Data.Pdf).
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Data_Pdf",
     "Foundation",
     "Foundation_Collections",
