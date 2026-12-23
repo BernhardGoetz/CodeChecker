@@ -72,6 +72,9 @@ pub struct ProgramVote {
     /// printed something else or crashed: dropped (since 1.2.0-e5), at most
     /// yellow.
     pub split: usize,
+    /// Programs of a free demo task cut before the first disagreement (see
+    /// [`shorter_programs`]): their tests count, at most yellow.
+    pub shortened: usize,
     /// Tests on which not every solution voted (the program did not compile
     /// against one of them); the others agreed.
     pub disagreeing: usize,
@@ -174,6 +177,284 @@ pub struct ApiEvidence {
     pub vote: ProgramVote,
 }
 
+/// First words of method names that perform an action (free demo tasks).
+const ACTION_PREFIXES: &[&str] = &["sell", "order", "change", "set", "add", "remove"];
+
+/// Makes a one-file Java solution of a free demo task (issue #97) compile
+/// whatever visibility the model chose: no top-level type is `public` (one
+/// file) and no declaration is `private` (the classes use each other's
+/// attributes). Code that compiled behaves the same. Pure.
+pub fn open_visibility(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for line in code.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let indent = &line[..line.len() - trimmed.len()];
+        let top_level_type = indent.is_empty()
+            && trimmed.starts_with("public ")
+            && trimmed
+                .split_whitespace()
+                .skip(1)
+                .find(|w| !matches!(*w, "final" | "abstract"))
+                .is_some_and(|w| matches!(w, "class" | "enum" | "record" | "interface"));
+        let rest = if top_level_type {
+            &trimmed["public ".len()..]
+        } else {
+            trimmed.strip_prefix("private ").unwrap_or(trimmed)
+        };
+        out.push_str(indent);
+        out.push_str(rest);
+    }
+    out
+}
+
+/// Makes `String sellX(…) { return …; }` of a free demo solution `void` and
+/// print the text instead: an action reports its message itself, and the
+/// test programs call it as a statement (see [`demo_program`]). Without this
+/// the message would silently be missing from the expected output. Pure.
+pub fn print_actions(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    // Brace depth inside an action method, 0: outside.
+    let mut depth = 0usize;
+    for line in code.split_inclusive('\n') {
+        let mut line = line.to_string();
+        if depth == 0 {
+            let declaration = line.trim_end().ends_with('{')
+                && line.split_once("String ").is_some_and(|(before, after)| {
+                    before
+                        .split_whitespace()
+                        .all(|w| matches!(w, "public" | "final"))
+                        && after
+                            .split_once('(')
+                            .is_some_and(|(name, _)| is_action(name))
+                });
+            if !declaration {
+                out.push_str(&line);
+                continue;
+            }
+            line = line.replacen("String ", "void ", 1);
+        } else if let Some((before, text)) = line.split_once("return ") {
+            if let Some((text, after)) = text.rsplit_once(';') {
+                line = format!("{before}{{ System.out.println({text}); return; }}{after}");
+            }
+        }
+        let open = line.matches('{').count();
+        let close = line.matches('}').count();
+        depth = (depth + open).saturating_sub(close);
+        out.push_str(&line);
+    }
+    out
+}
+
+/// Adds `import java.util.*;` to a free demo solution: a forgotten import
+/// (`Objects`, `List`) would cost the whole solution. Classes of the file win
+/// over an import on demand. Pure.
+pub fn import_util(code: &str) -> String {
+    if code.contains("import java.util.*;") {
+        code.to_string()
+    } else {
+        format!("import java.util.*;\n{code}")
+    }
+}
+
+/// Everything that is fixed in a free demo solution before it is compiled.
+pub fn complete_free_demo(code: &str) -> String {
+    import_util(&add_accessors(&print_actions(&open_visibility(code))))
+}
+
+/// Adds the getters and setters that the classes of a free demo solution do
+/// not declare: the model calls them and forgets to write them, also in the
+/// repair. A declared method stays as it is. Pure.
+pub fn add_accessors(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut depth = 0usize;
+    // Body of the top-level class that is open: its fields and method heads.
+    let mut fields: Option<Vec<(bool, String, String)>> = None;
+    let mut heads = String::new();
+    for line in code.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if depth == 0 && trimmed.split_whitespace().any(|w| w == "class") {
+            fields = Some(Vec::new());
+            heads.clear();
+        } else if depth == 1 {
+            if trimmed.ends_with('{') || trimmed.ends_with('}') {
+                heads.push_str(trimmed);
+                heads.push('\n');
+            } else if let (Some(all), Some(field)) = (fields.as_mut(), field(trimmed)) {
+                all.push(field);
+            }
+        }
+        let open = line.matches('{').count();
+        let close = line.matches('}').count();
+        let next = (depth + open).saturating_sub(close);
+        if next == 0 && close > 0 {
+            if let Some(all) = fields.take() {
+                // Before the closing brace of the class.
+                let end = line.rfind('}').unwrap_or(0);
+                out.push_str(&line[..end]);
+                out.push('\n');
+                for (is_final, kind, name) in all {
+                    out.push_str(&accessors(&heads, is_final, &kind, &name));
+                }
+                out.push_str(&line[end..]);
+                depth = next;
+                continue;
+            }
+        }
+        depth = next;
+        out.push_str(line);
+    }
+    out
+}
+
+/// `(final, type, name)` of an instance field declaration.
+fn field(line: &str) -> Option<(bool, String, String)> {
+    let declaration = line.strip_suffix(';')?;
+    let declaration = declaration.split('=').next()?.trim();
+    if declaration.contains('(') {
+        return None;
+    }
+    let mut words: Vec<&str> = declaration.split_whitespace().collect();
+    let mut is_final = false;
+    while let Some(&word) = words.first() {
+        match word {
+            "private" | "protected" | "public" => {}
+            "final" => is_final = true,
+            "static" | "abstract" => return None,
+            _ => break,
+        }
+        words.remove(0);
+    }
+    let name = words.pop()?;
+    let kind = words.join(" ");
+    let simple = !kind.is_empty() && !kind.ends_with(',');
+    simple.then(|| (is_final, kind, name.to_string()))
+}
+
+/// The accessors of one field that `heads` does not declare.
+fn accessors(heads: &str, is_final: bool, kind: &str, name: &str) -> String {
+    // `NAME` becomes `Name`, `priceBuy` becomes `PriceBuy`.
+    let rest: String = if name.chars().any(|c| c.is_lowercase()) {
+        name.chars().skip(1).collect()
+    } else {
+        name.chars().skip(1).collect::<String>().to_lowercase()
+    };
+    let upper: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
+    let suffix = format!("{upper}{rest}");
+    let declared = |method: &str| heads.contains(&format!(" {method}("));
+    let mut out = String::new();
+    let getters: &[&str] = if kind == "boolean" {
+        &["get", "is"]
+    } else {
+        &["get"]
+    };
+    for prefix in getters {
+        let method = format!("{prefix}{suffix}");
+        if !declared(&method) {
+            out.push_str(&format!("    {kind} {method}() {{ return {name}; }}\n"));
+        }
+    }
+    let setter = format!("set{suffix}");
+    if !is_final && !declared(&setter) {
+        out.push_str(&format!(
+            "    void {setter}({kind} value) {{ this.{name} = value; }}\n"
+        ));
+    }
+    out
+}
+
+/// A method name that starts with a word of [`ACTION_PREFIXES`].
+fn is_action(method: &str) -> bool {
+    ACTION_PREFIXES.iter().any(|p| {
+        method
+            .strip_prefix(p)
+            .is_some_and(|r| !r.starts_with(|c: char| c.is_lowercase()))
+    })
+}
+
+/// `System.out.println(x.changeY(…));` → `x.changeY(…);`: an action prints
+/// its message itself, and a submission's `void` method does not compile
+/// inside `println`.
+fn action_statement(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let call = trimmed
+        .strip_prefix("System.out.println(")?
+        .strip_suffix(");")?;
+    let (object, rest) = call.split_once('.')?;
+    let (method, _) = rest.split_once('(')?;
+    let identifier = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let action = is_action(method);
+    // The whole argument is one call: it ends with the call's parenthesis.
+    (identifier(object) && identifier(method) && action && call.ends_with(')')).then(|| {
+        let indent = &line[..line.len() - line.trim_start().len()];
+        format!("{indent}{call};")
+    })
+}
+
+/// `500.0` or `1250.00` → `500.25`, `1250.25` outside texts: a whole amount
+/// prints as „500.0“ or „500.00“ depending on the submission, and the values
+/// of a free demo task are free anyway. `0.0` stays.
+fn unambiguous_amounts(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut quoted = false;
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        if c == '"' && !out.ends_with('\\') {
+            quoted = !quoted;
+        }
+        if !quoted && c == '.' && out.ends_with(|c: char| c.is_ascii_digit()) {
+            let zeros = rest[1..].len() - rest[1..].trim_start_matches('0').len();
+            let whole = zeros > 0 && !rest[1 + zeros..].starts_with(|c: char| c.is_ascii_digit());
+            let digits = out.len() - out.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            if whole && &out[out.len() - digits..] != "0" {
+                out.push_str(".25");
+                rest = &rest[1 + zeros..];
+                continue;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// A test program of a free demo task, made independent of choices the task
+/// leaves open (see [`action_statement`], [`unambiguous_amounts`]). Pure.
+pub fn demo_program(program: &str) -> String {
+    program
+        .split('\n')
+        .map(|l| unambiguous_amounts(&action_statement(l).unwrap_or_else(|| l.to_string())))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Shorter versions of a Java test program, longest first: cut after every
+/// group of `println` lines directly inside `main`. A long program of a free
+/// demo task often differs only late (an unspecified message); its start is
+/// still a test. Pure.
+pub fn shorter_programs(program: &str) -> Vec<String> {
+    let lines: Vec<&str> = program.lines().collect();
+    let prints = |l: &str| l.trim_start().starts_with("System.out.print");
+    let mut depth = 0i32;
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        // Depth 2: in `main` of the one class, not in a loop or block.
+        if depth != 2 || !prints(line) {
+            continue;
+        }
+        let next = lines[i + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty());
+        // Nothing is cut off before the closing brace.
+        if next.is_some_and(|n| n != "}" && !prints(n)) {
+            out.push(format!("{}\n    }}\n}}\n", lines[..=i].join("\n")));
+        }
+    }
+    out.reverse();
+    out
+}
+
 /// German note naming the kind of task (first reason).
 pub fn kind_note(kind: ApiKind, method: Option<&str>) -> String {
     match kind {
@@ -216,6 +497,7 @@ pub fn decide_api_confidence(e: &ApiEvidence, note: &str) -> Confidence {
         && v.disagreeing == 0
         && v.dropped == 0
         && v.split == 0
+        && v.shortened == 0
         && e.compiled >= 2
         && e.compiled >= e.solutions
     {
@@ -295,6 +577,13 @@ pub fn decide_api_confidence(e: &ApiEvidence, note: &str) -> Confidence {
             } else {
                 ""
             }
+        ));
+    }
+    if v.shortened > 0 {
+        reasons.push(format!(
+            "{} Testprogramm(e) vor der ersten Abweichung der Lösungen gekürzt, deshalb \
+             höchstens Gelb – das Verhalten danach bitte selbst prüfen.",
+            v.shortened
         ));
     }
     if v.redundant > 0 {
@@ -533,5 +822,92 @@ mod tests {
         assert!(kind_note(ApiKind::ClassOnly, None).starts_with("Klassen-Aufgabe"));
         assert!(kind_note(ApiKind::MethodDemo, Some("reverseString"))
             .contains("die Methode reverseString direkt"));
+    }
+
+    #[test]
+    fn free_demo_solutions_compile_whatever_the_visibility() {
+        let code = "public enum P { A }\npublic final class B {\n    private int x;\n    \
+                    public String toString() { return \"private \"; }\n}\n";
+        assert_eq!(
+            open_visibility(code),
+            "enum P { A }\nfinal class B {\n    int x;\n    \
+             public String toString() { return \"private \"; }\n}\n"
+        );
+    }
+
+    #[test]
+    fn free_demo_programs_call_actions_and_use_unambiguous_amounts() {
+        let program = "  System.out.println(p.changeDVD(\"a 1.00\"));\n  \
+                       new B(1250.00, 500.0, 0.00, 10.005);\n  System.out.println(p.getCash());\n  \
+                       System.out.println(p.settings());";
+        assert_eq!(
+            demo_program(program),
+            "  p.changeDVD(\"a 1.00\");\n  new B(1250.25, 500.25, 0.00, 10.005);\n  \
+             System.out.println(p.getCash());\n  System.out.println(p.settings());"
+        );
+    }
+
+    #[test]
+    fn long_programs_are_cut_after_each_group_of_prints() {
+        let program =
+            "public class CodePrueferTest {\n    public static void main(String[] a) {\n        \
+                       A x = new A();\n        System.out.println(x);\n        \
+                       System.out.println(x.n());\n\n        x.f();\n        \
+                       System.out.println(x);\n        x.g();\n    }\n}\n";
+        let cut = shorter_programs(program);
+        assert_eq!(cut.len(), 2);
+        assert!(cut[0].ends_with("x.f();\n        System.out.println(x);\n    }\n}\n"));
+        assert!(cut[1].ends_with("System.out.println(x.n());\n    }\n}\n"));
+        assert!(shorter_programs("class T {}").is_empty());
+    }
+
+    #[test]
+    fn a_shortened_program_keeps_the_result_yellow() {
+        let programs = vec!["p1".to_string(), "p2".into(), "p3".into()];
+        let results = vec![Some(vec![ok("1"), ok("2"), ok("3")]); 3];
+        let mut vote = vote_programs(&CompareMode::default(), &programs, &results);
+        vote.shortened = 1;
+        let e = ApiEvidence {
+            solutions: 3,
+            compiled: 3,
+            programs: 3,
+            vote,
+        };
+        let c = decide_api_confidence(&e, "n");
+        assert_eq!(c.level, ConfidenceLevel::Yellow);
+        assert!(c.reasons.iter().any(|r| r.contains("gekürzt")));
+    }
+
+    #[test]
+    fn free_demo_actions_print_their_message() {
+        let code = "class D {\n    public String changeDVD(String t) {\n        if (t == null) {\n            \
+                    return \"no\";\n        }\n        return \"to \" + t + \";\";\n    }\n    \
+                    public String getTitle() {\n        return t;\n    }\n}\n";
+        assert_eq!(
+            print_actions(code),
+            "class D {\n    public void changeDVD(String t) {\n        if (t == null) {\n            \
+             { System.out.println(\"no\"); return; }\n        }\n        \
+             { System.out.println(\"to \" + t + \";\"); return; }\n    }\n    \
+             public String getTitle() {\n        return t;\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn free_demo_solutions_get_the_util_import_once() {
+        let code = import_util("class A {}");
+        assert_eq!(code, "import java.util.*;\nclass A {}");
+        assert_eq!(import_util(&code), code);
+    }
+
+    #[test]
+    fn free_demo_classes_get_the_missing_accessors() {
+        let code = "class A {\n    private final String NAME;\n    int stock = 0;\n    static int n;\n\n    \
+                    int getStock() {\n        return stock;\n    }\n}\nenum E {\n    X, Y;\n}\n";
+        let out = add_accessors(code);
+        assert!(out.contains("String getName() { return NAME; }"));
+        assert!(out.contains("void setStock(int value) { this.stock = value; }"));
+        assert_eq!(out.matches("getStock()").count(), 1);
+        assert!(!out.contains("setName") && !out.contains("getN()"));
+        assert!(out.ends_with("}\nenum E {\n    X, Y;\n}\n"));
     }
 }

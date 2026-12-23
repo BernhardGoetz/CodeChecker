@@ -117,6 +117,51 @@ pub fn class_only_task(text: &str) -> bool {
         && !has_output_hint(text)
 }
 
+/// Phrases that leave the values of a demonstration `main` to the student
+/// (lower case): „Erstellen Sie mehrere Instanzen von …“.
+const FREE_DEMO_PHRASES: &[&str] = &[
+    "mehrere instanzen",
+    "mehrere objekte",
+    "einige instanzen",
+    "einige objekte",
+    "verschiedene instanzen",
+    "verschiedene objekte",
+    "several instances",
+    "several objects",
+    "some instances",
+    "some objects",
+];
+
+/// Places of console **output**: „in der Konsole wird … ausgegeben“ would
+/// otherwise count as console input („konsole“).
+const OUTPUT_PLACES: &[&str] = &[
+    "in der konsole",
+    "auf der konsole",
+    "auf die konsole",
+    "in die konsole",
+];
+
+/// The task asks for classes with members, reads no input and leaves the
+/// values of the demonstration `main` open (issue #97, „Main: Erstellen Sie
+/// mehrere Instanzen von Product …“). Every solution invents other values,
+/// so the outputs of a `main` can never agree; test programs call the
+/// classes directly instead. Pure.
+pub fn free_demo_class_task(text: &str) -> bool {
+    // Line breaks and double spaces of a PDF do not split a phrase.
+    let mut lower = text
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for p in OUTPUT_PLACES {
+        lower = lower.replace(p, " ");
+    }
+    CLASS_PARTS.iter().any(|p| lower.contains(p))
+        && MEMBER_PARTS.iter().any(|p| lower.contains(p))
+        && FREE_DEMO_PHRASES.iter().any(|p| lower.contains(p))
+        && !has_console_input_hint(&lower)
+}
+
 /// Parts of words that name a method or function.
 const METHOD_PARTS: &[&str] = &["method", "funktion", "function"];
 
@@ -215,7 +260,8 @@ pub fn method_demo_task(text: &str) -> Option<Option<String>> {
 /// programs, issue #59) instead of feeding stdin to a main program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiKind {
-    /// Only a class with members, no main program (see [`class_only_task`]).
+    /// Only classes with members, no main program (see [`class_only_task`]),
+    /// or with a freely designed demo `main` (see [`free_demo_class_task`]).
     ClassOnly,
     /// A method plus a program, without console input/output (see
     /// [`method_demo_task`]).
@@ -225,7 +271,7 @@ pub enum ApiKind {
 /// The task's tests are test programs (see [`ApiKind`]); `None` for a
 /// normal program task (stdin → stdout). Deterministic, no model. Pure.
 pub fn api_task_kind(text: &str) -> Option<ApiKind> {
-    if class_only_task(text) {
+    if class_only_task(text) || free_demo_class_task(text) {
         Some(ApiKind::ClassOnly)
     } else if method_demo_task(text).is_some() {
         Some(ApiKind::MethodDemo)
@@ -398,6 +444,30 @@ pub fn api_class_name(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rebuilt, anonymous sheet in the shape of issue #97: classes with
+    /// members, console output by the methods, a `main` with free values.
+    const FREE_DEMO: &str = "Aufgabe (Bibliothek)\n\
+        Implementieren Sie die folgenden Klassen und Methoden.\n\
+        Book: getTitle(): Gibt den Titel zurück.\n\
+        Library: lend(Book book): In der Konsole wird folgendes ausgegeben:\n\
+        Lent <title>.\n\
+        Main\n\
+        • Erstellen Sie mehrere\n\
+        Instanzen von Book und simulieren Sie Ausleihen am 14.12.2026.";
+
+    #[test]
+    fn class_task_with_a_free_demo_main_gets_test_programs() {
+        assert!(!class_only_task(FREE_DEMO));
+        assert!(free_demo_class_task(FREE_DEMO));
+        assert_eq!(api_task_kind(FREE_DEMO), Some(ApiKind::ClassOnly));
+        // Console input or fixed demo values: still a program task.
+        let input = format!("{FREE_DEMO} Lesen Sie den Titel über die Tastatur ein.");
+        assert!(!free_demo_class_task(&input));
+        let fixed = FREE_DEMO.replace("mehrere\nInstanzen", "eine Instanz");
+        assert_ne!(fixed, FREE_DEMO);
+        assert_eq!(api_task_kind(&fixed), None);
+    }
 
     /// Aufgabe 6.3 Backwards (OOP, Hausaufgabenblatt 6), verbatim.
     const BACKWARDS: &str = "Aufgabe 6.3 (Backwards)\n\

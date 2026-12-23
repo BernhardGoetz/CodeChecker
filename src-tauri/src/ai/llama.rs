@@ -44,12 +44,12 @@ pub const CTX_SIZE: u32 = 8192;
 /// Context per parallel slot; with `--kv-unified` the slots share one pool,
 /// so a single long request can still use the whole context. Sized so that
 /// a repair round of [`MAX_PARALLEL_REQUESTS`] solutions fits at the same
-/// time: per solution at most about 2 500 prompt tokens (multi-file task
-/// with layout and context) + 1 600 old answer + 1 600 new answer
-/// (`SOLUTION_MAX_TOKENS_FILES`) = 5 700 < 6 144; 3 × 6 144 = 18 432 tokens
-/// in total. KV cache of a 7B model (28 layers, 4 KV heads × 128, f16):
-/// 56 KiB per token, about 1 GiB for 18 432 tokens (half with q8_0).
-pub const CTX_PER_SLOT: u32 = 6144;
+/// time: per solution at most about 2 000 prompt tokens, the old and the new
+/// answer of 2 500 each (`SOLUTION_MAX_TOKENS`), 7 000 < 7 168 together;
+/// 3 × 7 168 = 21 504 tokens in total. KV cache of a 7B model (28 layers, 4 KV heads ×
+/// 128, f16): 56 KiB per token, about 1.15 GiB for 21 504 tokens (half with
+/// q8_0).
+pub const CTX_PER_SLOT: u32 = 7168;
 /// At most this many requests run in llama-server at the same time
 /// (`--parallel`, one per solution); further requests wait for a slot.
 pub const MAX_PARALLEL_REQUESTS: usize = 3;
@@ -2444,7 +2444,7 @@ mod tests {
             .any(|a| a == "--api-key" || a.contains(&"k".repeat(64))));
         assert!(!args.iter().any(|a| a == "--chat-template"));
         // 3 slots × 6 144 tokens (a parallel repair round of 3 solutions).
-        assert_eq!(pair("--ctx-size"), "18432");
+        assert_eq!(pair("--ctx-size"), "21504");
         assert_eq!(pair("--cache-ram"), "1024");
         assert_eq!(pair("--threads"), "6");
         assert_eq!(pair("--threads-batch"), "6");
@@ -2626,8 +2626,8 @@ mod tests {
         assert_eq!(server_slots(5), MAX_PARALLEL_REQUESTS);
         assert_eq!(MAX_PARALLEL_REQUESTS, 3);
         // A parallel repair round of three multi-file solutions fits:
-        // prompt ~2 500 + old and new answer (SOLUTION_MAX_TOKENS_FILES).
-        let per_solution = 2500 + 2 * crate::ai::pipeline::SOLUTION_MAX_TOKENS_FILES;
+        // prompt ~2 000 + old and new answer (SOLUTION_MAX_TOKENS).
+        let per_solution = 2000 + 2 * crate::ai::pipeline::SOLUTION_MAX_TOKENS;
         assert!(per_solution <= CTX_PER_SLOT, "{per_solution}");
         // llama-server's context errors get a German message.
         assert!(context_exceeded(

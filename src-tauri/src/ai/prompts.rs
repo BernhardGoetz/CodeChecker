@@ -1125,7 +1125,44 @@ pub struct ApiContext<'a> {
     /// Signatures and member names stated in the task
     /// (`super::api_task::signature_hints`).
     pub signatures: &'a [String],
+    /// Several classes with a freely designed demo `main`
+    /// (`super::api_task::free_demo_class_task`): adds
+    /// [`FREE_DEMO_SOLUTION_RULES`] / [`FREE_DEMO_PROGRAM_RULES`].
+    pub free_demo: bool,
 }
+
+/// Extra rules of a solution of a task with a free demo `main` (issue #97).
+/// Without them the 7B model hid attributes other classes read (compile
+/// errors) and returned the messages of actions instead of printing them,
+/// so the solutions never agreed on the classes that change state.
+pub const FREE_DEMO_SOLUTION_RULES: &str = "Do not write the demonstration program (`Main`) the \
+task describes, only the other classes and enums. Name the attributes exactly as the task writes \
+them. Declare every method that changes something (sell…, order…, change…, add…, remove…) as \
+`void` and let it print its message with `System.out.println`, never `return` the text, even \
+where the task says the method gives the text back; only getters, equals and toString return values. Copy every text of the \
+task's output formats exactly, with its punctuation (a full stop at the end of a line belongs \
+to the text) and its line breaks. First write a getter \
+for every attribute of every class. Where the task states no message for a case, change \
+nothing and print nothing. Join numbers to texts with `+`, without rounding or format strings.";
+
+/// Java part of [`FREE_DEMO_SOLUTION_RULES`] (the visibility is fixed after
+/// the answer, see `super::api_tests::open_visibility`).
+const FREE_DEMO_JAVA_RULES: &str = "Write Java 25, only the standard library, no package \
+declaration. Put all classes and enums into one file.";
+
+/// Added to the compiler errors of such a solution: the model calls getters
+/// that no class has and repeats that in the repair.
+pub const FREE_DEMO_REPAIR: &str = "\nDefine every method that you call, also each getter.";
+
+/// Extra rules of the test programs of such a task: small programs (one
+/// split drops a whole program) with values and cases that have one right
+/// output, however a submission formats it.
+pub const FREE_DEMO_PROGRAM_RULES: &str = "Keep every test program small: create the objects, \
+call one or two methods, then print the results with getters. Test the methods that change state \
+in several of the programs. Unless a program tests a special case whose output the task states, \
+give every object enough stock, money or capacity for the calls to succeed. Print a whole object \
+at most once, as the last line. Use only decimal values ending in .25 or .75 (e.g. 12.25 or \
+500.75).";
 
 /// Instructions of a solution of a class or method task (the solutions'
 /// counterpart of [`TEST_PROGRAM_RULES`]); followed by the language part.
@@ -1183,10 +1220,17 @@ pub fn api_solution_messages(
     language: &str,
     ctx: &ApiContext,
 ) -> Vec<ChatMessage> {
+    let rules = match (ctx.free_demo, language) {
+        (false, _) => api_language_rules(language, ctx.class_name),
+        (true, "java") => format!("{FREE_DEMO_SOLUTION_RULES} {FREE_DEMO_JAVA_RULES}"),
+        (true, _) => format!(
+            "{FREE_DEMO_SOLUTION_RULES} {}",
+            api_language_rules(language, None)
+        ),
+    };
     let mut user = format!(
-        "{API_SOLUTION_RULES} {} Answer with exactly one ```{} code block containing the whole \
-         code.{NO_COMMENTS_RULE}",
-        api_language_rules(language, ctx.class_name),
+        "{API_SOLUTION_RULES} {rules} Answer with exactly one ```{} code block containing the \
+         whole code.{NO_COMMENTS_RULE}",
         fence(language)
     );
     api_context_lines(&mut user, ctx);
@@ -1272,6 +1316,10 @@ pub fn test_program_messages(
         "{TEST_PROGRAM_RULES} {}",
         test_program_language_rules(language)
     );
+    if ctx.free_demo {
+        user.push(' ');
+        user.push_str(FREE_DEMO_PROGRAM_RULES);
+    }
     api_context_lines(&mut user, ctx);
     task_messages(task_text, &user)
 }
@@ -1522,6 +1570,7 @@ mod tests {
             for ctx in [
                 ApiContext::default(),
                 ApiContext {
+                    free_demo: false,
                     class_name: Some("BankAccount"),
                     signatures: &signatures,
                 },
@@ -1633,6 +1682,7 @@ mod tests {
             for ctx in [
                 ApiContext::default(),
                 ApiContext {
+                    free_demo: false,
                     class_name: Some("BankAccount"),
                     signatures: &signatures,
                 },
@@ -1785,6 +1835,7 @@ mod tests {
             "getBalance".to_string(),
         ];
         let ctx = ApiContext {
+            free_demo: false,
             class_name: Some("Backwards"),
             signatures: &signatures,
         };
@@ -2284,6 +2335,7 @@ public class Main {",
         ));
         assert!(!compares_grades("Notebook: die beste Wahl ist besser."));
         let ctx = ApiContext {
+            free_demo: false,
             class_name: Some("Notenliste"),
             signatures: &[],
         };
