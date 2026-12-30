@@ -7,8 +7,15 @@ name: Website (GitHub Pages)
 # src-tauri/tauri.conf.json, solange deren Release veröffentlicht ist (sonst
 # der neuesten veröffentlichten Version, siehe scripts/build-site.mjs).
 #
-# Auch beim Veröffentlichen eines Releases (nicht bei Vorabversionen wie den
-# QAS-Ständen), damit die Download-Links sofort auf die neue Version zeigen.
+# Auch nach release-main.yml (workflow_run): Der Push auf main startet beide
+# Workflows gleichzeitig, der Website-Bau ist dabei schneller als die
+# Veröffentlichung des Releases und zeigt noch die alte Version. Das
+# release-Ereignis hilft dort nicht, weil GitHub für Aktionen mit dem
+# GITHUB_TOKEN keine weiteren Workflows startet.
+#
+# Auch beim Veröffentlichen eines Releases von Hand (nicht bei
+# Vorabversionen wie den QAS-Ständen), damit die Download-Links sofort auf die
+# neue Version zeigen.
 # Ein Release-Ereignis läuft auf dem Tag; gebaut wird trotzdem der Stand des
 # Standard-Branchs (main). Die Bereitstellung selbst läuft dann aber auf dem
 # Tag-Ref: Die Umgebung github-pages muss Tags v* zulassen (Settings ->
@@ -29,6 +36,11 @@ on:
       - "src-tauri/icons/**"
       - "package*.json"
       - ".github/workflows/pages.yml"
+  workflow_run:
+    # Muss dem "name:" in release-main.yml entsprechen.
+    workflows: ["Release veröffentlichen (main)"]
+    types: [completed]
+    branches: [main]
   release:
     types: [published]
   workflow_dispatch:
@@ -44,7 +56,10 @@ jobs:
   build:
     name: Website bauen
     # Vorabversionen (QAS) ändern die Download-Links nicht.
-    if: github.event_name != 'release' || !github.event.release.prerelease
+    # Nach release-main.yml nur, wenn dieser Lauf erfolgreich war.
+    if: >-
+      (github.event_name != 'release' || !github.event.release.prerelease) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: read # Checkout
