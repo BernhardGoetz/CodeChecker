@@ -1,6 +1,6 @@
 [package]
 name = "code-pruefer"
-version = "1.2.1"
+version = "1.2.2"
 description = "Code-Prüfer: Programmieraufgaben lokal in Podman-Containern testen"
 authors = ["Bernhard Goetz"]
 edition = "2021"
@@ -60,7 +60,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 # Built-in OCR (Windows.Media.Ocr) and PDF page rendering (Windows.Data.Pdf).
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Data_Pdf",
     "Foundation",
     "Foundation_Collections",

@@ -7,6 +7,17 @@ Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen 
 
 ## [Unveröffentlicht]
 
+## [1.2.2] - 2026-12-28
+
+### Behoben
+
+- **Klassenaufgaben mit frei wählbarer Demo-Main** (#97): Aufgaben ohne Eingabe, die nur
+  eine selbst gewählte Demo-Main verlangen, werden mit Testprogrammen geprüft, statt an
+  unterschiedlichen Ausgaben auf Rot zu laufen. Fehlende Sichtbarkeiten, Getter/Setter und
+  Importe in den Lösungen der KI werden vor dem Übersetzen ergänzt. Sind sich die Lösungen
+  bei einem Testprogramm nicht einig, wird es vor der ersten Abweichung gekürzt; das
+  Ergebnis ist dann höchstens Gelb.
+
 ## [1.2.1] - 2026-12-13
 
 ### Hinzugefügt
@@ -642,7 +653,8 @@ Erste stabile Version.
   und Notarisierung sind noch nicht eingerichtet); SmartScreen und Gatekeeper warnen beim
   ersten Start.
 
-[Unveröffentlicht]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.2.1...HEAD
+[Unveröffentlicht]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/BernhardGoetz/CodeChecker/compare/v1.1.1...v1.1.2

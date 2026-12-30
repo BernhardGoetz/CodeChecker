@@ -1,0 +1,6 @@
+Code-Prüfer 1.2.2 – Klassenaufgaben mit eigener Demo-Main werden zuverlässiger geprüft.
+
+- Aufgaben ohne Eingabe, die nur eine frei wählbare Demo-Main verlangen, werden jetzt mit Testprogrammen geprüft, statt an unterschiedlichen Ausgaben auf Rot zu laufen.
+- Sind sich die Lösungen der KI nicht in allen Punkten einig, ist das Ergebnis höchstens Gelb.
+
+Alle Änderungen stehen auf der Release-Seite auf GitHub.

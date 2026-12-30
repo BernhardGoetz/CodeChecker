@@ -57,28 +57,23 @@ const STRUCTURE_TEMPERATURE: f32 = 0.0;
 const INPUTS_TEMPERATURE: f32 = 0.4;
 const RETRY_TEMPERATURE: f32 = 0.3;
 const STRUCTURE_MAX_TOKENS: u32 = 1024;
-/// The answer ends at the closing code fence, so this bounds runaways and
-/// overlong answers: the longest solution of the KI-Benchmark 1.1.1 had
-/// 611 tokens (with comments, which [`prompts::NO_COMMENTS_RULE`] now
-/// forbids), the median 81. A cut-off answer is not compiled but repaired
-/// with [`prompts::TRUNCATED_REPAIR`].
-pub const SOLUTION_MAX_TOKENS: u32 = 640;
-/// Extra tokens per further file of a multi-file solution and the upper
-/// bound. The context is `llama::ctx_size`, 16 384 tokens for 3 solutions
-/// (4 slots, `--kv-unified`): also a repair round of all 3 solutions fits
-/// (per solution about 1 500 prompt + 1 600 old answer + 1 600 new answer).
-pub const SOLUTION_TOKENS_PER_FILE: u32 = 384;
-pub const SOLUTION_MAX_TOKENS_FILES: u32 = 1600;
+/// Token limit of every solution answer. The answer ends at the closing code
+/// fence, so this only bounds runaways: a higher limit changes no answer
+/// that fits. It was 640 until issue #97: a sheet with four classes and a
+/// `main` needs 1 500 to 2 000 tokens, every solution and repair was cut off
+/// and the confidence always red. A cut-off answer is not compiled but
+/// repaired with [`prompts::TRUNCATED_REPAIR`]; `llama::CTX_PER_SLOT` leaves
+/// room for such a repair.
+pub const SOLUTION_MAX_TOKENS: u32 = 2500;
 
-/// Token limit of a solution answer: [`SOLUTION_MAX_TOKENS`] for one file,
-/// [`SOLUTION_TOKENS_PER_FILE`] more per further file the task asks for,
-/// at most [`SOLUTION_MAX_TOKENS_FILES`]. Pure.
-pub fn solution_max_tokens(layout: Option<&FileLayout>) -> u32 {
+/// Expected length of a solution relative to one file, for the remaining-time
+/// estimate only: several files are longer. Pure.
+pub fn solution_scale(layout: Option<&FileLayout>) -> f64 {
     match layout {
-        None => SOLUTION_MAX_TOKENS,
+        None => 1.0,
         Some(l) => {
-            let extra = l.file_count().saturating_sub(1).max(1) as u32;
-            (SOLUTION_MAX_TOKENS + SOLUTION_TOKENS_PER_FILE * extra).min(SOLUTION_MAX_TOKENS_FILES)
+            let extra = l.file_count().saturating_sub(1).max(1) as f64;
+            (1.0 + 0.6 * extra).min(2.5)
         }
     }
 }
@@ -1935,7 +1930,7 @@ struct Plan {
     /// The task reads no input: longer solution answers are expected.
     no_input: bool,
     /// Expected solution length relative to one file (several files:
-    /// larger, like the token limit, see [`solution_max_tokens`]).
+    /// larger, see [`solution_scale`]).
     solution_scale: f64,
     /// Output tokens of the solution answers so far.
     solution_tokens: Vec<f64>,
@@ -2116,6 +2111,9 @@ struct Run<'a, L, E, P> {
     /// solutions are written and checked as files. `None`: one file, as
     /// before 1.2.0.
     layout: Option<FileLayout>,
+    /// A class task with a freely designed demo `main`
+    /// (see [`super::api_task::free_demo_class_task`]).
+    free_demo: bool,
     /// Cancelled by the user or after a fatal error in one of the tasks.
     cancel: CancellationToken,
     shared: Mutex<Shared<P>>,
@@ -2418,7 +2416,7 @@ where
         ChatRequest {
             messages,
             temperature: SOLUTION_TEMPERATURE,
-            max_tokens: solution_max_tokens(self.layout.as_ref()),
+            max_tokens: SOLUTION_MAX_TOKENS,
             json_schema: None,
             seed: None,
             prefill: Some(prefill),
@@ -2651,7 +2649,12 @@ where
             return Ok(());
         }
         let program = match self.prepare(&answer, true) {
-            Ok(p) => p,
+            Ok(mut p) => {
+                if self.free_demo && self.lang.id == "java" && p.files.is_empty() {
+                    p.code = super::api_tests::complete_free_demo(&p.code);
+                }
+                p
+            }
             Err(reason) => {
                 a.failure = Some(reason);
                 return Ok(());
@@ -2755,9 +2758,25 @@ where
         let mode = req.compare_mode.unwrap_or_default();
         let class_name = super::api_task::api_class_name(&req.task_text);
         let signatures = super::api_task::signature_hints(&req.task_text);
+        let free_demo = self.free_demo;
+        // Test programs of a free demo task are normalised, see
+        // `api_tests::demo_program`.
+        let blocks = |answer: &str| {
+            let programs = prompts::extract_blocks(answer, lang.id);
+            if free_demo && lang.id == "java" {
+                programs
+                    .iter()
+                    .map(|p| api_tests::demo_program(p))
+                    .collect()
+            } else {
+                programs
+            }
+        };
         let ctx = prompts::ApiContext {
-            class_name: class_name.as_deref(),
+            // A free demo task has several classes, none of them the one.
+            class_name: class_name.as_deref().filter(|_| !free_demo),
             signatures: &signatures,
+            free_demo,
         };
         let base_messages = match &self.layout {
             None => prompts::api_solution_messages(&req.task_text, lang.id, &ctx),
@@ -2872,8 +2891,11 @@ where
                             format!("Lösung {} von {n} wird repariert …", i + 1),
                             Some((i + 1, n)),
                         );
-                        let failure = a.failure.clone().unwrap_or_default();
+                        let mut failure = a.failure.clone().unwrap_or_default();
                         let answer = a.answer.clone().unwrap_or_default();
+                        if self.free_demo && failure.contains("cannot find symbol") {
+                            failure.push_str(prompts::FREE_DEMO_REPAIR);
+                        }
                         a.messages = if a.truncated {
                             prompts::truncated_repair_messages_in(
                                 std::mem::take(&mut a.messages),
@@ -2972,7 +2994,7 @@ where
             s.stats.solutions_passed = sessions.len();
         }
 
-        let mut programs = prompts::extract_blocks(&programs_answer.content, lang.id);
+        let mut programs: Vec<String> = blocks(&programs_answer.content);
         let mut vote = api_tests::ProgramVote::default();
         let mut results: Vec<Vec<runner::ProgramOutcome>> = vec![Vec::new(); sessions.len()];
         // Sandbox time of the matrix only (a follow-up request counts as
@@ -3043,7 +3065,7 @@ where
                     // The model failed for the follow-up: keep what there is.
                     Err(_) => break,
                 };
-                for p in prompts::extract_blocks(&answer, lang.id) {
+                for p in blocks(&answer) {
                     let key: String = p.split_whitespace().collect();
                     if programs.len() < prompts::MAX_TEST_PROGRAMS
                         && !programs
@@ -3054,6 +3076,64 @@ where
                     }
                 }
                 conversation = (messages, answer);
+            }
+        }
+        // Free demo task: a program without a test is cut before the first
+        // disagreement (`api_tests::shorter_programs`).
+        if self.free_demo && lang.id == "java" && !sessions.is_empty() {
+            let cuts: Vec<(usize, String)> = programs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !vote.tests.iter().any(|t| t.program.as_ref() == Some(*p)))
+                .flat_map(|(j, p)| {
+                    api_tests::shorter_programs(p)
+                        .into_iter()
+                        .map(move |c| (j, c))
+                })
+                .collect();
+            if !cuts.is_empty() {
+                self.progress(
+                    Phase::Majority,
+                    "Mehrheitsentscheid: gekürzte Testprogramme werden geprüft …".into(),
+                    None,
+                );
+                let texts: Vec<String> = cuts.iter().map(|(_, c)| c.clone()).collect();
+                let matrix = Instant::now();
+                let runs = match self.program_matrix(&sessions, &texts).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        close_all(sessions).await;
+                        return Err(e);
+                    }
+                };
+                matrix_ms += ms(matrix.elapsed());
+                let mut shortened: Vec<usize> = Vec::new();
+                // Longest first: the first cut with a test wins.
+                for (k, (j, cut)) in cuts.into_iter().enumerate() {
+                    if shortened.contains(&j) {
+                        continue;
+                    }
+                    let outcomes: Vec<runner::ProgramOutcome> =
+                        runs.iter().filter_map(|r| r.get(k).cloned()).collect();
+                    let alone: Vec<_> = outcomes.iter().map(|o| Some(vec![o.clone()])).collect();
+                    let cut = vec![cut];
+                    if outcomes.len() < sessions.len()
+                        || api_tests::vote_programs(&mode, &cut, &alone)
+                            .tests
+                            .is_empty()
+                    {
+                        continue;
+                    }
+                    shortened.push(j);
+                    programs[j] = cut.into_iter().next().unwrap_or_default();
+                    for (all, o) in results.iter_mut().zip(outcomes) {
+                        all[j] = o;
+                    }
+                }
+                let complete: Vec<Option<Vec<runner::ProgramOutcome>>> =
+                    results.iter().map(|r| Some(r.clone())).collect();
+                vote = api_tests::vote_programs(&mode, &programs, &complete);
+                vote.shortened = shortened.len();
             }
         }
         close_all(sessions).await;
@@ -3400,11 +3480,12 @@ pub async fn generate<L: Llm + Sync, E: Executor>(
     let layout =
         Some(multi_file::expected_files(&req.task_text, lang.id)).filter(FileLayout::is_multi);
     let multi = layout.is_some();
-    let solution_scale = solution_max_tokens(layout.as_ref()) as f64 / SOLUTION_MAX_TOKENS as f64;
+    let solution_scale = solution_scale(layout.as_ref());
     let run = Run {
         llm,
         exec,
         lang,
+        free_demo: super::api_task::free_demo_class_task(&req.task_text),
         layout,
         cancel: cancel.child_token(),
         shared: Mutex::new(Shared {
@@ -7839,7 +7920,7 @@ mod tests {
         assert_eq!(sol.prefill.as_deref(), Some("```python\n"));
         assert_eq!(sol.stop, vec!["\n```".to_string()]);
         assert_eq!(sol.max_tokens, SOLUTION_MAX_TOKENS);
-        assert_eq!(SOLUTION_MAX_TOKENS, 640);
+        assert_eq!(SOLUTION_MAX_TOKENS, 2500);
     }
 
     #[test]
@@ -8579,7 +8660,7 @@ mod tests {
         assert_eq!(c.file_sets.len(), 3);
         assert!(c.file_sets.iter().all(|(p, api)| p.len() == 2 && !api));
         drop(c);
-        // Solution requests: multi-file prefill, no stop, larger limit.
+        // Solution requests: multi-file prefill, no stop.
         let solution = llm
             .calls()
             .into_iter()
@@ -8587,7 +8668,7 @@ mod tests {
             .expect("Mehrdatei-Lösung");
         assert_eq!(solution.prefill.as_deref(), Some("```java\n// File: "));
         assert!(solution.stop.is_empty());
-        assert_eq!(solution.max_tokens, 1024);
+        assert_eq!(solution.max_tokens, SOLUTION_MAX_TOKENS);
         assert!(solution.messages[1]
             .content
             .contains("Classes that go into files of their own: `Rechner`, `Main`"));
@@ -8701,16 +8782,16 @@ mod tests {
     }
 
     #[test]
-    fn solution_token_limit_grows_with_the_files() {
+    fn solution_scale_grows_with_the_files() {
         let l = |n: usize| FileLayout {
             units: (0..n).map(|i| format!("K{i}")).collect(),
             own_files: true,
             ..FileLayout::default()
         };
-        assert_eq!(solution_max_tokens(None), SOLUTION_MAX_TOKENS);
-        assert_eq!(solution_max_tokens(Some(&l(2))), 1024);
-        assert_eq!(solution_max_tokens(Some(&l(3))), 1408);
-        assert_eq!(solution_max_tokens(Some(&l(8))), SOLUTION_MAX_TOKENS_FILES);
+        assert_eq!(solution_scale(None), 1.0);
+        assert_eq!(solution_scale(Some(&l(2))), 1.6);
+        assert_eq!(solution_scale(Some(&l(3))), 2.2);
+        assert_eq!(solution_scale(Some(&l(8))), 2.5);
     }
 
     #[test]
